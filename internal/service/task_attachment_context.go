@@ -21,10 +21,15 @@ func IsTaskThread(task *models.Task) bool {
 	return task != nil && task.Category != models.CategoryChat
 }
 
+// A chained lead also has a parent ID, but only legacy swarm children share files.
+func inheritsSwarmAttachments(task *models.Task) bool {
+	return task.ParentTaskID != nil && task.SwarmStatus != models.DynamicSwarm && models.IsSwarmChildRole(task.SwarmRole)
+}
+
 // swarmSharedAttachmentParent returns the swarm parent whose task attachments
 // are shared inputs for task, or nil.
 func swarmSharedAttachmentParent(ctx context.Context, taskRepo persistence.TaskStore, task *models.Task) (*models.Task, error) {
-	if taskRepo == nil || task.SwarmRole == "" || task.ParentTaskID == nil {
+	if taskRepo == nil || !inheritsSwarmAttachments(task) {
 		return nil, nil
 	}
 	parent, err := taskRepo.GetByID(ctx, *task.ParentTaskID)
@@ -59,7 +64,7 @@ func ListTaskConversationAttachments(ctx context.Context, attachmentRepo persist
 // swarm parent) is added or deleted.
 func NewTaskAttachmentContextSource(attachmentRepo persistence.AttachmentStore, taskRepo persistence.TaskStore, task models.Task) *attachmentcontext.Source {
 	keys := []string{task.ID}
-	if task.SwarmRole != "" && task.ParentTaskID != nil {
+	if inheritsSwarmAttachments(&task) {
 		keys = append(keys, *task.ParentTaskID)
 	}
 	return attachmentcontext.NewSource(func(ctx context.Context) (string, error) {
@@ -88,6 +93,12 @@ func (s *LLMService) taskAttachmentUploadsRoot() string {
 		return s.taskSvc.uploadsDir
 	}
 	return "uploads"
+}
+
+// SteeringAttachmentDirectory keeps uploads from different messages separate
+// and lets the model reference their final paths before delivery commits.
+func SteeringAttachmentDirectory(uploadsRoot, execID, sessionID string) string {
+	return filepath.Join(uploadsRoot, "chat", execID, "steering", sessionID)
 }
 
 // publishTaskSteeringAttachments copies steering uploads into task_attachments,
@@ -121,7 +132,7 @@ func (s *LLMService) publishTaskSteeringAttachments(ctx context.Context, taskID,
 			rollback()
 			return nil, fmt.Errorf("reading steering attachments %s: %w", sessionID, err)
 		}
-		dest := filepath.Join(root, "chat", execID)
+		dest := SteeringAttachmentDirectory(root, execID, sessionID)
 		if err := os.MkdirAll(dest, 0o755); err != nil {
 			rollback()
 			return nil, err

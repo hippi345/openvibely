@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/persistence/sqlite"
 	"github.com/openvibely/openvibely/internal/testutil"
 	"github.com/stretchr/testify/require"
@@ -13,14 +14,14 @@ func TestWorkerHandlerExactProjection(t *testing.T) {
 	r := sqlite.NewStores(db, nil)
 	c.Reset()
 	c.SetEnabled(true)
-	_, err := r.Projects.ListWorkerCapacityProjects(t.Context())
+	_, err := r.Projects.ListWorkerCapacityProjects(persistence.WithServerMaintenance(t.Context()))
 	require.NoError(t, err)
-	_, err = r.Tasks.CountPendingByProject(t.Context())
+	_, err = r.Tasks.CountPendingByProject(persistence.WithServerMaintenance(t.Context()))
 	require.NoError(t, err)
 	c.SetEnabled(false)
 	assertWorkerCapacityProjectProjection(t, c)
 	require.Len(t, c.Statements(), 2)
-	require.Equal(t, "select project_id, count(*) from tasks where category = 'active' and status in ('pending', 'queued') group by project_id", strings.ToLower(strings.Join(strings.Fields(c.Statements()[1]), " ")))
+	require.Equal(t, "select project_id, count(*) from tasks where archived_at is null and trashed_at is null and category = 'active' and status in ('pending', 'queued') group by project_id", strings.ToLower(strings.Join(strings.Fields(c.Statements()[1]), " ")))
 }
 func assertWorkerCapacityProjectProjection(t *testing.T, counter *testutil.SQLStatementCounter) {
 	t.Helper()

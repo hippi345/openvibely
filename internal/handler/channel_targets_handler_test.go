@@ -11,11 +11,17 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/service"
 	"github.com/openvibely/openvibely/internal/testutil/teststores"
+	"github.com/stretchr/testify/require"
 )
+
+func targetOwnerContext(t testing.TB) context.Context {
+	return models.WithPrincipal(t.Context(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID, Role: "owner"})
+}
 
 type outboundTargetTestDiscord struct {
 	channelID string
@@ -58,19 +64,6 @@ func (s *outboundTargetTestSlack) SendOutboundDirectMessage(_ context.Context, u
 	return service.SendMessageResult{OK: true, Platform: "slack", Target: "slack:" + userID, MessageID: "dm.1"}
 }
 
-type outboundTargetTestEmail struct {
-	to      string
-	subject string
-	text    string
-}
-
-func (e *outboundTargetTestEmail) SendOutboundMessage(_ context.Context, to, subject, body string) service.SendMessageResult {
-	e.to = to
-	e.subject = subject
-	e.text = body
-	return service.SendMessageResult{OK: true, Platform: "email", Target: "email:" + to, MessageID: "email-1"}
-}
-
 func TestOutboundTargetHandlersDenyCrossProjectTargetIDs(t *testing.T) {
 	tc := NewStoreTestContext(t)
 	ownerProject := tc.CreateProject().WithName("Owner Project").Build()
@@ -109,7 +102,7 @@ func TestOutboundTargetHandlersDenyCrossProjectTargetIDs(t *testing.T) {
 	if editRec.Code != http.StatusNotFound {
 		t.Fatalf("expected cross-project edit to be denied with 404, got %d body=%s", editRec.Code, editRec.Body.String())
 	}
-	stored, err := targetRepo.GetByID(context.Background(), target.ID)
+	stored, err := targetRepo.GetByID(targetOwnerContext(t), target.ID)
 	if err != nil || stored == nil || stored.ProjectID != ownerProject.ID || stored.TargetID != "COWNER" || stored.Name != "alerts" {
 		t.Fatalf("target should remain unchanged after cross-project edit, target=%+v err=%v", stored, err)
 	}
@@ -119,7 +112,7 @@ func TestOutboundTargetHandlersDenyCrossProjectTargetIDs(t *testing.T) {
 	if deleteRec.Code != http.StatusNotFound {
 		t.Fatalf("expected direct delete route to be unavailable so deletes require Save Settings, got %d body=%s", deleteRec.Code, deleteRec.Body.String())
 	}
-	stored, err = targetRepo.GetByID(context.Background(), target.ID)
+	stored, err = targetRepo.GetByID(targetOwnerContext(t), target.ID)
 	if err != nil || stored == nil {
 		t.Fatalf("target should remain after unavailable direct delete, target=%v err=%v", stored, err)
 	}
@@ -160,7 +153,7 @@ func TestOutboundTargetHandlersDenyCrossProjectTargetIDs(t *testing.T) {
 	if invalidRec.Code != http.StatusNotFound {
 		t.Fatalf("expected draft save with cross-project row to be denied with 404, got %d body=%s", invalidRec.Code, invalidRec.Body.String())
 	}
-	stored, err = targetRepo.GetByID(context.Background(), target.ID)
+	stored, err = targetRepo.GetByID(targetOwnerContext(t), target.ID)
 	if err != nil || stored == nil || stored.ProjectID != ownerProject.ID || stored.TargetID != "COWNER" || stored.Name != "alerts" {
 		t.Fatalf("valid rows before an invalid draft row must not be persisted, target=%+v err=%v", stored, err)
 	}
@@ -188,14 +181,14 @@ func TestOutboundTargetFragmentsShareResolvedProjectContext(t *testing.T) {
 		TargetID:   "fragment-b@example.com",
 	}
 	for _, target := range []models.ChannelTarget{targetA, targetB} {
-		if err := tc.stores.Fixtures.SeedChannelTarget(context.Background(), target); err != nil {
+		if err := tc.stores.Fixtures.SeedChannelTarget(targetOwnerContext(t), target); err != nil {
 			t.Fatalf("upsert target %+v: %v", target, err)
 		}
 	}
-	if err := tc.settingsRepo.Set(context.Background(), service.SendMessageAllowExplicitTargetsSetting+":"+projectA.ID, "true"); err != nil {
+	if err := tc.settingsRepo.Set(targetOwnerContext(t), service.SendMessageAllowExplicitTargetsSetting+":"+projectA.ID, "true"); err != nil {
 		t.Fatalf("set project A explicit-target policy: %v", err)
 	}
-	if err := tc.settingsRepo.Set(context.Background(), service.SendMessageAllowExplicitTargetsSetting+":"+projectB.ID, "false"); err != nil {
+	if err := tc.settingsRepo.Set(targetOwnerContext(t), service.SendMessageAllowExplicitTargetsSetting+":"+projectB.ID, "false"); err != nil {
 		t.Fatalf("set project B explicit-target policy: %v", err)
 	}
 
@@ -241,7 +234,7 @@ func TestOutboundTargetFragmentsShareResolvedProjectContext(t *testing.T) {
 		true,
 	)
 
-	if err := tc.settingsRepo.Set(context.Background(), uiPreferenceSelectedProjectIDKey, projectB.ID); err != nil {
+	if err := tc.settingsRepo.Set(targetOwnerContext(t), uiPreferenceSelectedProjectIDKey, projectB.ID); err != nil {
 		t.Fatalf("set selected project: %v", err)
 	}
 	assertProjectTargets(
@@ -255,7 +248,7 @@ func TestOutboundTargetFragmentsShareResolvedProjectContext(t *testing.T) {
 		false,
 	)
 
-	if err := tc.stores.Fixtures.RemoveAllProjects(context.Background()); err != nil {
+	if err := tc.stores.Fixtures.RemoveAllProjects(targetOwnerContext(t)); err != nil {
 		t.Fatalf("clear projects for empty-context regression: %v", err)
 	}
 	modalBody := requestFragment("/channels/outbound-targets")
@@ -286,7 +279,7 @@ func TestOutboundTargetFragmentsShareResolvedProjectContext(t *testing.T) {
 func TestOutboundTargetsCardFragmentUsesAggregateSummaryWithoutMaterializedRows(t *testing.T) {
 	env := teststores.New(t, teststores.WithIOCounting())
 	counter := env.IO
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	projectRepo := env.Projects
 	project := &models.Project{Name: "Aggregate Card Project"}
 	if err := projectRepo.Create(ctx, project); err != nil {
@@ -326,7 +319,7 @@ func TestOutboundTargetsCardFragmentUsesAggregateSummaryWithoutMaterializedRows(
 	counter.Reset()
 	counter.SetEnabled(true)
 	cardRec := httptest.NewRecorder()
-	e.ServeHTTP(cardRec, httptest.NewRequest(http.MethodGet, "/channels/outbound-targets/card?project_id="+url.QueryEscape(project.ID), nil))
+	e.ServeHTTP(cardRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/channels/outbound-targets/card?project_id="+url.QueryEscape(project.ID), nil))
 	counter.SetEnabled(false)
 	if cardRec.Code != http.StatusOK {
 		t.Fatalf("card fragment returned %d: %s", cardRec.Code, cardRec.Body.String())
@@ -345,7 +338,7 @@ func TestOutboundTargetsCardFragmentUsesAggregateSummaryWithoutMaterializedRows(
 	}
 
 	fullRec := httptest.NewRecorder()
-	e.ServeHTTP(fullRec, httptest.NewRequest(http.MethodGet, "/channels/outbound-targets?project_id="+url.QueryEscape(project.ID), nil))
+	e.ServeHTTP(fullRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/channels/outbound-targets?project_id="+url.QueryEscape(project.ID), nil))
 	if fullRec.Code != http.StatusOK {
 		t.Fatalf("full fragment returned %d: %s", fullRec.Code, fullRec.Body.String())
 	}
@@ -355,6 +348,52 @@ func TestOutboundTargetsCardFragmentUsesAggregateSummaryWithoutMaterializedRows(
 			t.Fatalf("full fragment should still render editable target field %q: %s", want, fullBody)
 		}
 	}
+}
+
+func assignedTargetMailbox(t *testing.T, h *Handler, env *teststores.Env, project string) string {
+	t.Helper()
+	db := env.ChannelConnections
+	m := channel.NewManager(1, db)
+	t.Cleanup(func() { _ = m.Shutdown(context.Background()) })
+	r := service.NewChannelMessageRouter(env.ChannelTargets, env.Settings)
+	r.ConfigureConnections(db, m, db.Authorize)
+	r.OpenNative(nil, nil, "")
+	h.SetChannelMessageRouter(r)
+	return teststores.AssignMailbox(t, db, project)
+}
+
+func TestOutboundTargetRequiresAssignedMailbox(t *testing.T) {
+	tc := NewStoreTestContext(t)
+	project := tc.CreateProject().WithName("Email targets").Build().ID
+	tc.handler.SetChannelTargetRepo(tc.stores.ChannelTargets)
+	form := url.Values{"project_id": {project}, "target_row_id": {""}, "target_platform": {"email"}, "target_name": {"billing"}, "target_target_id": {"billing@example.org"}, "target_thread_id": {""}, "target_is_home": {"false"}, "target_default_subject": {""}}
+	save := func(want string) {
+		t.Helper()
+		rec := tc.HTMX().Post("/channels/send-message-explicit-targets").WithForm(form).Execute()
+		require.Contains(t, rec.Body.String(), want)
+	}
+	save("Select an assigned mailbox")
+	id := assignedTargetMailbox(t, tc.handler, tc.stores, project)
+	form.Set("target_connection_id", "")
+	save("Select an assigned mailbox")
+	form.Set("target_connection_id", "unknown")
+	save("Select an assigned mailbox")
+	form.Set("target_connection_id", id)
+	save("Saved outbound message targets.")
+	ctx := targetOwnerContext(t)
+	rows, err := tc.stores.ChannelTargets.ListByProject(ctx, project)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, id, rows[0].ConnectionID)
+	form.Set("target_row_id", rows[0].ID)
+	require.NoError(t, tc.stores.ChannelConnections.Assign(ctx, project, id, false, false, 1))
+	form.Set("enabled", "true")
+	save("Saved outbound message targets.")
+	form.Set("target_default_subject", "new subject")
+	save("Select an assigned mailbox")
+	stored, err := tc.stores.ChannelTargets.GetByID(ctx, rows[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, rows[0], *stored)
 }
 
 func TestOutboundTargetsPersistOnlyOnSaveSettings(t *testing.T) {
@@ -385,6 +424,8 @@ func TestOutboundTargetsPersistOnlyOnSaveSettings(t *testing.T) {
 	form := url.Values{}
 	form.Set("project_id", project.ID)
 	form.Set("enabled", "true")
+	mailbox := assignedTargetMailbox(t, tc.handler, tc.stores, project.ID)
+	form["target_connection_id"] = []string{"", mailbox, ""}
 	form.Add("target_row_id", keep.ID)
 	form.Add("target_platform", "email")
 	form.Add("target_name", "keep")
@@ -417,7 +458,7 @@ func TestOutboundTargetsPersistOnlyOnSaveSettings(t *testing.T) {
 		t.Fatalf("expected card refresh trigger, got %q", rec.Header().Get("HX-Trigger"))
 	}
 
-	targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil {
 		t.Fatalf("list targets after save: %v", err)
 	}
@@ -426,8 +467,8 @@ func TestOutboundTargetsPersistOnlyOnSaveSettings(t *testing.T) {
 	}
 	var sawKeep, sawNew, sawDiscord, sawRemoved bool
 	for _, target := range targets {
-		sawKeep = sawKeep || target.ID == keep.ID
-		sawNew = sawNew || target.Platform == "email" && target.Name == "" && target.TargetID == "billing@example.com"
+		sawKeep = sawKeep || target.ID == keep.ID && target.ConnectionID == ""
+		sawNew = sawNew || target.ConnectionID == mailbox && target.Platform == "email" && target.Name == "" && target.TargetID == "billing@example.com"
 		sawDiscord = sawDiscord || target.Platform == "discord" && target.Name == "ops" && target.TargetID == "123456789" && target.ThreadID == "987654321"
 		sawRemoved = sawRemoved || target.ID == remove.ID
 	}
@@ -442,6 +483,7 @@ func TestOutboundTargetsPersistOnlyOnSaveSettings(t *testing.T) {
 
 	duplicateForm := url.Values{}
 	duplicateForm.Set("project_id", project.ID)
+	duplicateForm["target_connection_id"] = []string{mailbox, mailbox}
 	duplicateForm.Add("target_row_id", keep.ID)
 	duplicateForm.Add("target_platform", "email")
 	duplicateForm.Add("target_name", "keep")
@@ -463,7 +505,7 @@ func TestOutboundTargetsPersistOnlyOnSaveSettings(t *testing.T) {
 	if duplicateRec.Code != http.StatusOK || duplicateRec.Header().Get("HX-Trigger") != "outbound-targets-save-error" || !strings.Contains(duplicateRec.Body.String(), "Duplicate outbound target destination") {
 		t.Fatalf("expected inline duplicate destination validation, got %d trigger=%q body=%s", duplicateRec.Code, duplicateRec.Header().Get("HX-Trigger"), duplicateRec.Body.String())
 	}
-	targetsAfterDuplicate, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targetsAfterDuplicate, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil || len(targetsAfterDuplicate) != 3 {
 		t.Fatalf("duplicate validation should not mutate saved targets, targets=%+v err=%v", targetsAfterDuplicate, err)
 	}
@@ -473,9 +515,8 @@ func TestEditingOutboundTargetPreservesIDAndTestsEditedDraft(t *testing.T) {
 	tc := NewStoreTestContext(t)
 	project := tc.CreateProject().WithName("Edited Outbound Target Project").Build()
 	targetRepo := tc.stores.ChannelTargets
-	email := &outboundTargetTestEmail{}
+	var email channel.Action
 	router := service.NewChannelMessageRouter(targetRepo, tc.settingsRepo)
-	router.SetEmailService(email)
 	tc.handler.SetChannelTargetRepo(targetRepo)
 	tc.handler.SetChannelMessageRouter(router)
 
@@ -509,12 +550,15 @@ func TestEditingOutboundTargetPreservesIDAndTestsEditedDraft(t *testing.T) {
 		t.Fatalf("expected email thread to be rejected, got %s", threadRec.Body.String())
 	}
 	editForm.Set("target_thread_id", "")
+	missing := tc.HTMX().Post("/channels/send-message-explicit-targets").WithForm(editForm).Execute()
+	require.Contains(t, missing.Body.String(), "Select an assigned mailbox")
+	editForm.Set("target_connection_id", assignedTargetMailbox(t, tc.handler, tc.stores, project.ID))
 	editRec := tc.HTMX().Post("/channels/send-message-explicit-targets").WithForm(editForm).Execute()
 	if editRec.Code != http.StatusOK || editRec.Header().Get("HX-Trigger") != "outbound-targets-card-refresh" {
 		t.Fatalf("edit save status=%d trigger=%q body=%s", editRec.Code, editRec.Header().Get("HX-Trigger"), editRec.Body.String())
 	}
 
-	targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil {
 		t.Fatalf("list edited targets: %v", err)
 	}
@@ -529,15 +573,20 @@ func TestEditingOutboundTargetPreservesIDAndTestsEditedDraft(t *testing.T) {
 		t.Fatalf("edited target was not normalized and persisted, got %+v", edited)
 	}
 
-	draftForm := url.Values{}
+	db := tc.stores.ChannelConnections
+	m := teststores.MailboxManager(t, db, edited.ConnectionID, func(a channel.Action) channel.Result { email = a; return channel.Result{OK: true} })
+	router.ConfigureConnections(db, m, func(context.Context, channel.Action) error { return nil })
+	router.SetProjectAuthorization(nil, true)
+	tc.handler.SetChannelMessageRouter(router)
+	draftForm := url.Values{"target_connection_id": {edited.ConnectionID}}
 	draftForm.Set("project_id", project.ID)
 	draftForm.Set("target_platform", "email")
 	draftForm.Set("target_kind", "email")
 	draftForm.Set("target_target_id", edited.TargetID)
 	draftForm.Set("target_default_subject", edited.DefaultSubject)
 	draftRec := tc.HTMX().Post("/channels/outbound-targets/test-draft").WithForm(draftForm).Execute()
-	if draftRec.Code != http.StatusOK || email.to != edited.TargetID || email.subject != edited.DefaultSubject || email.text != "Test message from OpenVibely" {
-		t.Fatalf("edited draft test did not use edited target values, status=%d to=%q subject=%q body=%q response=%s", draftRec.Code, email.to, email.subject, email.text, draftRec.Body.String())
+	if draftRec.Code != http.StatusOK || email.Target != edited.TargetID || email.Subject != edited.DefaultSubject || email.Body != "Test message from OpenVibely" {
+		t.Fatalf("edited draft test did not use edited target values, status=%d to=%q subject=%q body=%q response=%s", draftRec.Code, email.Target, email.Subject, email.Body, draftRec.Body.String())
 	}
 
 	invalidForm := url.Values{}
@@ -554,7 +603,7 @@ func TestEditingOutboundTargetPreservesIDAndTestsEditedDraft(t *testing.T) {
 	if invalidRec.Code != http.StatusOK || invalidRec.Header().Get("HX-Trigger") != "outbound-targets-save-error" || !strings.Contains(invalidRec.Body.String(), "invalid email recipient") {
 		t.Fatalf("expected invalid edit to be rejected, status=%d trigger=%q body=%s", invalidRec.Code, invalidRec.Header().Get("HX-Trigger"), invalidRec.Body.String())
 	}
-	stored, err := targetRepo.GetByID(context.Background(), target.ID)
+	stored, err := targetRepo.GetByID(targetOwnerContext(t), target.ID)
 	if err != nil || stored == nil || stored.TargetID != "edited@example.com" || stored.DefaultSubject != "Updated subject" || stored.Home {
 		t.Fatalf("invalid edit must not partially change the saved target, target=%+v err=%v", stored, err)
 	}
@@ -586,7 +635,7 @@ func TestOutboundTargetDraftTestSendsWithoutPersisting(t *testing.T) {
 	if slack.channelID != "CDRAFT" || slack.threadTS != "1690000000.000000" || slack.text != "Test message from OpenVibely" {
 		t.Fatalf("unexpected draft test send channel=%q thread=%q text=%q", slack.channelID, slack.threadTS, slack.text)
 	}
-	targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil || len(targets) != 0 {
 		t.Fatalf("draft test must not persist targets, targets=%+v err=%v", targets, err)
 	}
@@ -619,7 +668,7 @@ func TestOutboundTargetSaveAndDraftTestShareCanonicalValidation(t *testing.T) {
 	if saveRec.Code != http.StatusOK || saveRec.Header().Get("HX-Trigger") != "outbound-targets-save-error" || !strings.Contains(saveRec.Body.String(), "telegram thread id must be an integer") {
 		t.Fatalf("expected saved-target form to reject invalid Telegram thread through shared validation, status=%d trigger=%q body=%s", saveRec.Code, saveRec.Header().Get("HX-Trigger"), saveRec.Body.String())
 	}
-	targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil || len(targets) != 0 {
 		t.Fatalf("invalid save must not persist targets, targets=%+v err=%v", targets, err)
 	}
@@ -737,7 +786,7 @@ func TestSavingUserDMOutboundTargetPersistsTargetKind(t *testing.T) {
 	}
 
 	// Verify the target was saved with target_kind='user'.
-	targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil {
 		t.Fatalf("list targets: %v", err)
 	}
@@ -833,7 +882,7 @@ func TestSavingDiscordUserDMOutboundTargetPersistsTargetKind(t *testing.T) {
 	}
 
 	// Verify the target was saved with target_kind='user'.
-	targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil {
 		t.Fatalf("list targets: %v", err)
 	}
@@ -1011,7 +1060,7 @@ func TestAuthorizedUsersMutationDoesNotAffectOutboundTargets(t *testing.T) {
 
 	assertTargetCount := func(label string, want int) {
 		t.Helper()
-		targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+		targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 		if err != nil || len(targets) != want {
 			t.Fatalf("%s: expected %d outbound targets, got %d err=%v", label, want, len(targets), err)
 		}
@@ -1136,7 +1185,7 @@ func TestOutboundTargetMutationDoesNotAffectAuthorizedUsers(t *testing.T) {
 	assertAuthCounts("after saving user-DM outbound targets with same IDs as auth users", 1, 1)
 
 	// Verify the outbound targets were actually saved.
-	targets, err := targetRepo.ListByProject(context.Background(), project.ID)
+	targets, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil || len(targets) != 2 {
 		t.Fatalf("expected 2 outbound targets after save, got %d err=%v", len(targets), err)
 	}
@@ -1155,7 +1204,7 @@ func TestOutboundTargetMutationDoesNotAffectAuthorizedUsers(t *testing.T) {
 	assertAuthCounts("after removing all outbound targets", 1, 1)
 
 	// Confirm outbound targets are now empty.
-	remaining, err := targetRepo.ListByProject(context.Background(), project.ID)
+	remaining, err := targetRepo.ListByProject(targetOwnerContext(t), project.ID)
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("expected 0 outbound targets after removal, got %d err=%v", len(remaining), err)
 	}
@@ -1164,8 +1213,15 @@ func TestOutboundTargetMutationDoesNotAffectAuthorizedUsers(t *testing.T) {
 func TestEditingMigratedOutboundTargetChangesPlatform(t *testing.T) {
 	tc := NewStoreTestContext(t)
 	project := tc.CreateProject().WithName("Migrated target").Build()
+	ctx := targetOwnerContext(t)
+	if err := tc.settingsRepo.SetMany(ctx, map[string]string{"slack_team_id": "T0", "slack_bot_user_id": "U0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tc.stores.Fixtures.SeedMigratedChannelConnection(ctx, "slack", "T0", "U0"); err != nil {
+		t.Fatal(err)
+	}
 	target := models.ChannelTarget{ID: persistence.NewID(), ProjectID: project.ID, Platform: "slack", ConnectionID: "legacy:slack", TargetID: "COLD", Name: "alerts"}
-	if err := tc.stores.Fixtures.SeedChannelTarget(t.Context(), target); err != nil {
+	if err := tc.stores.Fixtures.SeedChannelTarget(ctx, target); err != nil {
 		t.Fatal(err)
 	}
 	repo := tc.stores.ChannelTargets
@@ -1186,14 +1242,14 @@ func TestEditingMigratedOutboundTargetChangesPlatform(t *testing.T) {
 		if rec.Header().Get("HX-Trigger") != "outbound-targets-card-refresh" {
 			t.Fatalf("save failed: %s", rec.Body.String())
 		}
-		got, err := repo.FindByName(t.Context(), project.ID, platform, target.Name)
+		got, err := repo.FindByName(ctx, project.ID, platform, target.Name)
 		if err != nil || got == nil || got.ID != target.ID || got.ConnectionID != wantConnection || !got.Home {
 			t.Fatalf("unexpected saved target: %+v, %v", got, err)
 		}
 	}
 	save("slack", "CNEW", "legacy:slack")
 	save("discord", "1518288288572641398", "")
-	result := router.Send(t.Context(), project.ID, service.SendMessageRequest{Target: "discord:#alerts", Message: "fixture"})
+	result := router.Send(ctx, project.ID, service.SendMessageRequest{Target: "discord:#alerts", Message: "fixture"})
 	if !result.OK || discord.channelID != "1518288288572641398" {
 		t.Fatalf("edited alias failed to reach Discord: %+v", result)
 	}

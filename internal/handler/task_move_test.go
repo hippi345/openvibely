@@ -150,6 +150,7 @@ func TestTaskMoveLocalToRemoteAndRetry(t *testing.T) {
 	originalErrorHandler := e.HTTPErrorHandler
 	e.HTTPErrorHandler = func(err error, c echo.Context) { t.Logf("HTTP error: %v", err); originalErrorHandler(err, c) }
 	srv, _, owner := fakeRemoteOV(t, "secret")
+	wireStreamingIdentity(owner, owner.remoteExecutor.Stores)
 	owner.broadcaster = events.NewBroadcaster()
 	h.broadcaster = events.NewBroadcaster()
 	remoteEvents, err := owner.broadcaster.Subscribe()
@@ -466,10 +467,14 @@ func TestTaskMoveLocalToRemoteAndRetry(t *testing.T) {
 	require.NoError(t, os.MkdirAll(pending, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(pending, "cloud.txt"), []byte("local draft"), 0600))
 	rec = httptest.NewRecorder()
+	require.NoError(t, h.settingsRepo.Set(ctx, taskServerKey(ctx, task.ID), sid))
 	e.ServeHTTP(rec, serversRequest(http.MethodPost, "/tasks/"+task.ID+"/thread", url.Values{"message": {"Continue on the cloud"}, "agent_id": {models.TaskModelAuto}, "server_id": {sid}, "attachment_session_id": {session}}))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, "true", rec.Header().Get("X-Task-Handoff-Accepted"))
 	require.Equal(t, "/tasks/"+result.TaskID+"?tab=chat", rec.Header().Get("X-Task-Handoff-URL"))
+	pendingServer, err := h.settingsRepo.Get(ctx, taskServerKey(ctx, task.ID))
+	require.NoError(t, err)
+	require.Empty(t, pendingServer)
 	require.Equal(t, remoteid.ID(sid, imported.ProjectID), rec.Header().Get("X-Task-Handoff-Project"))
 	retry := httptest.NewRecorder()
 	assertHandoffEvent(t, localEvents, events.TaskBoardUpdated, task.ID)
@@ -606,7 +611,7 @@ func TestTaskMoveLocalToRemoteAndRetry(t *testing.T) {
 
 func TestTaskMoveRejectsRunningAndReleasesFailedSnapshot(t *testing.T) {
 	h, _ := setupHubHandler(t)
-	ctx := context.Background()
+	ctx := models.WithPrincipal(t.Context(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	project := createProject(t, h, "Move validation")
 	setRepoURL(t, h, project.ID, "https://github.com/acme/validate.git")
 	task := createTask(t, h, project.ID, "Running transfer", func(task *models.Task) { task.Status = models.StatusRunning })
@@ -638,7 +643,7 @@ func TestTaskMoveRejectsRunningAndReleasesFailedSnapshot(t *testing.T) {
 
 func TestTaskMoveRejectsInvalidSourceCheckout(t *testing.T) {
 	h, _ := setupHubHandler(t)
-	ctx := t.Context()
+	ctx := models.WithPrincipal(t.Context(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	source, other := moveTestRepo(t)
 	project := createProject(t, h, "Source validation")
 	project.RepoPath, project.RepoURL = source, "https://github.com/acme/task-move.git"
@@ -671,7 +676,7 @@ func TestTaskMoveRejectsInvalidSourceCheckout(t *testing.T) {
 
 func TestTaskMoveRejectsSourceBranchMismatch(t *testing.T) {
 	h, _ := setupHubHandler(t)
-	ctx := t.Context()
+	ctx := models.WithPrincipal(t.Context(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	source, _ := moveTestRepo(t)
 	project := createProject(t, h, "Source branch validation")
 	project.RepoPath, project.RepoURL = source, "https://github.com/acme/task-move.git"
@@ -819,9 +824,11 @@ func TestTaskMoveSingleSendFromRemoteToLocal(t *testing.T) {
 
 func testTaskMoveSend(t *testing.T, reject, auto, conversation bool) {
 	hub := &remote.Hub{}
-	stores := remote.Wrap(teststores.New(t).Stores, &remote.Router{Hub: hub})
+	localStores := teststores.New(t)
+	stores := remote.Wrap(localStores.Stores, &remote.Router{Hub: hub})
 	env := wireTestHandler(t, stores, testHandlerOptions{})
 	h, e := env.Handler, env.Echo
+	wireStreamingIdentity(h, stores)
 	h.SetRemote(hub, nil)
 	t.Cleanup(hub.Shutdown)
 	request := serversRequest
@@ -1016,7 +1023,6 @@ func testTaskMoveSend(t *testing.T, reject, auto, conversation bool) {
 	draft, err := os.ReadFile(files[0].FilePath)
 	require.NoError(t, err)
 	require.Equal(t, "remote draft", string(draft))
-	h.SetProjectAccessService(service.NewProjectAccessService(stores.ProjectAccess))
 	// Another window still has the old remote URL, including its polling URLs.
 	for _, suffix := range []string{"", "/detail-status", "/thread", "/thread/pending-inputs"} {
 		for _, htmx := range []bool{false, true} {
@@ -1252,7 +1258,7 @@ func TestTaskMoveDeleteInterruptedSource(t *testing.T) {
 	uploadsDir = t.TempDir()
 	t.Cleanup(func() { uploadsDir = previous })
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := models.WithPrincipal(t.Context(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	project := createProject(t, h, "Interrupted switch")
 	task := createTask(t, h, project.ID, "Delete interrupted source", func(task *models.Task) {
 		task.Status = models.StatusCompleted
@@ -1275,7 +1281,7 @@ func TestTaskMoveDeleteInterruptedSource(t *testing.T) {
 	require.NoFileExists(t, path)
 	remaining, err := h.taskRepo.GetByID(ctx, task.ID)
 	require.NoError(t, err)
-	require.Nil(t, remaining)
+	require.NotNil(t, remaining.TrashedAt)
 	lock, err := h.taskRepo.GetTaskMove(ctx, task.ID)
 	require.NoError(t, err)
 	require.Nil(t, lock)
@@ -1355,7 +1361,7 @@ func TestTaskMoveDeleteAbandonedImport(t *testing.T) {
 	require.Nil(t, env.reload(t, ref.TaskID))
 }
 
-func TestTaskMoveDeleteCleansArchiveAfterAttachmentFailure(t *testing.T) {
+func TestTaskMoveDeleteCleansArchiveAndRetainsAttachments(t *testing.T) {
 	previous := uploadsDir
 	uploadsDir = t.TempDir()
 	t.Cleanup(func() { uploadsDir = previous })
@@ -1375,8 +1381,9 @@ func TestTaskMoveDeleteCleansArchiveAfterAttachmentFailure(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
 	require.NoError(t, os.WriteFile(path, []byte("archive"), 0600))
 	_, err = actDeleteTask(env.h, env.ctx, ref)
-	require.ErrorContains(t, err, "task deleted but")
-	require.Nil(t, env.reload(t, task.ID))
+	require.NoError(t, err)
+	require.NotNil(t, env.reload(t, task.ID).TrashedAt)
+	require.FileExists(t, filepath.Join(dir, "child"))
 	require.NoFileExists(t, path)
 }
 
@@ -1411,13 +1418,13 @@ func TestTaskMoveBulkDeleteSkipsReadyImport(t *testing.T) {
 		n, res := runAction[int](t, env.h, env.ctx, "board.delete_completed", env.project.ID)
 		requireOK(t, res)
 		require.Equal(t, 1, n)
-		require.Nil(t, env.reload(t, other.ID))
+		require.NotNil(t, env.reload(t, other.ID).TrashedAt)
 		require.NotNil(t, env.reload(t, id))
 	}()
 	n, res := runAction[int](t, env.h, env.ctx, "board.delete_completed", env.project.ID)
 	requireOK(t, res)
 	require.Equal(t, 1, n)
-	require.Nil(t, env.reload(t, id))
+	require.NotNil(t, env.reload(t, id).TrashedAt)
 }
 
 func TestTaskMoveBulkDeleteSkipsReservedSource(t *testing.T) {
@@ -1436,7 +1443,7 @@ func TestTaskMoveBulkDeleteSkipsReservedSource(t *testing.T) {
 			defer release()
 			_, res := runAction[int](t, env.h, env.ctx, "board.delete_"+string(category), env.project.ID)
 			requireOK(t, res)
-			require.NotNil(t, env.reload(t, task.ID))
+			require.Nil(t, env.reload(t, task.ID).TrashedAt)
 		})
 	}
 }

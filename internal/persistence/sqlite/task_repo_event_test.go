@@ -16,16 +16,14 @@ func TestTaskRepo_ClaimTask_PublishesEvent(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	broadcaster := events.NewBroadcaster()
 	repo := NewTaskRepo(db, broadcaster)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
-	// Subscribe to events before claiming
 	sub, err := broadcaster.Subscribe()
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	defer broadcaster.Unsubscribe(sub)
 
-	// Create a pending task
 	task := &models.Task{
 		ProjectID: "default",
 		Title:     "Event Test",
@@ -37,7 +35,6 @@ func TestTaskRepo_ClaimTask_PublishesEvent(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	// Claim the task (should trigger event)
 	claimed, err := repo.ClaimTask(ctx, task.ID)
 	if err != nil {
 		t.Fatalf("ClaimTask: %v", err)
@@ -46,7 +43,6 @@ func TestTaskRepo_ClaimTask_PublishesEvent(t *testing.T) {
 		t.Error("expected claim to succeed")
 	}
 
-	// Wait for event with timeout
 	select {
 	case event := <-sub:
 		if event.Type != events.TaskStatusChanged {
@@ -79,16 +75,14 @@ func TestTaskRepo_UpdateStatus_PublishesEvent(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	broadcaster := events.NewBroadcaster()
 	repo := NewTaskRepo(db, broadcaster)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
-	// Subscribe to events
 	sub, err := broadcaster.Subscribe()
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	defer broadcaster.Unsubscribe(sub)
 
-	// Create a running task
 	task := &models.Task{
 		ProjectID: "default",
 		Title:     "Status Update Test",
@@ -100,12 +94,10 @@ func TestTaskRepo_UpdateStatus_PublishesEvent(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	// Update status to completed (should trigger event)
 	if err := repo.UpdateStatus(ctx, task.ID, models.StatusCompleted); err != nil {
 		t.Fatalf("UpdateStatus: %v", err)
 	}
 
-	// Wait for event with timeout
 	select {
 	case event := <-sub:
 		if event.Type != events.TaskStatusChanged {
@@ -138,7 +130,7 @@ func TestTaskRepo_UpdateStatus_ChatTaskIncludesCategory(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	broadcaster := events.NewBroadcaster()
 	repo := NewTaskRepo(db, broadcaster)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	sub, err := broadcaster.Subscribe()
 	if err != nil {
@@ -158,7 +150,6 @@ func TestTaskRepo_UpdateStatus_ChatTaskIncludesCategory(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	// Update status to completed
 	if err := repo.UpdateStatus(ctx, task.ID, models.StatusCompleted); err != nil {
 		t.Fatalf("UpdateStatus: %v", err)
 	}
@@ -184,16 +175,14 @@ func TestTaskRepo_UpdateCategory_PublishesEvent(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	broadcaster := events.NewBroadcaster()
 	repo := NewTaskRepo(db, broadcaster)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
-	// Subscribe to events
 	sub, err := broadcaster.Subscribe()
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	defer broadcaster.Unsubscribe(sub)
 
-	// Create an active task
 	task := &models.Task{
 		ProjectID: "default",
 		Title:     "Category Update Test",
@@ -205,12 +194,10 @@ func TestTaskRepo_UpdateCategory_PublishesEvent(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	// Update category to backlog (should trigger event)
 	if err := repo.UpdateCategory(ctx, task.ID, models.CategoryBacklog); err != nil {
 		t.Fatalf("UpdateCategory: %v", err)
 	}
 
-	// Wait for event with timeout
 	select {
 	case event := <-sub:
 		if event.Type != events.TaskCategoryChanged {
@@ -241,7 +228,7 @@ func TestTaskRepo_FinalizeExecutionCancellationPublishesStatusAndCategoryEvents(
 	broadcaster := events.NewBroadcaster()
 	repo := NewTaskRepo(db, broadcaster)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	sub, err := broadcaster.Subscribe()
 	if err != nil {
@@ -287,7 +274,7 @@ func TestTaskRepo_DeletionPublishesOnlyAfterCommit(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	broadcaster := events.NewBroadcaster()
 	repo := NewTaskRepo(db, broadcaster)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	task := &models.Task{ProjectID: "default", Title: "Delete event", Category: models.CategoryBacklog, Status: models.StatusPending}
 	if err := repo.Create(ctx, task); err != nil {
 		t.Fatal(err)

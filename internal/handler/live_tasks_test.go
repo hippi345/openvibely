@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/openvibely/openvibely/internal/events"
@@ -37,7 +39,7 @@ func watchTaskState(t *testing.T, h *Handler, project string) (*liveTestClient, 
 	// Match the authenticated request context used by aggregate remote reads.
 	e.GET("/events/ws", func(c echo.Context) error {
 		r := c.Request()
-		c.SetRequest(r.WithContext(models.WithPrincipal(r.Context(), models.Principal{UserID: models.BootstrapUserID})))
+		c.SetRequest(r.WithContext(models.WithPrincipal(r.Context(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})))
 		return h.LiveWebSocket(c)
 	})
 	server := httptest.NewServer(e)
@@ -74,7 +76,7 @@ func TestLiveTasksPaneInspectorModelOverrides(t *testing.T) {
 	model := createAgent(t, env.LLMConfigRepo, func(m *models.LLMConfig) { m.Provider = models.ProviderOpenAI; m.Model = "gpt-6.1-sol" })
 	task := createTask(t, env.Handler, "default", "Inspector model", func(tk *models.Task) { tk.AgentID = &model.ID; tk.Status = models.StatusCompleted })
 	effort, tier := "high", "priority"
-	require.NoError(t, env.Handler.taskRepo.SetModelOverrides(t.Context(), task.ID, *model, &effort, &tier))
+	require.NoError(t, env.Handler.taskRepo.SetModelOverrides(targetOwnerContext(t), task.ID, *model, &effort, &tier))
 
 	client, next := watchTaskState(t, env.Handler, "default")
 	next()
@@ -89,7 +91,7 @@ func TestLiveTasksPaneInspectorSettings(t *testing.T) {
 	b := events.NewBroadcaster()
 	stores := teststores.New(t, teststores.WithBroadcaster(b))
 	tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{broadcaster: b}), stores)
-	task := createAutomationLiveBoardTask(t, t.Context(), tc.taskRepo, "default", "Inspector", models.CategoryBacklog)
+	task := createAutomationLiveBoardTask(t, targetOwnerContext(t), tc.taskRepo, "default", "Inspector", models.CategoryBacklog)
 	client, next := watchTaskState(t, tc.handler, "default")
 	next()
 	client.send(t, liveCommand{ID: "pane", Op: "live", TaskPane: true, TaskID: task.ID, ProjectID: "default"})
@@ -106,10 +108,20 @@ func TestLiveTasksPaneInspectorSettings(t *testing.T) {
 	require.Equal(t, models.GitCreatePR, fields["git_auto_action"])
 	require.Equal(t, models.GitGoal, fields["git_auto_trigger"])
 	require.Equal(t, "release", fields["merge_target_branch"])
+	require.Equal(t, "inherit", fields["auto_pr_target"])
+	require.NoError(t, tc.taskRepo.UpdateDetailProperty(actor, task.ID, "auto_pr_target", ""))
+	fields = client.next(t, "pane", "task_inspector").Data.(map[string]any)
+	require.Equal(t, "project", fields["auto_pr_target"])
+	for _, parent := range []string{"https://github.com/team/original", "https://github.com/team/renamed"} {
+		require.NoError(t, tc.taskRepo.UpdateDetailProperty(actor, task.ID, "auto_pr_target", parent))
+		fields = client.next(t, "pane", "task_inspector").Data.(map[string]any)
+		require.Equal(t, "upstream", fields["auto_pr_target"])
+		require.Equal(t, parent, fields["auto_pr_target_url"])
+	}
 
 	task.Prompt = "Review [Tab expansion](ov://task/task_123)"
 	task.GitAutoAction, task.GitAutoTrigger, task.MergeTargetBranch = models.GitOff, models.GitCompletion, ""
-	require.NoError(t, tc.taskRepo.Update(t.Context(), task))
+	require.NoError(t, tc.taskRepo.Update(targetOwnerContext(t), task))
 	fields = client.next(t, "pane", "task_inspector").Data.(map[string]any)
 	require.NotContains(t, fields, "actor_user_id")
 	require.Equal(t, "Review @Tab expansion", fields["prompt"])
@@ -122,7 +134,7 @@ func TestLiveTasksInspectorSave(t *testing.T) {
 	b := events.NewBroadcaster()
 	stores := teststores.New(t, teststores.WithBroadcaster(b))
 	tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{broadcaster: b}), stores)
-	task := createAutomationLiveBoardTask(t, t.Context(), tc.taskRepo, "default", "Inspector", models.CategoryBacklog)
+	task := createAutomationLiveBoardTask(t, targetOwnerContext(t), tc.taskRepo, "default", "Inspector", models.CategoryBacklog)
 	_, next := watchTaskState(t, tc.handler, "default")
 	require.Contains(t, next().Tasks, task.ID)
 	req := httptest.NewRequest(http.MethodPatch, "/tasks/"+task.ID+"/details/property?project_id=default", strings.NewReader("field=priority&value=4"))
@@ -140,7 +152,7 @@ func TestLiveTasksSnapshotAndMutations(t *testing.T) {
 	reads := &countingBoardStore{TaskStore: stores.Stores.Tasks}
 	stores.Stores.Tasks = reads
 	tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{taskGoals: true, broadcaster: b}), stores)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	repo := tc.taskRepo
 	other := createAutomationLiveBoardTask(t, ctx, repo, "default", "Unchanged", models.CategoryBacklog)
 	client, next := watchTaskState(t, tc.handler, "default")
@@ -156,7 +168,7 @@ func TestLiveTasksSnapshotAndMutations(t *testing.T) {
 	require.Equal(t, "Added", added.Tasks[task.ID].Title)
 	before := reads.singles.Load()
 	task.Title = "Renamed"
-	actor := models.WithUserAction(models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID}))
+	actor := models.WithUserAction(models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID}))
 	require.NoError(t, repo.Update(actor, task))
 	edit := next()
 	require.Equal(t, models.BootstrapUserID, edit.Tasks[task.ID].ActorUserID)
@@ -171,7 +183,7 @@ func TestLiveTasksSnapshotAndMutations(t *testing.T) {
 	require.Empty(t, moved.Tasks)
 	require.NotEmpty(t, moved.Positions)
 	// Restoring the same principal for a worker must not inherit a human action.
-	worker := models.WithPrincipal(actor, models.Principal{UserID: models.BootstrapUserID})
+	worker := models.WithPrincipal(actor, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	require.NoError(t, repo.UpdateCategory(worker, task.ID, models.CategoryActive))
 	active := next()
 	require.Empty(t, active.Tasks)
@@ -200,7 +212,7 @@ func TestLiveTasksModelChangeUpdatesOnlyAffectedCard(t *testing.T) {
 		a.Model = "gpt-6.1-sol"
 	})
 	task := createTask(t, tc.handler, "default", "Change model", func(task *models.Task) { task.AgentID = &original.ID })
-	createAutomationLiveBoardTask(t, context.Background(), tc.taskRepo, "default", "Unchanged", models.CategoryBacklog)
+	createAutomationLiveBoardTask(t, targetOwnerContext(t), tc.taskRepo, "default", "Unchanged", models.CategoryBacklog)
 	_, next := watchTaskState(t, tc.handler, "default")
 	initial := next()
 	require.Len(t, initial.Tasks, 2)
@@ -238,7 +250,7 @@ func TestLiveTasksParentDeletionDetachesOnlyDirectChildren(t *testing.T) {
 	first := next()
 	require.Equal(t, parent.ID, first.Tasks[child.ID].Parent)
 	require.Equal(t, child.ID, first.Tasks[grandchild.ID].Parent)
-	_, deleted, err := tc.taskRepo.DeleteWithCleanupManifest(context.Background(), parent.ID, nil)
+	_, deleted, err := tc.taskRepo.DeleteWithCleanupManifest(targetOwnerContext(t), parent.ID, nil)
 	require.NoError(t, err)
 	require.True(t, deleted)
 	patch := next()
@@ -256,7 +268,7 @@ func TestLiveTasksDisablingChainRemovesBlockedChild(t *testing.T) {
 	reads := &countingBoardStore{TaskStore: stores.Stores.Tasks}
 	stores.Stores.Tasks = reads
 	tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{taskGoals: true, broadcaster: b}), stores)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	parent := createAutomationLiveBoardTask(t, ctx, tc.taskRepo, "default", "Parent", models.CategoryBacklog)
 	path := "/tasks/" + parent.ID + "/chain"
 	resp := tc.HTTP().Put(path).WithForm(url.Values{
@@ -308,7 +320,7 @@ func TestLiveBoardDeleteSkipsBoardRead(t *testing.T) {
 			reads := &countingBoardStore{TaskStore: stores.Stores.Tasks}
 			stores.Stores.Tasks = reads
 			tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{taskGoals: true, broadcaster: b}), stores)
-			task := createAutomationLiveBoardTask(t, context.Background(), tc.taskRepo, "default", "Delete me", models.CategoryBacklog)
+			task := createAutomationLiveBoardTask(t, targetOwnerContext(t), tc.taskRepo, "default", "Delete me", models.CategoryBacklog)
 			_, next := watchTaskState(t, tc.handler, "default")
 			require.Contains(t, next().Tasks, task.ID)
 			before := reads.lists.Load()
@@ -338,7 +350,7 @@ func TestLiveBoardCancelSkipsBoardRead(t *testing.T) {
 			reads := &countingBoardStore{TaskStore: stores.Stores.Tasks}
 			stores.Stores.Tasks = reads
 			tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{taskGoals: true, broadcaster: b}), stores)
-			ctx := context.Background()
+			ctx := targetOwnerContext(t)
 			task := createAutomationLiveBoardTask(t, ctx, tc.taskRepo, "default", "Cancel me", models.CategoryActive)
 			require.NoError(t, stores.Fixtures.SetTaskStatus(ctx, task.ID, models.StatusRunning))
 			_, next := watchTaskState(t, tc.handler, "default")
@@ -373,7 +385,7 @@ func TestLiveTaskMovesSkipBoardRead(t *testing.T) {
 				reads := &countingBoardStore{TaskStore: stores.Stores.Tasks}
 				stores.Stores.Tasks = reads
 				tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{taskGoals: true, broadcaster: b}), stores)
-				ctx := context.Background()
+				ctx := targetOwnerContext(t)
 				first := createAutomationLiveBoardTask(t, ctx, tc.taskRepo, "default", "First", models.CategoryBacklog)
 				category := models.CategoryBacklog
 				if op == "status" {
@@ -549,8 +561,9 @@ func TestLiveTasksComposerSettingsInChrome(t *testing.T) {
    sock.close();
  }`)
 			if scenario == "Details and Send recovery" {
-				saved, err := h.taskRepo.TaskModelSettings(t.Context(), task.ID, "")
+				saved, err := h.taskRepo.TaskModelSettings(testOrgContext(t), task.ID, "")
 				require.NoError(t, err)
+				require.NotNil(t, saved)
 				require.Equal(t, a.ID, saved.Config.ID)
 				require.Equal(t, "priority", saved.ServiceTier)
 			}
@@ -588,7 +601,7 @@ func TestLiveTasksComposerAutoSurvivesPriorityAndReopen(t *testing.T) {
  assert(res.ok,'priority change failed');
  await wait(()=>window.openVibelyTasks.tasks.get(taskID)?.priority===4);
  checkAuto();`)
-	saved, err := h.taskRepo.GetByID(t.Context(), task.ID)
+	saved, err := h.taskRepo.GetByID(testOrgContext(t), task.ID)
 	require.NoError(t, err)
 	require.Nil(t, saved.AgentID)
 	runTaskModelScenario(t, e, path, setup+`checkAuto();`)
@@ -604,7 +617,7 @@ func TestLiveTasksDeletedModelReplacementInChrome(t *testing.T) {
 	old := createAgent(t, env.LLMConfigRepo, func(m *models.LLMConfig) { m.Name = "Retired"; m.IsDefault = false })
 	task := createTask(t, h, "default", "Live replacement", func(tk *models.Task) { tk.AgentID = &old.ID; tk.Status = models.StatusCompleted })
 	effort, tier := "high", "priority"
-	require.NoError(t, h.taskRepo.SetModelOverrides(t.Context(), task.ID, *replacement, &effort, &tier))
+	require.NoError(t, h.taskRepo.SetModelOverrides(targetOwnerContext(t), task.ID, *replacement, &effort, &tier))
 	runTaskModelScenario(t, e, "/tasks/"+task.ID+"?project_id=default", `
  const p=document.getElementById('task-thread-form-agent-select');
  await wait(()=>p?._ovModelState && !p.disabled && window.openVibelyTasks?.tasks.has('`+task.ID+`'));
@@ -621,7 +634,7 @@ func TestLiveTasksMentionPreview(t *testing.T) {
 	b := events.NewBroadcaster()
 	stores := teststores.New(t, teststores.WithBroadcaster(b))
 	tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{broadcaster: b}), stores)
-	ctx := t.Context()
+	ctx := targetOwnerContext(t)
 	task := createAutomationLiveBoardTask(t, ctx, tc.taskRepo, "default", "Mention preview", models.CategoryBacklog)
 	prefix := strings.Repeat("界", 280)
 	const link = "[Tab expansion](ov://task/task_123)"
@@ -680,9 +693,47 @@ func testBlockedSwarmGrouping(t *testing.T, category models.TaskCategory) {
  `)
 }
 
+func TestLiveTasksPriorityBatching(t *testing.T) {
+	bus := events.NewBroadcaster()
+	stores := teststores.New(t, teststores.WithBroadcaster(bus))
+	env := wireTestHandler(t, stores.Stores, testHandlerOptions{broadcaster: bus})
+	task := createAutomationLiveBoardTask(t, targetOwnerContext(t), stores.Stores.Tasks, "default", "Priority", models.CategoryBacklog)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(targetOwnerContext(t))
+		defer cancel()
+		updates, err := bus.SubscribeTaskView("default")
+		require.NoError(t, err)
+		defer bus.Unsubscribe(updates)
+		cmd := liveCommand{TaskState: true, ProjectID: "default", updates: updates}
+		start := time.Now()
+		frames := 0
+		env.Handler.streamTasks(ctx, cmd, func(frame liveFrame) bool {
+			frames++
+			patch := frame.Data.(taskPatch)
+			switch frames {
+			case 1:
+				require.True(t, patch.Snapshot)
+				require.NoError(t, stores.Stores.Tasks.UpdateDetailProperty(ctx, task.ID, "priority", "3"))
+			case 2:
+				require.Zero(t, time.Since(start))
+				require.Equal(t, 3, patch.Tasks[task.ID].Priority)
+				for _, value := range []string{"4", "2"} {
+					require.NoError(t, stores.Stores.Tasks.UpdateDetailProperty(ctx, task.ID, "priority", value))
+				}
+			case 3:
+				require.Equal(t, 65*time.Millisecond, time.Since(start))
+				require.Equal(t, 2, patch.Tasks[task.ID].Priority)
+				return false
+			}
+			return true
+		})
+		require.Equal(t, 3, frames)
+	})
+}
+
 func TestLiveTasksMixedActorBatch(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancel(targetOwnerContext(t))
 	defer cancel()
 	task := createAutomationLiveBoardTask(t, ctx, tc.taskRepo, "default", "Original", models.CategoryBacklog)
 	cmd := liveCommand{TaskState: true, ProjectID: "default", updates: make(chan events.TaskEvent, 2)}
@@ -732,4 +783,78 @@ func TestLiveTasksBulkMoveActor(t *testing.T) {
 	}
 	require.Empty(t, p.Positions[other.ID].ActorUserID)
 	require.Empty(t, p.Tasks[other.ID].ActorUserID)
+}
+
+func TestSharedBoardRefreshAfterDelayedMembershipReload(t *testing.T) {
+	stores := teststores.New(t)
+	reads := &countingBoardStore{TaskStore: stores.Stores.Tasks}
+	stores.Stores.Tasks = reads
+	h := wireTestHandler(t, stores.Stores, testHandlerOptions{}).Handler
+	local := createProject(t, h, "Foo")
+	setRepoURL(t, h, local.ID, "https://github.com/acme/foo.git")
+	shared := models.SharedProjectID("github.com/acme/foo")
+
+	// Hold each reload until the immediate board read has already started.
+	load := liveMembers
+	defer func() { liveMembers = load }()
+	connected := make(chan bool)
+	var calls atomic.Int32
+	liveMembers = func(ctx context.Context, handler *Handler, id string) map[string]bool {
+		members := load(ctx, handler, id)
+		if calls.Add(1) > 1 {
+			select {
+			case online := <-connected:
+				if online {
+					members["remote-copy"] = true
+				}
+			case <-ctx.Done():
+			}
+		}
+		return members
+	}
+	_, next := watchTaskState(t, h, shared)
+	require.True(t, next().Snapshot)
+	for _, tc := range []struct {
+		name   string
+		online bool
+		want   int32
+	}{
+		{"unchanged", false, 1},
+		{"reconnect", true, 2},
+		{"still connected", true, 1},
+		{"disconnect", false, 2},
+	} {
+		before := reads.lists.Load()
+		h.remoteSessions.serverChanged(models.BootstrapUserID, "box")
+		require.Eventually(t, func() bool { return reads.lists.Load() > before }, 2*time.Second, 5*time.Millisecond, "immediate read")
+		select {
+		case connected <- tc.online:
+		case <-time.After(2 * time.Second):
+			t.Fatal("membership reload did not start")
+		}
+		count := func() int32 { return reads.lists.Load() - before }
+		if tc.want == 2 {
+			require.Eventually(t, func() bool { return count() == 2 }, 2*time.Second, 5*time.Millisecond, tc.name)
+		}
+		require.Never(t, func() bool { return count() > tc.want }, 150*time.Millisecond, 5*time.Millisecond, tc.name)
+		t.Logf("%s: %d board reads", tc.name, count())
+	}
+}
+
+func TestLiveTasksPaneInspectorLocation(t *testing.T) {
+	b := events.NewBroadcaster()
+	stores := teststores.New(t, teststores.WithBroadcaster(b))
+	tc := testContextFromHandler(t, wireTestHandler(t, stores.Stores, testHandlerOptions{broadcaster: b}), stores)
+	task := createTask(t, tc.handler, "default", "Inspector location", func(tk *models.Task) { tk.Category = models.CategoryBacklog })
+	client, next := watchTaskState(t, tc.handler, "default")
+	next()
+	client.send(t, liveCommand{ID: "pane", Op: "live", TaskPane: true, TaskID: task.ID, ProjectID: "default"})
+	client.next(t, "pane", "task_inspector")
+	ctx := targetOwnerContext(t)
+	require.NoError(t, tc.handler.taskSvc.ArchiveTask(ctx, task.ID))
+	fields := client.next(t, "pane", "task_inspector").Data.(map[string]any)
+	require.NotZero(t, fields["archived_at"])
+	require.NoError(t, tc.handler.taskSvc.TrashTask(ctx, task.ID))
+	fields = client.next(t, "pane", "task_inspector").Data.(map[string]any)
+	require.NotZero(t, fields["trashed_at"])
 }

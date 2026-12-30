@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -24,7 +23,7 @@ func TestLiveWebSocketBrowserReviewCommentSubmission(t *testing.T) {
 	for _, layout := range []string{"inline", "split"} {
 		t.Run(layout, func(t *testing.T) {
 			h, app, repo, executions, _, id := setupReviewHandler(t)
-			ctx := context.Background()
+			ctx := testOrgContext(t)
 			task, err := h.taskRepo.GetByID(ctx, id)
 			require.NoError(t, err)
 			task.Category, task.Status = models.CategoryActive, models.StatusRunning
@@ -48,6 +47,9 @@ func TestLiveWebSocketBrowserReviewCommentSubmission(t *testing.T) {
 			gated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost && r.URL.Path == path+"/reviews" {
 					posts.Add(1)
+					if r.Header.Get("X-OV-Tab-Org") != models.DefaultOrgID {
+						t.Error("missing organization on review submission")
+					}
 					switch r.Header.Get("X-Test-Save-Failure") {
 					case "500":
 						http.Error(w, "save failed", 500)
@@ -86,7 +88,7 @@ const reviewCommentSubmissionRunner = `<script>window.addEventListener('load',as
  const viewer=()=>find('#diff-viewer');
  const rows=text=>Array.from(viewer().querySelectorAll('tr.review-inline-comment[data-review-layout="LAYOUT"] .review-comment-text')).filter(e=>e.textContent===text);
  const rawFetch=window.fetch.bind(window);
- const reviewURL=location.pathname+'/reviews'+location.search;
+ const reviewURL=location.pathname+'/reviews?project_id='+encodeURIComponent(new URLSearchParams(location.search).get('project_id'));
  let attempts=0, release, responseReady=false, failure='';
  // Hold delivery to the save callback; the real POST and live feed run normally.
  window.fetch=async(input,options)=>{

@@ -121,10 +121,10 @@ func TestHandleTelegramSaveHTMXTriggersChannelsRefresh(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assertChannelsRefreshTrigger(t, rec)
 
-	token, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingBotToken)
+	token, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingBotToken)
 	require.NoError(t, err)
 	assert.Equal(t, "test-token", token)
-	richMessages, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingRichMessagesV2)
+	richMessages, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingRichMessagesV2)
 	require.NoError(t, err)
 	assert.Equal(t, "true", richMessages)
 }
@@ -206,26 +206,6 @@ func TestChannelCoreHTMXMutationsTriggerInPlaceChannelsRefresh(t *testing.T) {
 			path: "/channels/discord/remove",
 			form: base,
 		},
-		{
-			name: "email configure",
-			path: "/channels/email/configure",
-			form: func() url.Values {
-				form := base()
-				form.Set("email_provider", service.EmailProviderCustom)
-				form.Set("email_address", "bot@example.com")
-				form.Set("email_password", "app-password")
-				form.Set("email_imap_host", "imap.example.com")
-				form.Set("email_imap_port", "993")
-				form.Set("email_smtp_host", "smtp.example.com")
-				form.Set("email_smtp_port", "587")
-				return form
-			},
-		},
-		{
-			name: "email remove",
-			path: "/channels/email/remove",
-			form: base,
-		},
 	}
 
 	for _, tc := range tests {
@@ -250,7 +230,7 @@ func TestHandleTelegramSaveStoresRichMessagesFalseWhenUnchecked(t *testing.T) {
 
 	rec := htmxPost(e, "/channels/telegram", form)
 	assert.Equal(t, http.StatusOK, rec.Code)
-	richMessages, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingRichMessagesV2)
+	richMessages, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingRichMessagesV2)
 	require.NoError(t, err)
 	assert.Equal(t, "false", richMessages)
 }
@@ -273,7 +253,7 @@ func TestHandleTelegramSaveErrorDoesNotRefreshOrRedirect(t *testing.T) {
 	assert.Empty(t, rec.Header().Get("HX-Refresh"))
 	assert.Empty(t, rec.Header().Get("Location"))
 
-	token, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingBotToken)
+	token, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingBotToken)
 	require.NoError(t, err)
 	assert.Equal(t, "test-token", token)
 }
@@ -333,16 +313,16 @@ func TestHandleTelegramSaveNonHTMXRedirectsToChannels(t *testing.T) {
 	assert.Equal(t, http.StatusSeeOther, rec.Code)
 	assert.Equal(t, "/channels", rec.Header().Get("Location"))
 
-	token, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingBotToken)
+	token, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingBotToken)
 	require.NoError(t, err)
 	assert.Equal(t, "", token)
 }
 
 func TestHandleTelegramRemoveHTMXTriggersChannelsRefreshAndClearsSettings(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	require.NoError(t, h.settingsRepo.Set(context.Background(), service.TelegramSettingBotToken, "test-token"))
-	require.NoError(t, h.settingsRepo.Set(context.Background(), service.TelegramSettingSendResponses, "true"))
-	require.NoError(t, h.settingsRepo.Set(context.Background(), service.TelegramSettingRichMessagesV2, "false"))
+	require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), service.TelegramSettingBotToken, "test-token"))
+	require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), service.TelegramSettingSendResponses, "true"))
+	require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), service.TelegramSettingRichMessagesV2, "false"))
 
 	h.telegramService = &service.TelegramService{}
 
@@ -354,22 +334,22 @@ func TestHandleTelegramRemoveHTMXTriggersChannelsRefreshAndClearsSettings(t *tes
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assertChannelsRefreshTrigger(t, rec)
 
-	token, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingBotToken)
+	token, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingBotToken)
 	require.NoError(t, err)
 	assert.Equal(t, "", token)
-	sendResponses, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingSendResponses)
+	sendResponses, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingSendResponses)
 	require.NoError(t, err)
 	assert.Equal(t, "", sendResponses)
-	richMessages, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingRichMessagesV2)
+	richMessages, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingRichMessagesV2)
 	require.NoError(t, err)
 	assert.Equal(t, "", richMessages)
 }
 
 func TestHandleTelegramRemoveNonHTMXRedirectsToChannelsAndClearsSettings(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	require.NoError(t, h.settingsRepo.Set(context.Background(), service.TelegramSettingBotToken, "test-token"))
-	require.NoError(t, h.settingsRepo.Set(context.Background(), service.TelegramSettingSendResponses, "true"))
-	require.NoError(t, h.settingsRepo.Set(context.Background(), service.TelegramSettingRichMessagesV2, "false"))
+	require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), service.TelegramSettingBotToken, "test-token"))
+	require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), service.TelegramSettingSendResponses, "true"))
+	require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), service.TelegramSettingRichMessagesV2, "false"))
 
 	h.telegramService = &service.TelegramService{}
 
@@ -380,13 +360,13 @@ func TestHandleTelegramRemoveNonHTMXRedirectsToChannelsAndClearsSettings(t *test
 	assert.Equal(t, http.StatusSeeOther, rec.Code)
 	assert.Equal(t, "/channels", rec.Header().Get("Location"))
 
-	token, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingBotToken)
+	token, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingBotToken)
 	require.NoError(t, err)
 	assert.Equal(t, "", token)
-	sendResponses, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingSendResponses)
+	sendResponses, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingSendResponses)
 	require.NoError(t, err)
 	assert.Equal(t, "", sendResponses)
-	richMessages, err := h.settingsRepo.Get(context.Background(), service.TelegramSettingRichMessagesV2)
+	richMessages, err := h.settingsRepo.Get(targetOwnerContext(t), service.TelegramSettingRichMessagesV2)
 	require.NoError(t, err)
 	assert.Equal(t, "", richMessages)
 }
@@ -474,23 +454,6 @@ func TestChannelRemovalResetsAllSettings(t *testing.T) {
 				service.DiscordSettingSendResponses: "",
 			},
 		},
-		{
-			name: "email",
-			path: "/channels/email/remove",
-			resets: map[string]string{
-				service.EmailSettingProvider:                "",
-				service.EmailSettingAddress:                 "",
-				service.EmailSettingPassword:                "",
-				service.EmailSettingIMAPHost:                "",
-				service.EmailSettingIMAPPort:                "",
-				service.EmailSettingSMTPHost:                "",
-				service.EmailSettingSMTPPort:                "",
-				service.EmailSettingPollIntervalSeconds:     "",
-				service.EmailSettingSendResponses:           "",
-				service.EmailSettingSkipAttachments:         "",
-				service.EmailSettingMarkExistingSeenOnStart: "",
-			},
-		},
 	}
 
 	for _, tc := range tests {
@@ -500,14 +463,14 @@ func TestChannelRemovalResetsAllSettings(t *testing.T) {
 				tc.configureHandler(h)
 			}
 			for key := range tc.resets {
-				require.NoError(t, h.settingsRepo.Set(context.Background(), key, "configured"))
+				require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), key, "configured"))
 			}
 
 			rec := htmxPost(e, tc.path, url.Values{})
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			assertChannelsRefreshTrigger(t, rec)
 			for key, expected := range tc.resets {
-				actual, err := h.settingsRepo.Get(context.Background(), key)
+				actual, err := h.settingsRepo.Get(targetOwnerContext(t), key)
 				require.NoError(t, err)
 				assert.Equal(t, expected, actual, key)
 			}
@@ -557,15 +520,6 @@ func TestChannelRemovalPreservesServiceLifecycleBehavior(t *testing.T) {
 				return func() bool { return called }
 			},
 		},
-		{
-			name: "email stop",
-			path: "/channels/email/remove",
-			setup: func(h *Handler) func() bool {
-				svc := &removalEmailService{}
-				h.SetEmailService(svc)
-				return func() bool { return svc.stopped }
-			},
-		},
 	}
 
 	for _, tc := range tests {
@@ -577,15 +531,6 @@ func TestChannelRemovalPreservesServiceLifecycleBehavior(t *testing.T) {
 			assert.True(t, wasCalled())
 		})
 	}
-}
-
-type removalEmailService struct {
-	EmailServiceProvider
-	stopped bool
-}
-
-func (s *removalEmailService) Stop() {
-	s.stopped = true
 }
 
 func TestChannelRemovalSettingFailureDoesNotReportSuccess(t *testing.T) {
@@ -609,7 +554,6 @@ func TestChannelRemovalSettingFailureDoesNotReportSuccess(t *testing.T) {
 			},
 		},
 		{name: "discord fallback", path: "/channels/discord/remove", firstKey: service.DiscordSettingBotToken, failKey: service.DiscordSettingBotUserID},
-		{name: "email", path: "/channels/email/remove", firstKey: service.EmailSettingProvider, failKey: service.EmailSettingAddress},
 	}
 
 	for _, tc := range tests {
@@ -618,8 +562,8 @@ func TestChannelRemovalSettingFailureDoesNotReportSuccess(t *testing.T) {
 			if tc.configureHandler != nil {
 				tc.configureHandler(h)
 			}
-			require.NoError(t, h.settingsRepo.Set(context.Background(), tc.firstKey, "configured"))
-			require.NoError(t, h.settingsRepo.Set(context.Background(), tc.failKey, "configured"))
+			require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), tc.firstKey, "configured"))
+			require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), tc.failKey, "configured"))
 			require.NoError(t, db.Fixtures.FailClearingSetting(t.Context(), tc.failKey))
 
 			for _, htmx := range []bool{true, false} {
@@ -628,8 +572,8 @@ func TestChannelRemovalSettingFailureDoesNotReportSuccess(t *testing.T) {
 					mode = "htmx"
 				}
 				t.Run(mode, func(t *testing.T) {
-					require.NoError(t, h.settingsRepo.Set(context.Background(), tc.firstKey, "configured"))
-					require.NoError(t, h.settingsRepo.Set(context.Background(), tc.failKey, "configured"))
+					require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), tc.firstKey, "configured"))
+					require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), tc.failKey, "configured"))
 
 					req := httptest.NewRequest(http.MethodPost, tc.path, nil)
 					if htmx {
@@ -641,10 +585,10 @@ func TestChannelRemovalSettingFailureDoesNotReportSuccess(t *testing.T) {
 					assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 					assert.Empty(t, rec.Header().Get("HX-Trigger"))
 					assert.Empty(t, rec.Header().Get("Location"))
-					firstValue, err := h.settingsRepo.Get(context.Background(), tc.firstKey)
+					firstValue, err := h.settingsRepo.Get(targetOwnerContext(t), tc.firstKey)
 					require.NoError(t, err)
 					assert.Equal(t, "configured", firstValue, "a failed reset must roll back all credential changes")
-					failedValue, err := h.settingsRepo.Get(context.Background(), tc.failKey)
+					failedValue, err := h.settingsRepo.Get(targetOwnerContext(t), tc.failKey)
 					require.NoError(t, err)
 					assert.Equal(t, "configured", failedValue)
 				})

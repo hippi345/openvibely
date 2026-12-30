@@ -103,6 +103,11 @@ func TestScopedFilesRuntimeWriteEditListDeleteAndExplicitScopes(t *testing.T) {
 		t.Fatalf("grep failed handled=%v isErr=%v err=%v out=%q", handled, isErr, err, out)
 	}
 
+	out, handled, isErr, err = rt.Executor(context.Background(), "grep_search", json.RawMessage(`{"pattern":"gamma","include":"*.md["}`))
+	if !handled || !isErr || err == nil || !strings.Contains(err.Error(), "invalid include") || out != "" {
+		t.Fatalf("invalid grep include handled=%v isErr=%v err=%v out=%q", handled, isErr, err, out)
+	}
+
 	out, handled, isErr, err = rt.Executor(context.Background(), "delete_file", json.RawMessage(`{"file_path":"guide.md"}`))
 	if err != nil || isErr || !handled || !strings.Contains(out, "Deleted guide.md") {
 		t.Fatalf("delete failed handled=%v isErr=%v err=%v out=%q", handled, isErr, err, out)
@@ -140,7 +145,7 @@ func TestScopedFilesRuntimeEditPreservesMemoryFileModeAndCleansTempFiles(t *test
 		t.Fatalf("set memory file mode: %v", err)
 	}
 
-	_, rt, err := buildScopedFilesRuntimeTools(context.Background(), "p1", repo, models.AgentToolConfig{
+	_, rt, err := buildScopedFilesRuntimeTools(testOrgContext(t), "p1", repo, models.AgentToolConfig{
 		ScopedFiles: []models.ScopedFilesConfig{{Directory: ".openvibely/memories", Permissions: []string{"read_write"}}},
 	})
 	if err != nil {
@@ -482,7 +487,7 @@ func TestScopedFilesRuntimeGrepSkipsSymlinkEscapes(t *testing.T) {
 
 func TestScopedFilesRuntimeManagedMemoryStillRedactsSecretLikeContent(t *testing.T) {
 	repo := t.TempDir()
-	_, rt, err := buildScopedFilesRuntimeTools(context.Background(), "p1", repo, models.AgentToolConfig{
+	_, rt, err := buildScopedFilesRuntimeTools(testOrgContext(t), "p1", repo, models.AgentToolConfig{
 		ScopedFiles: []models.ScopedFilesConfig{{Directory: ".openvibely/memories", Permissions: []string{"read_write"}}},
 	})
 	if err != nil {
@@ -534,7 +539,7 @@ func TestScopedFilesRuntimeManagedMemoryDirectoryAliasRedacts(t *testing.T) {
 	if err := os.Symlink(store, filepath.Join(repo, "notes")); err != nil {
 		t.Skipf("directory symlinks unavailable: %v", err)
 	}
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	_, rt, err := buildScopedFilesRuntimeTools(ctx, "p1", repo, models.AgentToolConfig{
 		ScopedFiles: []models.ScopedFilesConfig{{Directory: "notes", Permissions: []string{"read_write"}}},
 	})

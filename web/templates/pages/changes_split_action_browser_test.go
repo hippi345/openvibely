@@ -149,7 +149,7 @@ func TestBrowserFunctional_ChangesSplitActionKeepsColorWhileSaving(t *testing.T)
 		b.evaluate(`(()=>{window.primaryColor=getComputedStyle(document.querySelector('[data-changes-primary]')).backgroundColor;window.heldRequests=[];const original=window.fetch;window.fetch=async function(url,options){const response=await original(url,options);if(String(url).includes('/action-local?')||(new URL(url,location.href).pathname.endsWith('/action-settings')&&options?.method==='POST'))await new Promise(resolve=>window.heldRequests.push(resolve));return response;};return 'ok';})()`)
 		b.click(`[data-changes-mode="local"]`)
 		b.waitFor("save and check held", `String(window.heldRequests.length===2)`, "true")
-		b.waitFor("silent save", `String(document.querySelector('[data-changes-save-state]').hidden)`, "true")
+		b.waitFor("silent save", `String(!document.querySelector('[data-changes-save-state]'))`, "true")
 		b.waitFor("color stable while blocked", `(()=>{const el=document.querySelector('[data-changes-primary]');return !el.disabled&&el.getAttribute('aria-disabled')==='true'&&el.getAttribute('aria-busy')==='true'&&getComputedStyle(el).backgroundColor===window.primaryColor ? 'true' : JSON.stringify({disabled:el.disabled,aria:el.getAttribute('aria-disabled'),busy:el.getAttribute('aria-busy'),color:getComputedStyle(el).backgroundColor,before:window.primaryColor});})()`, "true")
 		b.evaluate(`document.querySelector('[data-changes-primary]').click();fetch('/fixture-state').then(r=>r.json()).then(s=>window.blockedActionCount=s.actions.length);'ok'`)
 		b.waitFor("pending action blocked", `String(window.blockedActionCount===0)`, "true")
@@ -161,6 +161,35 @@ func TestBrowserFunctional_ChangesSplitActionKeepsColorWhileSaving(t *testing.T)
 		b.waitFor("PR color stable", `(()=>{const el=document.querySelector('[data-changes-primary]');return String(!el.disabled&&el.getAttribute('aria-disabled')==='true'&&getComputedStyle(el).backgroundColor===window.primaryColor);})()`, "true")
 		b.evaluate(`window.heldRequests.splice(0).forEach(resolve=>resolve());'ok'`)
 		b.waitFor("PR ready", `String(document.querySelector('[data-changes-primary]').getAttribute('aria-disabled')==='false')`, "true")
+	})
+}
+
+func TestBrowserFunctional_ChangesSplitActionSaveRecovery(t *testing.T) {
+	chrome := chatNavigationChromePath(t)
+	server := worktreeActionsFixture(t, "", nil)
+	defer server.Close()
+	runComposerFocusCDP(t, chrome, server.URL+"/", "git-save-recovery", func(b *composerFocusCDP) {
+		b.waitFor("ready", `String(document.querySelector('[data-changes-primary]')?.getAttribute('aria-disabled')==='false')`, "true")
+		b.click(`[data-changes-settings-toggle]`)
+		b.evaluate(`(()=>{
+		 const original=window.fetch, method=document.querySelector('[data-changes-method]');
+		 window.edits=[];window.errors=[];window.showToast=(message,status)=>errors.push(status);
+		 window.fetch=async(url,options)=>{
+		  if(String(url).includes('/action-settings')&&options?.method==='POST'){
+		   edits.push(JSON.parse(options.body).method);
+		   if(edits.length===1)return new Response('{}',{status:500});
+		   if(edits.length===2)await new Promise(resolve=>window.releaseSave=resolve);
+		  }
+		  return original(url,options);
+		 };
+		 window.edit=value=>{method.value=value;method.dispatchEvent(new Event('change'));};
+		 document.querySelector('[data-changes-mode="local"]').click();edit('ff');edit('squash');return 'ok';
+		})()`)
+		b.waitFor("one toast and latest preference only", `String(errors.join()==='failed'&&edits.join()==='squash'&&document.querySelector('[data-changes-primary]').disabled&&document.querySelector('[data-changes-error]').hidden)`, "true")
+		b.evaluate(`edit('ff');'ok'`)
+		b.waitFor("next edit retries", `String(!!window.releaseSave)`, "true")
+		b.evaluate(`edit('merge');releaseSave();'ok'`)
+		b.waitFor("newest edit wins", `String(edits.join()==='squash,ff,merge'&&errors.length===1&&document.querySelector('[data-changes-primary]').textContent==='Merge'&&document.querySelector('[data-changes-primary]').getAttribute('aria-disabled')==='false')`, "true")
 	})
 }
 
@@ -188,6 +217,56 @@ func TestBrowserFunctional_ChangesSplitActionBranchDropdown(t *testing.T) {
 		b.click(`[data-changes-settings-toggle]`)
 		b.click(`#changes-target-branch`)
 		b.waitFor("full list restored", `String(document.querySelector('[data-changes-branch]').options.length===2&&!!document.querySelector('.ov-changes-options button[value="main"]'))`, "true")
+	})
+}
+
+func TestBrowserFunctional_ChangesSplitActionBranchSearch(t *testing.T) {
+	chrome := chatNavigationChromePath(t)
+	server := worktreeActionsFixture(t, "", nil)
+	defer server.Close()
+	runComposerFocusCDP(t, chrome, server.URL+"/", "changes-branch-search", func(b *composerFocusCDP) {
+		b.waitFor("settings ready", `String(!!document.querySelector('[data-changes-settings-toggle]:enabled'))`, "true")
+		b.evaluate(`window.openVibelyJSON=async(mode,path,options)=>{
+			if(mode!=='git_branches')return fetch(path,options);
+			if(new URL(path,location.href).searchParams.get('page')==='1'){
+				return Response.json({branches:['main','topic.one-more','Topic.one','topicXone'],has_more:true});
+			}
+			await new Promise(resolve=>window.releaseBranches=resolve);
+			return Response.json({branches:['Topic.one','topic.one'],has_more:false});
+		};window.branchMenu=document.querySelector('#changes-split-settings .ov-changes-options');
+		window.branchSearch=branchMenu.querySelector('input');window.branchList=branchMenu.querySelector('[data-options]');'ready'`)
+		b.click(`[data-changes-settings-toggle]`)
+		b.click(`#changes-target-branch`)
+		b.waitFor("search focused while paging", `String(document.activeElement===branchSearch && !!window.releaseBranches)`, "true")
+		b.pressMenuKey("Tab", 9)
+		b.waitFor("Tab enters the results", `String(document.activeElement===branchList.firstElementChild)`, "true")
+		for _, event := range []string{"keyDown", "keyUp"} {
+			b.call("Input.dispatchKeyEvent", map[string]any{"type": event, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "modifiers": 8}, nil)
+		}
+		b.waitFor("Shift+Tab returns to branch search", `String(document.activeElement===branchSearch)`, "true")
+		b.typeText("topic.one")
+		b.waitFor("literal matches without a case-sensitive exact match", `String(branchList.childElementCount===2 && !branchList.querySelector('[data-active]'))`, "true")
+		b.pressMenuKey("Enter", 13)
+		b.waitFor("Enter waits for remaining pages", `String(document.activeElement===branchSearch && document.querySelector('[data-changes-branch]').value==='main')`, "true")
+		b.pressMenuKey("ArrowUp", 38)
+		b.waitFor("wrap to last available branch", `document.activeElement.value`, "Topic.one")
+		b.evaluate(`releaseBranches();'released'`)
+		b.waitFor("next page preserves focus and query without duplicates", `String(branchList.childElementCount===3 && document.activeElement.value==='Topic.one' && branchSearch.value==='topic.one')`, "true")
+		b.pressMenuKey("ArrowDown", 40)
+		b.waitFor("new result is keyboard accessible", `String(document.activeElement===branchList.lastElementChild)`, "true")
+		b.pressMenuKey("ArrowDown", 40)
+		b.waitFor("wrap to search restores exact highlight", `String(document.activeElement===branchSearch && branchList.querySelector('[data-active]')?.value==='topic.one')`, "true")
+		b.pressMenuKey("Enter", 13)
+		b.waitFor("exact branch selected", `String(document.activeElement.id==='changes-target-branch' && document.querySelector('[data-changes-branch]').value==='topic.one')`, "true")
+		b.click(`#changes-target-repo`)
+		b.waitFor("repository picker clears hidden search and focuses selection", `String(!branchSearch.value && !branchSearch.checkVisibility() && document.activeElement===branchList.querySelector('[aria-pressed="true"]'))`, "true")
+		b.pressMenuKey("ArrowUp", 38)
+		b.waitFor("hidden search skipped on wrap", `String(document.activeElement===branchList.lastElementChild)`, "true")
+		b.pressMenuKey("Tab", 9)
+		b.waitFor("Tab out closes options", `String(branchMenu.hidden && !branchMenu.contains(document.activeElement))`, "true")
+		b.click(`#changes-target-repo`)
+		b.pressMenuKey("Escape", 27)
+		b.waitFor("Escape returns to parent menu", `String(document.activeElement.id==='changes-target-repo' && branchMenu.hidden && document.querySelector('#changes-split-settings').matches(':popover-open'))`, "true")
 	})
 }
 
@@ -286,11 +365,20 @@ func TestBrowserFunctional_ChangesSplitActionInitialLoadingDisabled(t *testing.T
 	runComposerFocusCDP(t, chrome, server.URL+"/", "changes-initial-loading", func(b *composerFocusCDP) {
 		b.waitFor("initial ready", `String(document.querySelector('[data-changes-primary]')?.getAttribute('aria-disabled')==='false')`, "true")
 		b.evaluate(`(()=>{const original=window.fetch;window.fetch=async function(url,options){const response=await original(url,options);if(new URL(url,location.href).pathname.endsWith('/action-settings')&&!options?.method)await new Promise(resolve=>window.releaseSettings=resolve);return response;};window.oldSplit=document.querySelector('[data-changes-split]');htmx.ajax('GET','/tasks/layer-task/changes',{target:'#changes-content',swap:'innerHTML'});return 'ok';})()`)
-		b.waitFor("both halves disabled during loading", `(()=>{const el=document.querySelector('[data-changes-primary]');return String(document.querySelector('[data-changes-split]')!==window.oldSplit&&typeof window.releaseSettings==='function'&&el.textContent==='Loading…'&&el.disabled&&document.querySelector('[data-changes-settings-toggle]').disabled&&el.getAttribute('aria-disabled')==='true'&&el.getAttribute('aria-busy')==='true'&&getComputedStyle(el).backgroundColor===getComputedStyle(document.querySelector('[data-changes-settings-toggle]')).backgroundColor);})()`, "true")
+		b.waitFor("disabled action with shimmer and hidden chevron", `(()=>{
+ const el=document.querySelector('[data-changes-primary]'), toggle=document.querySelector('[data-changes-settings-toggle]');
+ const shimmer=el.querySelector('.composer-action-skeleton');
+ return String(document.querySelector('[data-changes-split]')!==window.oldSplit&&typeof window.releaseSettings==='function'&&
+  shimmer?.getBoundingClientRect().width>0&&getComputedStyle(shimmer).backgroundImage.includes('gradient')&&
+  getComputedStyle(toggle.querySelector('svg')).visibility==='hidden'&&el.disabled&&toggle.disabled&&
+  el.getAttribute('aria-disabled')==='true'&&el.getAttribute('aria-busy')==='true'&&
+  getComputedStyle(el).backgroundColor===getComputedStyle(toggle).backgroundColor);
+})()`, "true")
 		b.evaluate(`document.querySelector('[data-changes-primary]').click();fetch('/fixture-state').then(r=>r.json()).then(s=>window.initialActions=s.actions.length);'ok'`)
 		b.waitFor("loading click blocked", `String(window.initialActions===0)`, "true")
 		b.evaluate(`window.releaseSettings();'ok'`)
 		b.waitFor("action ready", `String(!document.querySelector('[data-changes-settings-toggle]').disabled&&document.querySelector('[data-changes-primary]').getAttribute('aria-disabled')==='false'&&document.querySelector('[data-changes-primary]').getAttribute('aria-busy')==='false')`, "true")
+		b.waitFor("action label and chevron visible", `String(!!document.querySelector('[data-changes-primary]').textContent.trim()&&getComputedStyle(document.querySelector('[data-changes-settings-toggle] svg')).visibility==='visible')`, "true")
 	})
 }
 
@@ -474,7 +562,7 @@ func TestBrowserFunctional_ChangesSplitActionComposer(t *testing.T) {
 		 return String(toggle.matches('[aria-expanded="true"]')&&getComputedStyle(toggle).opacity==='1'&&
 		  [...toggle.parentElement.querySelectorAll('.btn')].every(b=>getComputedStyle(b).backgroundColor==='rgba(0, 0, 0, 0)'));
 		})()`, "true")
-		b.waitFor("no preference reminder", `String(document.querySelector('#composer-changes-action [data-changes-save-state]').hidden)`, "true")
+		b.waitFor("no preference reminder", `String(!document.querySelector('#composer-changes-action [data-changes-save-state]'))`, "true")
 		b.evaluate(`window.popupAligned=()=>{
 		 const panel=document.querySelector('#composer-changes-split-settings');
 		 const trigger=document.querySelector('#composer-changes-action .ov-changes-split').getBoundingClientRect();
@@ -571,6 +659,28 @@ func TestBrowserFunctional_ChangesSplitActionLinkedPRPrecedence(t *testing.T) {
 			load(surface + "&pr_state=open")
 			b.waitFor("revisiting restores PR", viewPR, "true")
 		}
+	})
+}
+
+func TestBrowserFunctional_ChangesSplitActionLinkedPRNewTarget(t *testing.T) {
+	chrome := chatNavigationChromePath(t)
+	task := &models.Task{ID: "layer-task", Status: models.StatusCompleted, WorktreeBranch: "task/layer", MergeStatus: models.MergeStatusPending}
+	pr := &models.TaskPullRequest{PRNumber: 42, PRURL: "https://github.com/upstream/repo/pull/42", PRState: "open", BaseBranch: "main"}
+	server := worktreeActionsFixtureWithPR(t, "", nil, task, pr, nil)
+	defer server.Close()
+	runComposerFocusCDP(t, chrome, server.URL+"/", "linked-pr-target", func(b *composerFocusCDP) {
+		b.waitFor("latest PR visible", `String(document.querySelector('#composer-changes-action [data-linked-pr-action][aria-disabled="false"]')?.checkVisibility())`, "true")
+		b.click(`#composer-changes-action [data-changes-settings-toggle]`)
+		b.click(`#composer-changes-target-repo`)
+		b.click(`.ov-changes-options:popover-open button[value="https://github.com/me/repo"]`)
+		b.click(`#composer-changes-target-branch`)
+		b.waitFor("branches available after linking", `String(!!document.querySelector('.ov-changes-options:popover-open button[value="develop"]'))`, "true")
+		b.click(`.ov-changes-options:popover-open button[value="develop"]`)
+		b.clickMenuBackdrop(`#composer-changes-action [data-changes-settings-toggle]`)
+		b.waitFor("create action for the selected destination", `String(document.querySelector('#composer-changes-action [data-changes-primary][aria-disabled="false"]:not([hidden])')?.textContent==='Create PR')`, "true")
+		b.evaluate(`document.addEventListener('htmx:afterRequest',()=>fetch('/fixture-state').then(r=>r.json()).then(s=>window.actionState=s));'ok'`)
+		b.click(`#composer-changes-action [data-changes-primary]`)
+		b.waitFor("manual PR sent to fork", `String(window.actionState?.actions.length===1&&window.actionState.actions[0].base==='develop'&&window.actionState.actions[0].target_repo==='https://github.com/me/repo')`, "true")
 	})
 }
 

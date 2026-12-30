@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,7 +15,7 @@ import (
 )
 
 func TestComposerDestinationModelOptions(t *testing.T) {
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	hub := &remote.Hub{}
 	t.Cleanup(hub.Shutdown)
 	local := teststores.New(t)
@@ -108,17 +107,55 @@ func TestComposerDestinationModelOptions(t *testing.T) {
 	browser := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { e.ServeHTTP(w, signedIn(r)) }))
 	defer browser.Close()
 	client := dialLive(t, browser.URL)
+	localTask := createTask(t, h, "default", "Pending move", backlog)
+	pref := liveCommand{ID: "ui-1", Mode: "server_preference", Fields: url.Values{"user": {models.BootstrapUserID}, "task_id": {localTask.ID}, "destination": {sid}}}
+	otherWindow := dialLive(t, browser.URL)
+	otherWindow.send(t, liveCommand{Op: "server_catalog", ID: "peer"})
+	otherWindow.next(t, "peer", "server_catalog")
+	client.ui(t, pref, 204)
+	otherWindow.next(t, "peer", "server_preferences_changed")
+	read := liveCommand{ID: "ui-1", Mode: "server_preferences", Fields: url.Values{"task_id": {localTask.ID}}}
+	require.Equal(t, sid, otherWindow.ui(t, read, 200).(map[string]any)[localTask.ID])
+	for _, key := range []string{localTask.ID, ""} {
+		value, err := h.settingsRepo.Get(ctx, taskServerKey(ctx, key))
+		require.NoError(t, err)
+		require.Equal(t, sid, value)
+	}
+	checkPicker := func(id, dest string) {
+		view := httptest.NewRecorder()
+		e.ServeHTTP(view, serversRequest(http.MethodGet, "/tasks/"+id+"?tab=chat", nil))
+		require.Equal(t, 200, view.Code)
+		require.Contains(t, view.Body.String(), `data-task-server-switch data-preferred-server="`+dest+`"`)
+	}
+	checkPicker(localTask.ID, sid)
+	pref.ID = "ui-2"
+	pref.Fields.Set("destination", "local")
+	client.ui(t, pref, 204)
+	value, err := h.settingsRepo.Get(ctx, taskServerKey(ctx, localTask.ID))
+	require.NoError(t, err)
+	require.Empty(t, value)
+	checkPicker(localTask.ID, "")
+	pref.ID = "ui-3"
+	pref.Fields.Set("task_id", remoteid.ID(sid, task.ID))
+	client.ui(t, pref, 204)
+	value, err = h.settingsRepo.Get(ctx, taskServerKey(ctx, remoteid.ID(sid, task.ID)))
+	require.NoError(t, err)
+	require.Equal(t, "local", value)
+	checkPicker(remoteid.ID(sid, task.ID), "local")
+	pref.ID = "ui-4"
+	pref.Fields.Set("user", "other")
+	client.ui(t, pref, 400)
 	client.send(t, liveCommand{Op: "task_catalog", ID: "task_catalog", ServerID: sid})
 	snapshot := client.next(t, "task_catalog", "task_catalog").Data.(map[string]any)
-	require.Contains(t, snapshot["html"], remoteid.ID(sid, rm.ID))
-	require.NotContains(t, snapshot["html"], lm.Name)
+	require.Contains(t, catalogJSON(t, snapshot), remoteid.ID(sid, rm.ID))
+	require.NotContains(t, catalogJSON(t, snapshot), lm.Name)
 	require.Contains(t, snapshot["options"], "high")
 	require.Equal(t, remoteid.ID(sid, rm.ID), snapshot["selected"])
 	require.Equal(t, "default", taskCatalogSnapshot(t, e, "default", "")["selected"])
 	added := &models.LLMConfig{Name: "Discovered later", Provider: models.ProviderOpenAI, Model: "gpt-5.5"}
 	require.NoError(t, owner.remoteExecutor.Stores.LLMConfigs.Create(ctx, added))
 	owner.broadcastProviderCatalog()
-	require.Contains(t, client.next(t, "task_catalog", "task_catalog").Data.(map[string]any)["html"], remoteid.ID(sid, added.ID))
+	require.Contains(t, catalogJSON(t, client.next(t, "task_catalog", "task_catalog").Data.(map[string]any)), remoteid.ID(sid, added.ID))
 	save := &liveModelSave{User: models.BootstrapUserID, RememberEffort: true}
 	save.AgentID, save.Effort = remoteid.ID(sid, rm.ID), "medium"
 	client.send(t, liveCommand{Op: "task_model_save", ID: "remote-model", ServerID: sid, ProjectID: remoteid.ID(sid, project.ID), TaskID: remoteid.ID(sid, task.ID), ModelSave: save})
@@ -130,11 +167,16 @@ func TestComposerDestinationModelOptions(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, boardTask)
 	require.Equal(t, "medium", boardTask.BoardModelEffort)
-	client.conn.CloseNow()
+	client.send(t, liveCommand{Op: "server_catalog", ID: "destinations"})
+	catalog := func() any { return client.next(t, "destinations", "server_catalog").Data.(map[string]any)["servers"] }
+	require.Equal(t, []any{map[string]any{"id": sid, "name": "Remote 1"}}, catalog())
 	peer, err := owner.settingsRepo.Get(ctx, taskModelKey(""))
 	require.NoError(t, err)
 	require.Empty(t, peer)
 	hub.Close(models.BootstrapUserID, sid)
+	h.remoteSessions.serverChanged(models.BootstrapUserID, sid)
+	require.Empty(t, catalog())
+	client.conn.CloseNow()
 	r = getCatalog(sid, "")
 	require.NotEqual(t, http.StatusOK, r.Code)
 	require.NotContains(t, r.Body.String(), lm.Name)

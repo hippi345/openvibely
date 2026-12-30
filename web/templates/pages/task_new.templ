@@ -37,7 +37,7 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
    <button id="task-workspace-back" type="button" hidden></button>
    <button id="task-details-opener" type="button" class="sidebar-toggle-btn btn btn-ghost btn-sm btn-square" aria-label="Open details panel" aria-controls="task-details-panel" aria-expanded="false" onclick="window.taskWorkspaceFor(this).togglePanel()"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path class="panel-toggle-fill" d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4Z" stroke="none"/><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg></button>
   </div>
-  <div id="task-workspaces">
+  <div id="task-workspaces" class="task-workspaces">
    @TaskDetailPanel() {
     <div id="tab-details" class="task-tab-panel hidden">
      @NewTaskDetails(agents, agentDefs, NewTaskProjectRow(project, projects))
@@ -124,36 +124,21 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
      // into the draft's other pickers without restarting destination loading.
      root.querySelector('#task-thread-form').addEventListener('composer-model-options-updated', function(event) {
       if (event.target.id !== 'task-thread-form-agent-select') return;
-      syncDetailModels(event.target.parentElement.querySelector('.chat-custom-select-options'), false, true);
       setDetailsModel(root, event.target.dataset.currentValue, event.target.querySelector('.chat-custom-select-label').textContent);
+      syncDetailModels(event.target.parentElement.querySelector('.chat-custom-select-options'), false, true);
      });
      function syncDetailModels(options, loading, preserve) {
+      const models = Array.from(options.querySelectorAll('li[data-value]'), option => ({
+       id: option.dataset.value, name: option.dataset.pickerName || option.textContent, hidden: option.dataset.pickerHidden === 'true'
+      })).filter(model => model.id !== 'default');
       root.querySelector('#task-chain-panel')?.dispatchEvent(new CustomEvent('draft-destination-models', {detail: {
-       loading: loading,
-       preserve: preserve,
-       models: Array.from(options.querySelectorAll('li[data-value]')).filter(function(option) {
-        return option.dataset.value && option.dataset.value !== 'default' && option.dataset.value !== 'auto';
-       }).map(function(option) { return {id: option.dataset.value, name: option.dataset.pickerName || option.textContent, hidden: option.dataset.pickerHidden === 'true'}; })
+       loading, preserve, models: models.filter(model => model.id && model.id !== 'auto')
       }}));
-      var menu = root.querySelector('#task-property-picker [data-options="agent_id"]');
-      var row = root.querySelector('[data-detail-property="agent_id"]');
-      if (!menu || !row) return;
-      menu.replaceChildren();
-      options.querySelectorAll('li[data-value]:not([data-picker-hidden="true"])').forEach(function(option) {
-       if (option.dataset.value === 'default') return;
-       var button = document.createElement('button');
-       button.type = 'button';
-       button.disabled = loading;
-       button.className = 'ov-menu-option w-full';
-       button.dataset.value = option.dataset.value === 'auto' ? '' : option.dataset.value;
-       button.textContent = option.dataset.pickerName || option.textContent;
-       menu.appendChild(button);
-      });
-      if (!preserve) {
-       row.dataset.value = 'default';
-       row.querySelector('[data-property-label]').textContent = 'Model';
-      }
+      const row = root.querySelector('[data-detail-property="agent_id"]');
+      if (!row) return;
+      if (!preserve) setDetailsModel(root, 'default', 'Model');
       row.disabled = loading;
+      root._taskDetailEditors?.replaceModels(models.filter(model => !model.hidden), loading);
      }
      var agentRequest = 0;
      async function refreshDestinationAgents() {
@@ -214,6 +199,7 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
       var input = root.querySelector('#task-thread-form-agent-id');
       if (!picker || !input) return;
       delete picker.dataset.catalogFailed;
+      picker._ovRetryModels = null;
       // A cached server catalog cannot resolve a different project's default.
       var resolvingDefault = destination.value && destination.value !== appliedDestination && !root._explicitModel && !root._pendingDraftModel;
       var options = picker.parentElement.querySelector('.chat-custom-select-options');
@@ -222,10 +208,9 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
       form.dataset.destinationModelsPending = 'true';
       if (send) send.disabled = true;
       window.ovModelPicker?.close();
-      picker.disabled = true;
-      picker.setAttribute('aria-busy', 'true');
       if (resolvingDefault) window.ovModelPicker.pendingTaskModel(picker);
-      else if (picker.hasAttribute('data-model-skeleton') || !preserve) window.ovModelPicker.pendingTaskModel(picker, project);
+      else if (picker.hasAttribute('data-picker-skeleton') || !preserve) window.ovModelPicker.pendingTaskModel(picker, project);
+      else window.ovMenuController.updatePickerLoading(picker, {loading: true});
       if (!preserve) {
        delete root._draftModelReady;
        delete root._explicitModel;
@@ -244,7 +229,7 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
        if (!preserve) root.querySelectorAll('[name="reasoning_effort"], [name="service_tier"]').forEach(function(field) { field.value = ''; });
       }
       if (!project) {
-       window.ovModelPicker?.endTaskLoading(picker);
+       window.ovModelPicker?.endTaskLoading(picker, true);
        picker.querySelector('.chat-custom-select-label').textContent = 'Model';
        delete root._modelRefreshProject;
        form.dataset.destinationModelsPending = 'false';
@@ -265,9 +250,7 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
        if (token !== modelRequest || !root.isConnected) return;
        if (!keepModels || requireFresh) {
         picker.dataset.catalogFailed = 'true';
-        window.ovModelPicker?.endTaskLoading(picker);
-        picker.querySelector('.chat-custom-select-label').textContent = 'Models unavailable';
-        picker.title = 'Select the project again to retry loading its models.';
+        window.ovModelPicker.offerModelRetry(picker, () => refreshDestinationModels(true));
         return;
        }
        // Apply the current draft selection to the last successful catalog.
@@ -275,7 +258,6 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
       } finally {
        if (token === modelRequest) delete root._modelRefreshProject;
       }
-      window.ovModelPicker?.endTaskLoading(picker);
       var destinationID = destination.value;
       // Re-resolve automatic choices only for a new project, never for a
       // background refresh of the same draft. Server switches initialize separately.
@@ -296,7 +278,7 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
       }
       syncDetailModels(options, false, preserve);
       input.value = desiredModel;
-      picker.disabled = false;
+      window.ovModelPicker.endTaskLoading(picker);
       var found = Array.from(options.querySelectorAll('li[data-value]')).some(function(option) { return option.dataset.value === desiredModel; });
       if (!found) {
        picker.dataset.currentValue = desiredModel;
@@ -353,13 +335,13 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
      return candidate && candidate.getAttribute('data-task-id') === '' ? candidate : null;
     }
     function titleDraftKey(pageRoot) {
-     return 'openvibely.new-task-title.' + pageRoot.getAttribute('data-project-id');
+     return (window.openVibelyWorkspacePrefix || '') + 'openvibely.new-task-title.' + pageRoot.getAttribute('data-project-id');
     }
     function titleDraftInput(pageRoot) {
      return pageRoot && pageRoot.querySelector('input[name="title"][form="task-thread-form"]');
     }
     function composerDraftKey(pageRoot) {
-     return 'openvibely.new-task-composer.' + pageRoot.getAttribute('data-project-id');
+     return (window.openVibelyWorkspacePrefix || '') + 'openvibely.new-task-composer.' + pageRoot.getAttribute('data-project-id');
     }
     function saveComposerDraft(pageRoot) {
      if (!pageRoot || pageRoot.__openVibelyTaskCreationSucceeded) return;
@@ -371,7 +353,7 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
       try { sessionStorage.removeItem(composerDraftKey(pageRoot)); } catch (_) {}
       return;
      }
-     var draft = {message: message.value};
+     var draft = {message: message.value, destination: pageRoot.querySelector('#new-task-project')?.value, server: pageRoot.querySelector('[data-composer-server]')?.dataset.currentValue};
      if (pageRoot._draftModelReady || pageRoot._explicitModel || pageRoot._pendingDraftModel) draft.model = model.value;
      if (!pageRoot._explicitModel) draft.inheritModel = true;
      draft.modelOverrides = pageRoot._modelOverrides;
@@ -392,6 +374,15 @@ templ NewTaskContent(project *models.Project, agents []models.LLMConfig, agentDe
      var saved;
      try { saved = JSON.parse(sessionStorage.getItem(composerDraftKey(pageRoot))); } catch (_) { return; }
      if (!saved) return;
+     var project = pageRoot.querySelector('#new-task-project');
+     var projectPicker = pageRoot.querySelector('.chat-project-select');
+     if (project && !project.value && projectPicker) {
+      if (saved.server) projectPicker.dataset.preferredServer = saved.server;
+      if (saved.destination && projectPicker.parentElement.querySelector('li[data-value="' + CSS.escape(saved.destination) + '"]:not([data-offline="true"])')) {
+       project.value = saved.destination;
+       project.dispatchEvent(new Event('change', {bubbles:true}));
+      }
+     }
      var message = pageRoot.querySelector('#task-message-input');
      var model = pageRoot.querySelector('#task-thread-form-agent-id');
      var picker = pageRoot.querySelector('#task-thread-form-agent-select');
@@ -730,50 +721,16 @@ templ NewTaskOptionsRow() {
 }
 
 templ NewTaskAdvancedOptions() {
-<div class="mt-3">
-									<div class="space-y-3">
-										<label class="label cursor-pointer justify-start gap-2 p-0">
-											<input type="checkbox" name="swarm_mode" id="create-task-swarm-mode-toggle" data-merger-required={ models.ErrGitRequiresMerger.Error() } onchange="document.getElementById('create-task-swarm-options').classList.toggle('hidden', !this.checked)" class="toggle toggle-sm toggle-primary"/>
-											<span class="label-text font-medium">Swarm mode</span>
-										</label>
-										<div id="create-task-swarm-options" class="hidden space-y-3">
-											<p class="text-xs opacity-70">Swarm planning starts when the parent task becomes Active. Choose Backlog to defer the planner until you run the task or move it to Active.</p>
-											<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-												<div class="form-control">
-													<label class="label"><span class="label-text">Max workers</span></label>
-													<input type="number" name="swarm_max_workers" class="input input-bordered" min="1" max="8" value="3"/>
-												</div>
-												<div class="form-control">
-													<label class="label"><span class="label-text">Worker isolation</span></label>
-													<select name="swarm_worker_isolation" class="select select-bordered">
-														<option value="worktree" selected>Worktree</option>
-														<option value="read_only">Read only</option>
-													</select>
-												</div>
-											</div>
-											<div class="flex flex-wrap gap-4">
-												<input type="hidden" name="swarm_reviewer_enabled" value="false"/>
-												<label class="label cursor-pointer justify-start gap-2 p-0">
-													<input type="checkbox" name="swarm_reviewer_enabled" value="true" class="checkbox checkbox-sm" checked/>
-													<span class="label-text">Reviewer enabled</span>
-												</label>
-												<input type="hidden" name="swarm_merger_enabled" value="false"/>
-												<label class="label cursor-pointer justify-start gap-2 p-0">
-													<input type="checkbox" name="swarm_merger_enabled" value="true" class="checkbox checkbox-sm" checked/>
-													<span class="label-text">Merger enabled</span>
-												</label>
-											</div>
-										</div>
-									</div>
-								</div>
-
-
+ <label class="mt-3 label cursor-pointer justify-start gap-2 p-0">
+  <input type="checkbox" name="swarm_mode" value="dynamic" id="create-task-swarm-mode-toggle" class="toggle toggle-sm toggle-primary"/>
+  <span class="label-text font-medium">Delegate work to swarm workers</span>
+ </label>
 }
 
 templ NewTaskDetails(agents []models.LLMConfig, agentDefs []persistence.AgentTaskUIOption, projectRows ...templ.Component) {
  <div class="min-w-0">
   @TaskDetailMetrics(&models.Task{Category:models.CategoryActive, Priority:2, AgentID: new("default")}, models.TaskExecutionMetrics{}, agents, "", projectRows...)
-  for _, field := range []struct{ Name, Value string }{{"agent_definition_id",""},{"category","active"},{"priority","2"},{"tag",""},{"goal",""},{"git_auto_action","off"},{"git_auto_trigger","completion"},{"merge_target_branch",""}} {
+  for _, field := range []struct{ Name, Value string }{{"agent_definition_id",""},{"category","active"},{"priority","2"},{"tag",""},{"goal",""},{"git_auto_action","off"},{"git_auto_trigger","completion"},{"auto_pr_target","inherit"},{"merge_target_branch",""}} {
    <input type="hidden" name={ field.Name } value={ field.Value } data-draft-property={ field.Name } form="task-thread-form"/>
   }
   @TaskAutoMergePanel(&models.Task{})

@@ -1831,10 +1831,10 @@ func TestChatInputForm_MessageHistoryNavigationScript(t *testing.T) {
 		`data-message-history-key="openvibely-chat-message-history"`,
 		"var messageHistoryLimit = 50;",
 		"function loadMessageHistory()",
-		"localStorage.getItem(messageHistoryStorageKey)",
+		"localStorage.getItem(workspacePrefix + messageHistoryStorageKey)",
 		"JSON.parse(raw)",
 		"function saveMessageHistory(entries)",
-		"localStorage.setItem(messageHistoryStorageKey, JSON.stringify(entries.slice(-messageHistoryLimit)))",
+		"localStorage.setItem(workspacePrefix + messageHistoryStorageKey, JSON.stringify(entries.slice(-messageHistoryLimit)))",
 		"function rememberSubmittedMessage(message)",
 		"messageHistoryEntries.push(message);",
 		"function handleMessageHistoryKeydown(e)",
@@ -1906,7 +1906,7 @@ func TestChatInputForm_MobileControlsStayContained(t *testing.T) {
 	if !strings.Contains(content, formClass) {
 		t.Fatalf("chat composer shell should fill the shadow gutter without clipping; missing %q", formClass)
 	}
-	if !strings.Contains(content, `var form = wrapper ? wrapper.querySelector('form.chat-input-container') : null;`) {
+	if !strings.Contains(content, `form = form || (wrapper ? wrapper.querySelector('form.chat-input-container') : null);`) {
 		t.Fatal("chat composer script must find the nested form inside the shadow gutter wrapper")
 	}
 	if strings.Contains(content, `chat-input-container rounded-xl p-4 relative w-full`) {
@@ -2405,13 +2405,13 @@ func TestChatInputForm_PersistsPendingAttachmentsAcrossNavigation(t *testing.T) 
 		"window.saveChatPendingAttachmentState = function(formOrID)",
 		"window.restoreChatPendingAttachmentState = function(formOrID)",
 		"targetSession.setAttribute('value', state.sessionID);",
-		"sessionStorage.setItem(key, JSON.stringify(state));",
+		"sessionStorage.setItem(workspacePrefix + key, JSON.stringify(state));",
 		"window.restoreChatPendingAttachmentState(form);",
 		"document.body.addEventListener('htmx:beforeHistorySave'",
 		"document.querySelectorAll('form[data-attachment-state-key]').forEach(function(restoredForm)",
 		"window.saveChatPendingAttachmentState(form);",
 		"delete window._chatPendingAttachmentStates[attachmentStateKey];",
-		"sessionStorage.removeItem(attachmentStateKey);",
+		"sessionStorage.removeItem(workspacePrefix + attachmentStateKey);",
 	} {
 		if !strings.Contains(content, required) {
 			t.Fatalf("pending attachment navigation persistence is missing %q", required)
@@ -6467,5 +6467,31 @@ func TestWindowedExecutionKeepsPlanAndAbsoluteResumeCursor(t *testing.T) {
 		if status == models.ExecRunning && !strings.Contains(html, `data-initial-byte-length="9000000"`) {
 			t.Fatal("stream cursor used suffix length")
 		}
+	}
+}
+
+func TestTaskThreadViewRememberTaskModel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		role   models.SwarmRole
+		status string
+		want   bool
+	}{
+		{"ordinary", models.SwarmRoleNone, "", true},
+		{"dynamic lead", models.SwarmRoleParent, models.DynamicSwarm, true},
+		{"dynamic worker", models.SwarmRoleWorker, models.DynamicSwarm, true},
+		{"legacy lead", models.SwarmRoleParent, "", false},
+		{"legacy worker", models.SwarmRoleWorker, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &models.Task{ID: "task-model", SwarmRole: tc.role, SwarmStatus: tc.status}
+			var buf bytes.Buffer
+			if err := TaskThreadView(task, nil, nil, nil, nil, nil, false, 30).Render(context.Background(), &buf); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(buf.String(), `data-remember-task-model="true"`); got != tc.want {
+				t.Errorf("remember task model = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }

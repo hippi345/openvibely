@@ -18,6 +18,7 @@ func TestSettingsContent_RendersGitHubStatusVariants(t *testing.T) {
 	}{
 		{name: "not configured", status: service.GitHubConnectionStatus{Configured: false}, expectLabel: "Not Configured", expectClass: "badge-ghost"},
 		{name: "not configured with installation", status: service.GitHubConnectionStatus{Configured: false, Connected: true, InstallationID: "123", AccountLogin: "openvibely"}, expectLabel: "Not Configured", expectClass: "badge-ghost"},
+		{name: "token changed", status: service.GitHubConnectionStatus{AuthMode: service.GitHubAuthModePAT, Configured: true, HasPAT: true, PersonalStatus: "Unverified"}, expectLabel: "Unverified", expectClass: "badge-warning"},
 		{name: "not connected", status: service.GitHubConnectionStatus{Configured: true, Connected: false}, expectLabel: "Not Connected", expectClass: "badge-warning"},
 		{name: "connected", status: service.GitHubConnectionStatus{Configured: true, Connected: true, InstallationID: "123", AccountLogin: "openvibely"}, expectLabel: "Connected", expectClass: "badge-success"},
 	}
@@ -27,8 +28,6 @@ func TestSettingsContent_RendersGitHubStatusVariants(t *testing.T) {
 			var buf bytes.Buffer
 			view := defaultChannelsSettingsView("default")
 			view.GitHubStatus = tt.status
-			view.GitHubPrivateKeyValue = "private-key-value"
-			view.GitHubPATValue = "pat-value"
 			view.HasGitHubChannel = tt.status.Configured || tt.status.Connected
 			err := SettingsContent(view).Render(context.Background(), &buf)
 			if err != nil {
@@ -57,11 +56,8 @@ func TestSettingsContent_RendersGitHubStatusVariants(t *testing.T) {
 			if !strings.Contains(out, `onclick="toggleSecretTextareaVisibility('github_app_private_key', this)"`) {
 				t.Fatal("expected GitHub private key visibility toggle")
 			}
-			if !strings.Contains(out, `value="pat-value"`) {
-				t.Fatal("expected stored PAT value to be prefilled in edit dialog")
-			}
-			if !strings.Contains(out, "private-key-value") {
-				t.Fatal("expected stored private key value to be prefilled in edit dialog")
+			if !strings.Contains(out, `name="github_pat"`) || !strings.Contains(out, `name="github_app_private_key"`) {
+				t.Fatal("missing GitHub credential inputs")
 			}
 		})
 	}
@@ -101,12 +97,11 @@ func TestSettingsContent_RendersSharedChannelStatusBadgesAcrossCards(t *testing.
 	view.HasSlackChannel = true
 	view.HasTelegramChannel = true
 	view.HasDiscordChannel = true
-	view.HasEmailChannel = true
+	view.NativeAccounts = testMailbox()
 	view.GitHubStatus = service.GitHubConnectionStatus{Configured: true}
 	view.SlackStatus = service.SlackConnectionStatus{Configured: true, Connected: true, TeamName: "OpenVibely"}
 	view.IsBotRunning = false
 	view.DiscordStatus = service.DiscordConnectionStatus{Configured: true}
-	view.EmailStatus = service.EmailConnectionStatus{Configured: true, Address: "bot@example.com"}
 
 	if err := SettingsContent(view).Render(context.Background(), &buf); err != nil {
 		t.Fatalf("render failed: %v", err)

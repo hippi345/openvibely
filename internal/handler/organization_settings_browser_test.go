@@ -64,6 +64,8 @@ func TestOrganizationSettingsBrowser(t *testing.T) {
  const checkDraft=()=>{if(save().disabled || q('#org-name').value!=='Draft' || bob()?.value!=='admin')throw Error('lost pending changes')};
  try {
  await wait(()=>document.readyState==='complete'&&bob(),'load');
+ if(!q('#org-picker').hidden)throw Error('single organization picker');
+ if(getComputedStyle(q('#organization-container h2')).fontSize!=='11px'||getComputedStyle(q('#organization-container .muted')).opacity!=='0.55'||bob().offsetHeight!==34)throw Error('organization style');
  for(const theme of ['light','dark']){
    document.documentElement.dataset.theme=theme;
    if(getComputedStyle(root()).maxWidth!=='760px'||q('.org-actions button').offsetWidth!==24)throw Error('settings sizing');
@@ -74,6 +76,9 @@ func TestOrganizationSettingsBrowser(t *testing.T) {
  if(!q('[aria-label="New role for alice"]').disabled)throw Error('last owner editable');
  const name=q('#org-name'), original=name.value;
  if(!save().disabled)throw Error('Save enabled initially');
+ edit(name,'😀'.repeat(101));if(!save().disabled || name.checkValidity())throw Error('long name accepted');
+ edit(name,'😀'.repeat(100));if(save().disabled || !name.checkValidity() || name.maxLength!==-1)throw Error('valid emoji name rejected');
+ edit(name,original);
  edit(q('[aria-label="Invitation role"]'),'admin');
  if(!save().disabled)throw Error('invite enabled Save');
  edit(name,'Draft');

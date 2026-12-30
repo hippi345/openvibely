@@ -147,6 +147,8 @@ type AgenticOptions struct {
 	OnToolResult func(name string, output string, isError bool) // called when a tool completes
 	// OnToolBoundarySteering is called after local tool results are appended and before the next model request.
 	OnToolBoundarySteering func(ctx context.Context) (string, error)
+	Mailbox                llmcontracts.MailboxInput
+	OnResponseBoundary     func()
 	// OnLocalSteering claims structured input for an active turn.
 	// It is preferred over OnToolBoundarySteering after sampling and tools finish.
 	// Pending input is drained before the next model request.
@@ -394,6 +396,9 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 		})
 	}
 
+	nativeMail := isChatGPTOAuth && isResponsesLiteWebsocketModel(opts.Model)
+	convertMailboxHistory(inputItems, opts.Mailbox, nativeMail)
+
 	recoveryReady := false
 	defer func() {
 		// Before the first save/send boundary the service request still owns
@@ -530,6 +535,16 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 		inputItems = next
 	}
 
+	// A failed request may already have persisted its unacknowledged mail.
+	// Check only restored history that survived compaction, before the new prompt.
+	initialMail := llmcontracts.UnreplayedMail(inputItems, opts.Mailbox.Initial, func(raw any) string {
+		item, _ := raw.(agenticInputItem)
+		if item["type"] != "agent_message" && item["role"] != "user" {
+			return ""
+		}
+		return openAIInputItemContentText(item["content"])
+	})
+
 	// Add current prompt with optional attachments
 	if len(opts.Attachments) > 0 {
 		content := make([]any, 0, 1+len(opts.Attachments))
@@ -559,7 +574,20 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 		})
 	}
 
+	appendMail := func(batch []llmcontracts.AgentMessage) {
+		for _, m := range batch {
+			appendInput(agentMailboxItem(m, nativeMail))
+		}
+	}
+	appendMail(initialMail)
+
 	var allText strings.Builder
+	startRevisedAnswer := func() {
+		allText.Reset()
+		if opts.OnResponseBoundary != nil {
+			opts.OnResponseBoundary()
+		}
+	}
 	persistSteeringHistory := opts.InitialInputCommit
 	firstChanged := 0
 	persistedGeneration := compactionGeneration
@@ -634,6 +662,9 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 		var partialText strings.Builder
 		streamOpts := *opts
 		streamOpts.responseText = &partialText
+		if turn+1 >= opts.MaxTurns {
+			streamOpts.Mailbox.Pending = nil
+		}
 
 		turnResult, err := doResponsesStreamTurn(ctx, c, opts.Model, httpretry.StreamTurnPolicy{
 			RetryableError: func(err error) bool {
@@ -726,24 +757,27 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 			imageGenerationInput = append([]any(nil), inputItems...)
 		}
 
-		// If no tool calls, we're done
+		// A completed response can race both steering and worker results.
 		if len(turnResult.toolCalls) == 0 {
+			claimSteering := true
 			if opts.HasPendingSteering != nil {
 				pending, checkErr := opts.HasPendingSteering(ctx)
 				if checkErr != nil {
 					return nil, fmt.Errorf("check pending steering: %w", checkErr)
 				}
-				if !pending {
-					break
-				}
-				inputItems, err = compactIfNeeded(inputItems, tokenLedger.projectedTokens(nil), false)
-				if err != nil {
-					return nil, fmt.Errorf("turn %d compaction: %w", turn+1, err)
+				claimSteering = pending
+				if pending {
+					inputItems, err = compactIfNeeded(inputItems, tokenLedger.projectedTokens(nil), false)
+					if err != nil {
+						return nil, fmt.Errorf("turn %d compaction: %w", turn+1, err)
+					}
 				}
 			}
-			localSteering, err = claimLocalSteeringAtBoundary(ctx, opts, false)
-			if err != nil {
-				return nil, fmt.Errorf("turn %d claim local steering: %w", turn+1, err)
+			if claimSteering {
+				localSteering, err = claimLocalSteeringAtBoundary(ctx, opts, false)
+				if err != nil {
+					return nil, fmt.Errorf("turn %d claim local steering: %w", turn+1, err)
+				}
 			}
 			if !localSteering.empty() {
 				// Legacy standalone callers may not supply a non-consuming peek.
@@ -768,8 +802,24 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 					}
 					persistSteeringHistory = localSteering.Commit
 				}
+				mail, mailErr := opts.Mailbox.Next(ctx)
+				if mailErr != nil {
+					return nil, mailErr
+				}
+				appendMail(mail)
+				if len(mail) > 0 {
+					startRevisedAnswer()
+				}
 				// A user follow-up does not consume the agentic tool-loop budget.
 				turn--
+				continue
+			}
+			more, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail)
+			if err != nil {
+				return nil, err
+			}
+			if more {
+				startRevisedAnswer()
 				continue
 			}
 			break
@@ -921,6 +971,9 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 			turn--
 		} else {
 			pendingAsyncDeliveries = append([]AsyncToolCallRecord(nil), deliveryRecords...)
+		}
+		if _, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail); err != nil {
+			return nil, err
 		}
 	}
 	if persistSteeringHistory != nil || opts.OnHistory != nil || opts.OnHistoryChanged != nil || opts.OnReplayChanged != nil {
@@ -1838,6 +1891,7 @@ func (c *Client) compactAgenticInputItemsViaResponsesV2(ctx context.Context, inp
 	compactionOpts.OnToolUse = nil
 	compactionOpts.OnToolResult = nil
 	// Compaction must not consume user steering intended for the next model turn.
+	compactionOpts.Mailbox = llmcontracts.MailboxInput{}
 	compactionOpts.OnToolBoundarySteering = nil
 	compactionOpts.OnLocalSteering = nil
 	compactionOpts.LocalSteeringWakeup = nil
@@ -2532,6 +2586,49 @@ func statelessOAuthOutputItems(items []any) []any {
 	return filtered
 }
 
+// The destination model determines the wire format, including when two
+// Responses models share a provider. Replace entries in the request slice
+// only, since the original maps may belong to a saved checkpoint.
+func convertMailboxHistory(items []any, box llmcontracts.MailboxInput, native bool) {
+	for i, raw := range items {
+		item, ok := raw.(agenticInputItem)
+		if !ok {
+			continue
+		}
+		if !native {
+			if item["type"] == "agent_message" {
+				items[i] = agentMailboxItem(llmcontracts.AgentMessage{Text: openAIInputItemContentText(item["content"])}, false)
+			}
+			continue
+		}
+		if box.Recipient == "" || item["type"] != "message" || item["role"] != "user" {
+			continue
+		}
+		text, ok := item["content"].(string)
+		if !ok {
+			blocks, _ := item["content"].([]any)
+			if len(blocks) != 1 {
+				continue
+			}
+			part, _ := blocks[0].(map[string]any)
+			if part["type"] != "input_text" {
+				continue
+			}
+			text, _ = part["text"].(string)
+		}
+		if author := models.TaskMailSender(text); author != "" && !box.UserQuotes[text] {
+			items[i] = agentMailboxItem(llmcontracts.AgentMessage{Author: author, Recipient: box.Recipient, Text: text}, true)
+		}
+	}
+}
+
+func agentMailboxItem(m llmcontracts.AgentMessage, native bool) agenticInputItem {
+	if !native || m.Author == "" {
+		return agenticInputItem{"type": "message", "role": "user", "content": m.Text}
+	}
+	return agenticInputItem{"type": "agent_message", "author": m.Author, "recipient": m.Recipient, "content": []any{map[string]any{"type": "input_text", "text": m.Text}}}
+}
+
 func appendLocalSteeringInput(inputItems []any, steering LocalSteeringInput) ([]any, error) {
 	messages := steering.Messages
 	if len(messages) == 0 {
@@ -2823,7 +2920,7 @@ func (c *Client) sendAgenticTurnOnce(ctx context.Context, inputItems []any, tool
 				opts.OnToolResult(name, output, isError)
 			}
 		}
-		result, wsErr := c.parseAgenticEventsCapturingText(body, onText, onThinking, onToolUse, onToolResult, opts.responseText)
+		result, wsErr := c.parseAgenticEvents(ctx, body, onText, onThinking, onToolUse, onToolResult, opts.responseText, opts.Mailbox.Pending)
 		body.Close()
 		if wsErr != nil && useWebsocket && shouldFallbackResponsesWebsocket(ctx, wsErr) {
 			c.responsesTransportState.disableWebsocket()
@@ -2880,25 +2977,23 @@ func (c *Client) sendAgenticTurnOnce(ctx context.Context, inputItems []any, tool
 		return nil, httpretry.NewResponseError(resp, fmt.Errorf("POST %q: %d %s %s", endpoint, resp.StatusCode, http.StatusText(resp.StatusCode), trimmed))
 	}
 
-	result, err := c.parseAgenticStreamCapturingText(resp.Body, opts.OnText, opts.OnThinking, opts.OnToolUse, opts.OnToolResult, opts.responseText)
+	result, err := c.parseAgenticEvents(ctx, newResponsesEventIterator(resp.Body), opts.OnText, opts.OnThinking, opts.OnToolUse, opts.OnToolResult, opts.responseText, opts.Mailbox.Pending)
 	if err != nil {
 		return result, httpretry.NewStreamError(err)
 	}
 	return result, nil
 }
 
-func (c *Client) parseAgenticStreamCapturingText(body io.Reader, onText func(string), onThinking func(string), onToolUse func(string, json.RawMessage), onToolResult func(string, string, bool), textBuilder *strings.Builder) (*agenticTurnResult, error) {
-	return c.parseAgenticEventsCapturingText(newResponsesEventIterator(body), onText, onThinking, onToolUse, onToolResult, textBuilder)
-}
-
-func (c *Client) parseAgenticEventsCapturingText(scanner *responsesEventIterator, onText func(string), onThinking func(string), onToolUse func(string, json.RawMessage), onToolResult func(string, string, bool), textBuilder *strings.Builder) (*agenticTurnResult, error) {
+func (c *Client) parseAgenticEvents(ctx context.Context, scanner *responsesEventIterator, onText func(string), onThinking func(string), onToolUse func(string, json.RawMessage), onToolResult func(string, string, bool), textBuilder *strings.Builder, pending func(context.Context) bool) (*agenticTurnResult, error) {
 	result := &agenticTurnResult{}
 	if textBuilder == nil {
 		textBuilder = &strings.Builder{}
 	}
 	textStart := textBuilder.Len()
 	var completed map[string]any
+	var activeID string
 	sawThinking := false
+	toolStarted := false
 
 	// Track function calls being built incrementally
 	type fnCallState struct {
@@ -2965,6 +3060,8 @@ func (c *Client) parseAgenticEventsCapturingText(scanner *responsesEventIterator
 			continue
 		}
 		switch typ {
+		case "response.created", "response.in_progress":
+			activeID = responseIDFromEvent(ev)
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			if onThinking != nil {
 				delta := stringFromAny(ev["delta"])
@@ -2993,6 +3090,9 @@ func (c *Client) parseAgenticEventsCapturingText(scanner *responsesEventIterator
 			if item, ok := ev["item"].(map[string]any); ok {
 				itemType := stringFromAny(item["type"])
 				idx := intFromAny(ev["output_index"])
+				if itemType != "reasoning" && itemType != "message" {
+					toolStarted = true
+				}
 				if itemType == "function_call" {
 					emitter.FlushBoundary()
 					fnCalls[idx] = &fnCallState{
@@ -3101,6 +3201,30 @@ func (c *Client) parseAgenticEventsCapturingText(scanner *responsesEventIterator
 						}
 					}
 				}
+				// Only interrupt between complete non-final items, before any tool starts.
+				if itemType != "reasoning" && itemType != "message" {
+					toolStarted = true
+				}
+				phase := stringFromAny(item["phase"])
+				eligible := itemType == "reasoning" || (itemType == "message" && item["role"] == "assistant" && (phase == "commentary" || phase == "partial_answer"))
+				if eligible && !toolStarted && scanner.interrupt != nil && activeID != "" && pending != nil && pending(ctx) {
+					emitter.Flush()
+					result.text = textBuilder.String()[textStart:]
+					result.stopReason = "mailbox"
+					// Only usage survives the interruption. If the server rejects it or
+					// disconnects, continue with mail without replaying this request.
+					if scanner.interrupt(activeID) {
+						if scanner.Scan() {
+							terminal := decodeResponsesComplexEvent(scanner.event.data)
+							response, _ := terminal["response"].(map[string]any)
+							result.recordUsage(response)
+						}
+						if ctx.Err() != nil {
+							return result, ctx.Err()
+						}
+					}
+					return result, nil
+				}
 			}
 
 		case "response.failed", "response.incomplete", "response.error", "error":
@@ -3142,9 +3266,7 @@ func (c *Client) parseAgenticEventsCapturingText(scanner *responsesEventIterator
 		}
 		result.responseID = stringFromAny(completed["id"])
 		result.model = stringFromAny(completed["model"])
-		result.inputTokens, result.outputTokens = extractUsage(completed)
-		result.cachedInputTokens = extractCachedInputTokens(completed)
-		result.reasoningTokens = extractReasoningTokens(completed)
+		result.recordUsage(completed)
 		result.stopReason = responseStopReasonMap(completed)
 	}
 	if result.stopReason == "" {
@@ -3152,6 +3274,12 @@ func (c *Client) parseAgenticEventsCapturingText(scanner *responsesEventIterator
 	}
 
 	return result, nil
+}
+
+func (r *agenticTurnResult) recordUsage(response map[string]any) {
+	r.inputTokens, r.outputTokens = extractUsage(response)
+	r.cachedInputTokens = extractCachedInputTokens(response)
+	r.reasoningTokens = extractReasoningTokens(response)
 }
 
 type providerNativeToolEvent struct {

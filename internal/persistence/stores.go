@@ -131,13 +131,14 @@ type AutomationStore interface {
 	GitHubIssueResourceForTask(ctx context.Context, projectID string, taskID string) (string, error)
 	GitHubIssueTaskProvenance(ctx context.Context, projectID string, taskID string) (*AutomationGitHubIssueTaskProvenance, error)
 	HasAutomationConfirmationInput(ctx context.Context, marker AutomationConfirmationInputMarker) (bool, error)
+	HasPullRequestReview(ctx context.Context, projectID string, automationID string, taskID string, resourceID string) (bool, error)
 	IsCurrentActiveBinding(ctx context.Context, projectID string, binding models.AutomationBinding) (bool, error)
 	LeaseNextDispatch(ctx context.Context, claimant string, now time.Time, lease time.Duration) (*models.AutomationDispatch, error)
 	ListAbandonedQueuedDispatches(ctx context.Context, limit int) ([]models.AutomationDispatch, error)
 	ListAutomationActivities(ctx context.Context, projectID string, automationID string, invocationID string, workItemID string, limit int, cursorValue string) (models.AutomationActivityPage, error)
 	ListAutomationInvocationNodeIDs(ctx context.Context, projectID string, automationID string, invocationID string, limit int) ([]string, error)
 	ListAutomationInvocations(ctx context.Context, projectID string, automationID string, limit int, cursorValue string) (models.AutomationInvocationPage, error)
-	ListAutomationPullRequests(ctx context.Context, projectID string, automationID string, limit int) ([]models.TaskPullRequest, error)
+	ListAutomationPullRequests(ctx context.Context, projectID string, automationID string, limit int) ([]models.AutomationPullRequest, error)
 	ListAutomationTransitions(ctx context.Context, projectID string, automationID string, invocationID string, workItemID string, limit int, cursorValue string) (models.AutomationTransitionPage, error)
 	ListAutomationWorkItems(ctx context.Context, projectID string, automationID string, status string, limit int, cursorValue string) (models.AutomationWorkItemPage, error)
 	ListAutomationsWithStaleExternalPullRequests(ctx context.Context, staleBefore time.Time, limit int) ([][2]string, error)
@@ -477,7 +478,7 @@ type LifecycleStore interface {
 	FindExecutionByIdempotencyKey(ctx context.Context, key string) (*models.LifecycleExecution, error)
 	GetExecutionForTaskProject(ctx context.Context, taskID string, executionID string, projectID string) (*models.LifecycleExecution, bool, error)
 	HooksByAgent(ctx context.Context, agentID string) ([]models.AgentLifecycleHook, error)
-	HooksForWhen(ctx context.Context, when models.LifecycleWhen) ([]models.AgentLifecycleHook, error)
+	HooksForWhen(ctx context.Context, when models.LifecycleWhen, projectID string) ([]models.AgentLifecycleHook, error)
 	ListExecutionEventsForProject(ctx context.Context, lifecycleExecutionID string, projectID string) ([]models.LifecycleExecutionEvent, bool, error)
 	ListExecutionsForTaskNewerPage(ctx context.Context, taskID string, limit int, afterValue string) (models.LifecycleExecutionPage, error)
 	ListExecutionsForTaskPage(ctx context.Context, taskID string, limit int, cursorValue string) (models.LifecycleExecutionPage, error)
@@ -630,6 +631,8 @@ type TaskGoalStore interface {
 
 // TaskPullRequestStore persists task pull request records.
 type TaskPullRequestStore interface {
+	MarkAutomationRefreshed(ctx context.Context, automationID string, pull models.AutomationPullRequest) error
+	RefreshStateIfCurrent(ctx context.Context, automationID string, pull models.AutomationPullRequest, state, liveURL string) (bool, error)
 	GetPendingHead(ctx context.Context, taskID, repoURL, branch string) (string, error)
 	SavePendingHead(ctx context.Context, taskID, repoURL, branch, sha string) error
 	GetByTaskID(ctx context.Context, taskID string) (*models.TaskPullRequest, error)
@@ -647,6 +650,13 @@ type TaskModelSaver interface {
 
 // TaskStore persists tasks and their lifecycle state.
 type TaskStore interface {
+	ListHiddenTasks(ctx context.Context, projectID string, trash bool) ([]models.Task, error)
+	SetTaskVisibility(ctx context.Context, projectID, taskID, action string) (bool, error)
+	SetTaskPinned(ctx context.Context, projectID, taskID string, pinned bool) error
+	ListExpiredTrash(ctx context.Context, cutoff time.Time) ([]models.Task, error)
+	DeleteWithCleanupManifestIfTrashed(ctx context.Context, projectID, taskID string, cutoff time.Time, beforeDelete func(TaskDeletionManifest) error) (TaskDeletionManifest, bool, error)
+	ListAutoArchiveCandidates(ctx context.Context, cutoff time.Time) ([]models.Task, error)
+	AutoArchiveTask(ctx context.Context, projectID, taskID string, cutoff time.Time) (bool, error)
 	GetTaskChecklist(ctx context.Context, taskID string) (models.TaskChecklist, error)
 	SaveTaskChecklist(ctx context.Context, taskID string, state models.TaskChecklist) (models.TaskChecklist, bool, error)
 	GetTaskMove(ctx context.Context, taskID string) (*models.TaskMove, error)
@@ -661,10 +671,12 @@ type TaskStore interface {
 	// IsPageConversation checks durable ownership, even if category was changed.
 	IsPageConversation(context.Context, string) (bool, error)
 	UpdatePreservingTitle(ctx context.Context, task *models.Task) error
+	UpdateTaskSettings(ctx context.Context, before, task *models.Task) error
 	UpdateGeneratedTitle(ctx context.Context, id, expectedTitle, expectedPrompt, title string) (bool, error)
 	TaskModelSettings(ctx context.Context, taskID, selectedID string) (*models.TaskModelSettings, error)
 	SetModelOverrides(ctx context.Context, taskID string, agent models.LLMConfig, effort, tier *string) error
 	ActivateAllBacklog(ctx context.Context, projectID string) (int, error)
+	ActivateBlockedChild(ctx context.Context, child *models.Task) error
 	ActivateAutomationChainedTask(ctx context.Context, parent models.Task, child *models.Task, event AutomationProjectionEvent) (*models.AutomationWorkItem, *models.AutomationActivity, bool, error)
 	ActiveMergeConflictOwner(ctx context.Context, projectID string) (string, error)
 	AdmitScheduledCalendarOccurrence(ctx context.Context, schedule models.Schedule, now time.Time, next *time.Time) (bool, error)
@@ -735,6 +747,7 @@ type TaskStore interface {
 	ReclaimStaleQueuedTask(ctx context.Context, id string, staleDuration time.Duration) (bool, error)
 	ReorderTask(ctx context.Context, taskID string, newPosition int, projectScope ...string) error
 	ReorderTaskRelative(ctx context.Context, taskID, anchorID string, before bool, projectScope string) error
+	ReserveScheduledRun(ctx context.Context, id string) (*ActiveLaneTaskAdmission, error)
 	ReserveCalendarPlanner(ctx context.Context, parentID string, makePlanner func(*models.Task) (*models.Task, error)) (*ActiveLaneTaskAdmission, error)
 	ResetOrphanedRunning(ctx context.Context) (int, error)
 	RestoreBoardState(ctx context.Context, task models.Task) error
@@ -802,7 +815,7 @@ type ThreadInputStore interface {
 	ClaimQueuedForChatExecution(ctx context.Context, inputID string, task *models.Task, exec *models.Execution, slackContext *models.SlackTaskContext, emailContext *models.EmailTaskContext, discordContext *models.DiscordTaskContext) error
 	ClaimQueuedForTaskExecutionWithModel(ctx context.Context, inputID string, exec *models.Execution, expectedAgentID *string, agent *models.LLMConfig) error
 	ClaimQueuedForPageExecution(context.Context, string, *models.Execution) error
-	ClearProviderSteering(ctx context.Context, steeringIDs []string) error
+	ClearProviderSteering(ctx context.Context, runExecutionID string, steeringIDs []string) error
 	CommitLocalSteering(ctx context.Context, commit LocalSteeringCommit) error
 	ConvertQueuedToSteering(ctx context.Context, id string, runExecutionID string, expectedTurnID string) (*models.ThreadInput, error)
 	CreateQueued(ctx context.Context, input *models.ThreadInput) error
@@ -820,7 +833,7 @@ type ThreadInputStore interface {
 	ListRecoverableQueuedChatProjectIDsAfter(ctx context.Context, afterProjectID string, limit int) ([]string, error)
 	ListRecoverableQueuedTaskIDsAfter(ctx context.Context, afterTaskID string, limit int) ([]string, error)
 	MarkApplied(ctx context.Context, id string, runExecutionID string, turnID string) error
-	MarkProviderSteeringAmbiguous(ctx context.Context, steeringIDs []string) error
+	MarkProviderSteeringAmbiguous(ctx context.Context, runExecutionID string, steeringIDs []string) error
 	PreparePendingSteering(ctx context.Context, runExecutionID string, turnID string) ([]models.ThreadInput, error)
 	PreparePendingTextSteering(ctx context.Context, runExecutionID string, turnID string) ([]models.ThreadInput, error)
 	ReleaseExpiredEditHolds(ctx context.Context) ([]models.ThreadInput, error)

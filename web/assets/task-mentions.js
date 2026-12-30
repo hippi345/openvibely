@@ -49,6 +49,7 @@
             if (ref.userID) chip.dataset.userMention = ref.userID;
             else {
                 chip.type = 'button';
+                chip.title = ref.title;
                 chip.dataset.taskMention = ref.id;
                 if (ref.project) chip.dataset.originProject = ref.project;
             }
@@ -322,8 +323,13 @@
             const [start, end] = editor.getSelection();
             if (start !== end) return;
             const back = event.key === 'Backspace';
-            const ref = editorRefs(editor, editor.value).find(r => back ? r.end === start : r.start === start);
-            if (ref) { event.preventDefault(); replace(editor, ref.start, ref.end, ''); }
+            const text = editor.value;
+            // Deleting the picker's trailing space natively can move WebKit's
+            // caret to the start of the editor. Remove it with the badge.
+            const trailingSpace = back && text[start - 1] === ' ' && (start === text.length || text[start] === '\n');
+            const edge = trailingSpace ? start - 1 : start;
+            const ref = editorRefs(editor, text).find(r => back ? r.end === edge : r.start === edge);
+            if (ref) { event.preventDefault(); replace(editor, ref.start, back ? start : ref.end, ''); }
         });
         editor.addEventListener('drop', e => e.preventDefault());
     }
@@ -392,7 +398,7 @@
         search.placeholder = people ? 'Search people and tasks' : 'Search Tasks';
         root.querySelector('label').textContent = search.placeholder;
         dialog.setAttribute('aria-label', people ? 'Mention a person or link a task' : 'Select Task');
-        search.value = '';
+        const ui = picker.searchable(root);
         results.replaceChildren();
         const events = new AbortController();
         const observer = new ResizeObserver(() => {
@@ -400,8 +406,14 @@
             else picker.position(root);
         });
         observer.observe(root.mentionAnchor);
+        window.addEventListener('focus', () => {
+            if (!dialog.open) return;
+            results.scrollTo(0, Math.max(0, results.scrollTop));
+        }, {signal:events.signal});
+        let searchTimer;
         function finish(insertion) {
             if (events.signal.aborted) return;
+            clearTimeout(searchTimer);
             events.abort();
             observer.disconnect();
             visibility.disconnect();
@@ -431,6 +443,11 @@
             pendingKey = false;
             results.inert = true;
             window.htmx.trigger(search, 'htmx:abort');
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => {
+                searchTimer = null;
+                if (dialog.open && root.mentionScopeCurrent()) window.htmx.trigger(search, 'search');
+            }, 200);
         }, {signal:events.signal});
         root.addEventListener('htmx:configRequest', event => {
             event.detail.parameters.mention_project = target || project;
@@ -439,10 +456,13 @@
         root.addEventListener('htmx:afterSwap', () => {
             results.inert = false;
             if (!dialog.open) return;
-            const rows = Array.from(results.querySelectorAll('[data-searchable-selector-option]'));
-            const query = search.value.trim().toLowerCase();
-            const exact = query && (rows.find(row => row.dataset.mentionUsername?.toLowerCase() === query.replace(/^@/, '')) ||
-                rows.find(row => row.querySelector('.truncate')?.textContent.trim().toLowerCase() === query));
+            results.scrollTo(0, 0);
+            const rows = ui.items();
+            const query = search.value.trim();
+            const username = window.ovMenuController.searchPattern(query.replace(/^@/, ''), true);
+            const title = window.ovMenuController.searchPattern(query, true);
+            const exact = query && (rows.find(row => row.dataset.mentionUsername && username.test(row.dataset.mentionUsername)) ||
+                rows.find(row => title.test(row.querySelector('.truncate')?.textContent.trim() ?? '')));
             if (pendingKey) (exact || rows[0])?.click();
             else if (pasted && exact && !exact.dataset.mentionUsername && rows.length === 1) exact.click();
             else if (exact) {
@@ -470,9 +490,25 @@
             finish(link(row.querySelector('.truncate').textContent, id, input.dataset.mentionProject === owner ? null : owner));
         }, {signal:events.signal});
         search.addEventListener('keydown', event => {
-            if (event.isComposing) return;
+            if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
             if ((event.key === 'Enter' || event.key === 'Tab') && (results.inert || !results.childElementCount)) {
-                event.preventDefault(); pendingKey = true;
+                event.preventDefault();
+                // A single matching row in the complete task menu can be picked
+                // directly during the debounce. Never guess across people,
+                // shared checkouts, filtered responses or in-flight searches.
+                const query = search.value.trim().toLowerCase();
+                if (searchTimer && !people && scope === project && root.mentionScopeCurrent() &&
+                    query && /^[ -~]+$/.test(query)) {
+                    const rows = results.querySelectorAll('[data-complete-task-list] [data-searchable-selector-option]');
+                    const matches = Array.from(rows).filter(row => row.dataset.selectorProject === project &&
+                        row.querySelector('[data-selector-title]').textContent.replace(/[A-Z]/g, c => c.toLowerCase()).includes(query));
+                    if (matches.length === 1) {
+                        results.inert = false;
+                        matches[0].click();
+                        return;
+                    }
+                }
+                pendingKey = true;
             }
             if (event.key === 'Backspace' && !search.value) {
                 event.preventDefault(); finish('');
@@ -483,7 +519,7 @@
             if (!dialog.open) finish();
         });
         visibility.observe(dialog, {attributes:true, attributeFilter:['open']});
-        root.querySelector('[data-searchable-selector-trigger]').click();
+        picker.open(root);
     }
 
     const rawID = id => id.replace(/^r-[0-9a-f]{16}-/, '');
@@ -602,14 +638,21 @@
         event.clipboardData.setData('text/plain', plain ? plain.textContent : sel.toString());
         // The copy event can target the body. Resolve the selection before losing its pane context.
         const project = originProject(range.commonAncestorContainer);
+        const unavailable = [];
         if (project) {
             for (const button of fragment.querySelectorAll(badge)) {
                 const owner = sourceProject(project, button.dataset.originProject, button.dataset.taskMention);
-                if (!owner) return;
+                if (!owner) {
+                    // Only this badge loses its link. Its text stays and the other badges keep theirs.
+                    unavailable.push(button.textContent);
+                    button.replaceWith(button.textContent);
+                    continue;
+                }
                 button.dataset.originProject = owner;
                 button.dataset.taskMention = rawID(button.dataset.taskMention);
             }
         }
+        if (unavailable.length) window.showToast?.(`${unavailable.map(name => '@' + name).join(', ')} could not be kept in the clipboard because its computer is unavailable.`, 'error');
         event.clipboardData.setData(clipboardType, serialize(fragment));
         if (cursor) replace(input, ...cursor, '');
     }
@@ -637,7 +680,11 @@
         } else {
             pasted = forDestination(text, project) === null ? null : historyKey(input, text);
         }
-        if (pasted !== null) replace(input, input.selectionStart, input.selectionEnd, pasted);
+        if (pasted !== null) {
+            replace(input, input.selectionStart, input.selectionEnd, pasted);
+            // Capture stopped the paste before Chat's own listener could save it.
+            input._flushPendingDraft?.();
+        }
     }, true);
     document.addEventListener('click', event => {
         const button = event.target.closest(badge);

@@ -16,6 +16,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/openvibely/openvibely/internal/events"
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -39,14 +40,14 @@ func TestHandler_GetTaskStatusCountsUsesOnlyCompactProjectPredicates(t *testing.
 		ProjectID: project.ID, Title: "Scheduled capacity queued", Prompt: "scheduled automation",
 		Category: models.CategoryScheduled, Status: models.StatusQueued,
 	}
-	require.NoError(t, tc.taskRepo.Create(context.Background(), scheduledAutomationTask))
+	require.NoError(t, tc.taskRepo.Create(targetOwnerContext(t), scheduledAutomationTask))
 	scheduledRunAt := time.Now().UTC().Add(time.Hour)
 	scheduled := &models.Schedule{
 		TaskID: scheduledAutomationTask.ID, RunAt: scheduledRunAt, NextRun: &scheduledRunAt,
 		RepeatType: models.RepeatDaily, RepeatInterval: 1, Enabled: true,
 	}
-	require.NoError(t, tc.scheduleRepo.Create(context.Background(), scheduled))
-	ctx := context.Background()
+	require.NoError(t, tc.scheduleRepo.Create(targetOwnerContext(t), scheduled))
+	ctx := targetOwnerContext(t)
 	require.NoError(t, tc.stores.Fixtures.SeedReservedAutomationTask(ctx, project.ID, scheduledAutomationTask.ID, scheduled.ID))
 	tc.CreateTask(project.ID).WithTitle("Active failed").WithCategory(models.CategoryActive).WithStatus(models.StatusFailed).Build()
 	tc.CreateTask(project.ID).WithTitle("Active cancelled").WithCategory(models.CategoryActive).WithStatus(models.StatusCancelled).Build()
@@ -73,7 +74,7 @@ func TestHandler_GetTaskStatusCountsUsesOnlyCompactProjectPredicates(t *testing.
 
 	req := httptest.NewRequest(http.MethodGet, "/api/tasks/status-counts?project_id="+project.ID, nil)
 	rec := httptest.NewRecorder()
-	require.NoError(t, tc.handler.GetTaskStatusCounts(tc.echo.NewContext(req, rec)))
+	require.NoError(t, tc.handler.GetTaskStatusCounts(tc.echo.NewContext(req.WithContext(ctx), rec)))
 	require.Equal(t, http.StatusOK, rec.Code)
 	var response TaskStatusCountsResponse
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
@@ -81,7 +82,7 @@ func TestHandler_GetTaskStatusCountsUsesOnlyCompactProjectPredicates(t *testing.
 
 	emptyReq := httptest.NewRequest(http.MethodGet, "/api/tasks/status-counts?project_id="+empty.ID, nil)
 	emptyRec := httptest.NewRecorder()
-	require.NoError(t, tc.handler.GetTaskStatusCounts(tc.echo.NewContext(emptyReq, emptyRec)))
+	require.NoError(t, tc.handler.GetTaskStatusCounts(tc.echo.NewContext(emptyReq.WithContext(ctx), emptyRec)))
 	var emptyResponse TaskStatusCountsResponse
 	require.NoError(t, json.NewDecoder(emptyRec.Body).Decode(&emptyResponse))
 	require.Equal(t, TaskStatusCountsResponse{}, emptyResponse)
@@ -95,7 +96,7 @@ func TestHandler_GetTaskStatusCountsUsesOnlyCompactProjectPredicates(t *testing.
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/tasks/status-counts?project_id="+test.projectID, nil)
 		rec := httptest.NewRecorder()
-		require.NoError(t, tc.handler.GetTaskStatusCounts(tc.echo.NewContext(req, rec)))
+		require.NoError(t, tc.handler.GetTaskStatusCounts(tc.echo.NewContext(req.WithContext(ctx), rec)))
 		require.Equal(t, http.StatusOK, rec.Code)
 		var got TaskStatusCountsResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&got))
@@ -104,7 +105,7 @@ func TestHandler_GetTaskStatusCountsUsesOnlyCompactProjectPredicates(t *testing.
 
 	badReq := httptest.NewRequest(http.MethodGet, "/api/tasks/status-counts", nil)
 	badRec := httptest.NewRecorder()
-	badErr := tc.handler.GetTaskStatusCounts(tc.echo.NewContext(badReq, badRec))
+	badErr := tc.handler.GetTaskStatusCounts(tc.echo.NewContext(badReq.WithContext(ctx), badRec))
 	var httpErr *echo.HTTPError
 	require.ErrorAs(t, badErr, &httpErr)
 	require.Equal(t, http.StatusBadRequest, httpErr.Code)
@@ -112,7 +113,7 @@ func TestHandler_GetTaskStatusCountsUsesOnlyCompactProjectPredicates(t *testing.
 
 func TestHandler_GetTaskReferenceCatalog(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().WithName("Task Reference Catalog Project").Build()
 	foreign := tc.CreateProject().WithName("Foreign Task Reference Catalog Project").Build()
 	empty := tc.CreateProject().WithName("Empty Task Reference Catalog Project").Build()
@@ -191,14 +192,14 @@ func TestHandler_GetTaskReferenceCatalog(t *testing.T) {
 
 func TestHandler_GetTaskReferenceCatalogPreservesBoardStateOrderAndAgentScope(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().WithName("Task Reference State Project").Build()
 	foreign := tc.CreateProject().WithName("Foreign Task Reference State Project").Build()
 
 	agentRepo := tc.stores.Agents
 	tc.handler.SetAgentRepo(agentRepo)
 	foreignAgent := &models.Agent{
-		Name: "Foreign Task Agent", Scope: models.AgentScopeProject, ProjectID: foreign.ID,
+		Name: "Foreign Task Agent", Scope: models.AgentScopeProject, ProjectID: project.ID,
 		Model: "inherit", Enabled: true, SelectableAsPrimary: true, Tools: []string{},
 	}
 	require.NoError(t, agentRepo.Create(ctx, foreignAgent))
@@ -209,6 +210,9 @@ func TestHandler_GetTaskReferenceCatalogPreservesBoardStateOrderAndAgentScope(t 
 		Status: models.StatusPending, AgentDefinitionID: &foreignAgent.ID,
 	}
 	require.NoError(t, tc.taskRepo.Create(ctx, active))
+	// Simulate a historical reference after the agent moved to another project.
+	foreignAgent.ProjectID = foreign.ID
+	require.NoError(t, agentRepo.Update(ctx, foreignAgent))
 	blockedParent := &models.Task{
 		ProjectID: project.ID, Title: "Blocked swarm parent", Prompt: "blocked", Category: models.CategoryActive,
 		Status: models.StatusBlocked, SwarmRole: models.SwarmRoleParent,
@@ -244,7 +248,7 @@ func TestHandler_GetTaskReferenceCatalogPreservesBoardStateOrderAndAgentScope(t 
 
 func TestHandler_CancelTask(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	// Create a project
 	project := &models.Project{
@@ -296,7 +300,7 @@ func TestHandler_CancelTask(t *testing.T) {
 
 func TestHandler_CancelTask_CancelsAndPublishesEveryRunningExecution(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().Build()
 	agent := tc.CreateLLMConfig().Build()
 	task := tc.CreateTask(project.ID).
@@ -376,7 +380,7 @@ func TestHandler_CancelRunningExecutionRepositoryErrorIsBestEffortForTaskAndChat
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			tc := NewStoreTestContext(t)
-			ctx := context.Background()
+			ctx := targetOwnerContext(t)
 			project := tc.CreateProject().Build()
 			agent := tc.CreateLLMConfig().Build()
 			task := tc.CreateTask(project.ID).
@@ -411,8 +415,14 @@ func TestHandler_CancelRunningExecutionRepositoryErrorIsBestEffortForTaskAndChat
 }
 
 func TestHandler_CancelTask_PausesActiveGoalStoppedByUser(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) { checkStoppedGoal(t, false) })
+	t.Run("dynamic lead", func(t *testing.T) { checkStoppedGoal(t, true) })
+}
+
+func checkStoppedGoal(t *testing.T, dynamic bool) {
+	t.Helper()
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().Build()
 	task := &models.Task{
 		ProjectID: project.ID,
@@ -420,6 +430,10 @@ func TestHandler_CancelTask_PausesActiveGoalStoppedByUser(t *testing.T) {
 		Prompt:    "keep going",
 		Status:    models.StatusRunning,
 		Category:  models.CategoryActive,
+	}
+	if dynamic {
+		task.SwarmRole = models.SwarmRoleParent
+		task.SwarmStatus = models.DynamicSwarm
 	}
 	if err := tc.taskRepo.Create(ctx, task); err != nil {
 		t.Fatalf("create task: %v", err)
@@ -452,9 +466,35 @@ func TestHandler_CancelTask_PausesActiveGoalStoppedByUser(t *testing.T) {
 	}
 }
 
+type composerExecutionStore struct {
+	persistence.ExecutionStore
+}
+
+func (s composerExecutionStore) ListByTaskChronological(ctx context.Context, taskID string) ([]models.Execution, error) {
+	if !persistence.ExecutionMetadataOnly(ctx) || persistence.ExecutionPayloadFromContext(ctx) != 0 {
+		return nil, fmt.Errorf("composer requested transcript payloads for %s", taskID)
+	}
+	return []models.Execution{
+		{ID: "first", Status: models.ExecRunning},
+		{ID: "active", Status: models.ExecRunning},
+		{ID: "next", Status: models.ExecQueued},
+		{ID: "finished", Status: models.ExecCompleted},
+	}, nil
+}
+
+func TestTaskThreadComposerUsesOnlyMetadataAndPrefersLatestRunningTurn(t *testing.T) {
+	h := &Handler{execRepo: composerExecutionStore{}}
+	component, err := h.taskThreadComposerActionComponent(t.Context(), &models.Task{ID: "test", Status: models.StatusCompleted})
+	require.NoError(t, err)
+	var body strings.Builder
+	require.NoError(t, component.Render(t.Context(), &body))
+	require.Contains(t, body.String(), `data-active-turn-id="active"`)
+	require.Contains(t, body.String(), `aria-label="Stop response"`)
+}
+
 func TestHandler_TaskThreadComposerAction_RendersStopAndSendStates(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().Build()
 	agent := tc.CreateLLMConfig().Build()
 	task := tc.CreateTask(project.ID).
@@ -506,9 +546,72 @@ func TestHandler_TaskThreadComposerAction_RendersStopAndSendStates(t *testing.T)
 	}
 }
 
+func TestHandler_StopPendingDynamicLeadReturnsToBacklog(t *testing.T) {
+	tc := NewStoreTestContext(t)
+	ctx := targetOwnerContext(t)
+	project := tc.CreateProject().Build()
+	lead := &models.Task{ProjectID: project.ID, Title: "Pending lead", Category: models.CategoryActive, Status: models.StatusPending, SwarmRole: models.SwarmRoleParent, SwarmStatus: models.DynamicSwarm}
+	require.NoError(t, tc.taskRepo.Create(ctx, lead))
+
+	// No execution has started, so there is no completion callback to move the card.
+	req := httptest.NewRequest(http.MethodPost, "/tasks/"+lead.ID+"/cancel", nil)
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("HX-Target", "kanban-board")
+	req.Header.Set("X-OpenVibely-Live-Board", "1")
+	rec := httptest.NewRecorder()
+	tc.echo.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	current, err := tc.taskRepo.GetByID(ctx, lead.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.StatusCancelled, current.Status)
+	require.Equal(t, models.CategoryBacklog, current.Category)
+}
+
+func TestHandler_DynamicLeadStaleStopPreservesDirectFollowup(t *testing.T) {
+	tc := NewStoreTestContext(t)
+	ctx := targetOwnerContext(t)
+	project := tc.CreateProject().Build()
+	agent := tc.CreateLLMConfig().Build()
+	lead := &models.Task{ProjectID: project.ID, Title: "Lead", Category: models.CategoryActive, Status: models.StatusRunning, SwarmRole: models.SwarmRoleParent, SwarmStatus: models.DynamicSwarm}
+	require.NoError(t, tc.taskRepo.Create(ctx, lead))
+	old := tc.CreateExecution(lead.ID, agent.ID).WithStatus(models.ExecRunning).Build()
+	observed, cutoff, err := tc.handler.taskSvc.ObserveTaskCancellation(ctx, lead.ID)
+	require.NoError(t, err)
+
+	require.NoError(t, tc.execRepo.Complete(ctx, old.ID, models.ExecCompleted, "done", "", 0, 1))
+	require.NoError(t, tc.taskRepo.UpdateStatus(ctx, lead.ID, models.StatusCompleted))
+	next := &models.Execution{TaskID: lead.ID, AgentConfigID: agent.ID, IsFollowup: true, PromptSent: "next"}
+	started, err := tc.execRepo.CreateDirectTaskFollowupOrQueue(ctx, next, &models.ThreadInput{Content: "next"})
+	require.NoError(t, err)
+	require.True(t, started)
+	require.NoError(t, tc.execRepo.MarkRunning(ctx, next.ID))
+	require.NoError(t, tc.taskRepo.UpdateStatus(ctx, lead.ID, models.StatusRunning))
+	worker := &models.Task{ProjectID: project.ID, Title: "Worker", Category: models.CategoryActive, Status: models.StatusRunning, SwarmRole: models.SwarmRoleWorker, SwarmStatus: models.DynamicSwarm, ParentTaskID: &lead.ID}
+	require.NoError(t, tc.taskRepo.Create(ctx, worker))
+
+	_, err = tc.handler.cancelTaskWork(ctx, observed, cutoff, false, "CancelTask")
+	require.ErrorIs(t, err, service.ErrTaskCancellationSuperseded)
+	for _, id := range []string{lead.ID, worker.ID} {
+		current, err := tc.taskRepo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, models.StatusRunning, current.Status)
+		require.False(t, tc.handler.workerSvc.IsCancellationRequested(id))
+	}
+
+	fresh, cutoff, err := tc.handler.taskSvc.ObserveTaskCancellation(ctx, lead.ID)
+	require.NoError(t, err)
+	_, err = tc.handler.cancelTaskWork(ctx, fresh, cutoff, false, "CancelTask")
+	require.NoError(t, err)
+	for _, id := range []string{lead.ID, worker.ID} {
+		current, err := tc.taskRepo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, models.StatusCancelled, current.Status)
+	}
+}
+
 func TestHandler_TaskThreadStopRejectsDelayedPreviousTurn(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().Build()
 	agent := tc.CreateLLMConfig().Build()
 	task := tc.CreateTask(project.ID).
@@ -546,7 +649,7 @@ func TestHandler_TaskThreadStopRejectsDelayedPreviousTurn(t *testing.T) {
 
 func TestHandler_QueuedTaskThreadStopKeepsTurnOwnershipAfterRefresh(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().Build()
 	agent := tc.CreateLLMConfig().Build()
 	task := &models.Task{ProjectID: project.ID, Title: "Queued turn", Category: models.CategoryActive, Status: models.StatusQueued}
@@ -576,7 +679,7 @@ func TestHandler_QueuedTaskThreadStopKeepsTurnOwnershipAfterRefresh(t *testing.T
 
 func TestHandler_SwarmParentStopRejectsDelayedPreviousGeneration(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := createProject(t, h, "Delayed Swarm Stop Project")
 	parent := &models.Task{ProjectID: project.ID, Title: "Parent", Prompt: "parent", Category: models.CategoryActive, Status: models.StatusRunning, SwarmRole: models.SwarmRoleParent, SwarmConfig: `{"generation":1}`}
 	require.NoError(t, h.taskRepo.Create(ctx, parent))
@@ -603,7 +706,7 @@ func TestHandler_SwarmParentStopRejectsDelayedPreviousGeneration(t *testing.T) {
 
 func TestHandler_SwarmParentStopRejectsDelayedReviewerFollowup(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := createProject(t, h, "Delayed Reviewer Stop Project")
 	parent := &models.Task{ProjectID: project.ID, Title: "Parent", Prompt: "parent", Category: models.CategoryActive, Status: models.StatusRunning, SwarmRole: models.SwarmRoleParent, SwarmConfig: `{"generation":1}`}
 	require.NoError(t, h.taskRepo.Create(ctx, parent))
@@ -637,7 +740,7 @@ func TestHandler_SwarmParentStopRejectsDelayedReviewerFollowup(t *testing.T) {
 
 func TestHandler_CancelTask_AllowsActivePendingTask(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	project := &models.Project{Name: "Test Project", Description: "Test", RepoPath: "/tmp/test", IsDefault: true}
 	if err := h.projectSvc.Create(ctx, project); err != nil {
@@ -670,7 +773,7 @@ func TestHandler_CancelTask_AllowsActivePendingTask(t *testing.T) {
 
 func TestHandler_CancelTaskPulseRefreshesPulseAndKeepsTaskInBacklog(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().Build()
 	task := tc.CreateTask(project.ID).
 		WithTitle("Pulse running task").
@@ -700,7 +803,7 @@ func TestHandler_CancelTaskPulseRefreshesPulseAndKeepsTaskInBacklog(t *testing.T
 
 func TestHandler_CancelTaskPulseCancelsQueuedInputs(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	project := tc.CreateProject().Build()
 	agent := tc.CreateLLMConfig().Build()
 	task := tc.CreateTask(project.ID).
@@ -729,7 +832,7 @@ func TestHandler_CancelTaskPulseCancelsQueuedInputs(t *testing.T) {
 
 func TestHandler_CancelTaskPulseDelegatesSwarmCascade(t *testing.T) {
 	h, e, llmConfigRepo := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	agent := createAgent(t, llmConfigRepo)
 	project := createProject(t, h, "Pulse Swarm Cancel")
 	parent, err := h.swarmSvc.CreateSwarmTask(ctx, service.CreateSwarmTaskRequest{
@@ -791,7 +894,7 @@ func TestHandler_CancelTaskPulseRejectsStaleAndForeignCardsWithoutRefresh(t *tes
 			require.Empty(t, rec.Body.String())
 			require.Contains(t, rec.Header().Get("HX-Trigger"), tt.wantToast)
 
-			unchanged, err := tc.taskRepo.GetByID(context.Background(), task.ID)
+			unchanged, err := tc.taskRepo.GetByID(targetOwnerContext(t), task.ID)
 			require.NoError(t, err)
 			require.Equal(t, task.Status, unchanged.Status)
 			require.Equal(t, task.Category, unchanged.Category)
@@ -800,7 +903,7 @@ func TestHandler_CancelTaskPulseRejectsStaleAndForeignCardsWithoutRefresh(t *tes
 }
 func TestHandler_CancelTask_RejectsBacklogPendingTask(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	project := &models.Project{Name: "Test Project", Description: "Test", RepoPath: "/tmp/test", IsDefault: true}
 	if err := h.projectSvc.Create(ctx, project); err != nil {
@@ -845,7 +948,7 @@ func TestHandler_CancelTask_NotFound(t *testing.T) {
 
 func TestHandler_RunTask_NoModelsConfiguredHTMX(t *testing.T) {
 	h, e, llmConfigRepo := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	agents, err := llmConfigRepo.List(ctx)
 	if err != nil {
@@ -943,7 +1046,7 @@ func TestHandler_RunTaskRejectsForeignProjectScope(t *testing.T) {
 
 func TestHandler_CreateTask_Active_NoModelsConfiguredHTMX(t *testing.T) {
 	h, e, llmConfigRepo := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	agents, err := llmConfigRepo.List(ctx)
 	if err != nil {
@@ -1000,7 +1103,7 @@ func TestHandler_CreateTask_Active_NoModelsConfiguredHTMX(t *testing.T) {
 
 func TestHandler_CreateTask_WithMultipleAttachments(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	// Create a project
 	project := &models.Project{
@@ -1084,7 +1187,7 @@ func TestHandler_CreateTask_WithMultipleAttachments(t *testing.T) {
 
 func TestHandler_GetTask_AfterCategoryChange(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	// Create a project
 	project := &models.Project{
@@ -1166,7 +1269,7 @@ func TestHandler_GetTask_AfterCategoryChange(t *testing.T) {
 
 func TestHandler_TaskThread_RendersStopButtonWhileActiveAndSendWhenTerminal(t *testing.T) {
 	h, e, llmConfigRepo := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	agent := createAgent(t, llmConfigRepo)
 	project := &models.Project{Name: "Thread Stop UI Project", Description: "Test", RepoPath: "/tmp/thread-stop-ui", IsDefault: true}
 	if err := h.projectSvc.Create(ctx, project); err != nil {
@@ -1216,7 +1319,7 @@ func TestHandler_TaskThread_RendersStopButtonWhileActiveAndSendWhenTerminal(t *t
 
 func TestHandler_TaskThread_LightModeToolCallContrastStyles(t *testing.T) {
 	h, e, _ := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 
 	project := &models.Project{
 		Name:        "Thread Style Project",
@@ -1359,8 +1462,8 @@ func createMultipartFormWithFiles(t *testing.T, fields map[string]string, filena
 }
 
 func TestHandler_SwarmChildDetailLoadsOnlySameProjectParentSummary(t *testing.T) {
-	h, e, _, _ := setupTestHandlerWithStores(t)
-	ctx := context.Background()
+	h, e, _, db := setupStreamingHandlerWithStores(t)
+	ctx := targetOwnerContext(t)
 	project := createProject(t, h, "Swarm Parent Summary Project")
 	otherProject := createProject(t, h, "Swarm Parent Summary Other Project")
 
@@ -1374,7 +1477,7 @@ func TestHandler_SwarmChildDetailLoadsOnlySameProjectParentSummary(t *testing.T)
 		tk.SwarmRole = models.SwarmRoleWorker
 		tk.ParentTaskID = &parent.ID
 	})
-	foreignParent := createTask(t, h, otherProject.ID, "Foreign Secret Title", func(tk *models.Task) {
+	foreignParent := createTask(t, h, project.ID, "Foreign Secret Title", func(tk *models.Task) {
 		tk.Category = models.CategoryActive
 		tk.SwarmRole = models.SwarmRoleParent
 	})
@@ -1382,6 +1485,7 @@ func TestHandler_SwarmChildDetailLoadsOnlySameProjectParentSummary(t *testing.T)
 		tk.SwarmRole = models.SwarmRoleWorker
 		tk.ParentTaskID = &foreignParent.ID
 	})
+	require.NoError(t, db.Fixtures.MoveTaskProject(ctx, foreignParent.ID, otherProject.ID))
 
 	data, err := h.loadTaskDetailContentData(ctx, child.ID)
 	require.NoError(t, err)
@@ -1415,7 +1519,7 @@ func TestHandler_SwarmWorkflowInitialWorkerCapacity(t *testing.T) {
 			task.ParentTaskID, task.SwarmRole = &parent.ID, models.SwarmRoleWorker
 			task.Category, task.Status = models.CategoryActive, models.StatusRunning
 		})
-		require.NoError(t, h.execRepo.Create(t.Context(), &models.Execution{TaskID: worker.ID, Status: status}))
+		require.NoError(t, h.execRepo.Create(targetOwnerContext(t), &models.Execution{TaskID: worker.ID, Status: status}))
 		if status == models.ExecQueued {
 			child := htmxGet(e, "/tasks/"+worker.ID+"?project_id=default&tab=chaining")
 			assertContains(t, child, "Swarm parent · Queued")

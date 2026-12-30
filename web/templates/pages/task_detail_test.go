@@ -543,7 +543,7 @@ func TestTaskDetailContent_DetailsTabRendersScrollablePlainSections(t *testing.T
 		t.Fatal("expected task detail view before edit form")
 	}
 	viewOnly := output[viewStart:editStart]
-	for _, field := range []string{"git_auto_action", "git_auto_trigger", "merge_target_branch"} {
+	for _, field := range []string{"git_auto_action", "git_auto_trigger", "auto_pr_target", "merge_target_branch"} {
 		if !strings.Contains(viewOnly, `data-detail-property="`+field+`"`) {
 			t.Fatalf("missing Git property %s", field)
 		}
@@ -1226,5 +1226,40 @@ func TestSwarmWorkflowPlacement(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestTaskDetailCategoryOptions(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		task      models.Task
+		schedules []models.Schedule
+		want      string
+	}{
+		{"new", models.Task{}, nil, "active backlog"},
+		{"unscheduled", models.Task{ID: "task", Category: models.CategoryBacklog}, nil, "active backlog completed archive trash"},
+		{"enabled", models.Task{ID: "task", Category: models.CategoryBacklog, ArchivedAt: &now}, []models.Schedule{{Enabled: true}}, "scheduled archive trash"},
+		{"disabled", models.Task{ID: "task", Category: models.CategoryBacklog, ArchivedAt: &now, TrashedAt: &now}, []models.Schedule{{Enabled: false}}, "scheduled archive trash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := TaskDetailEditors(&tc.task, nil, nil, tc.schedules...).Render(context.Background(), &buf); err != nil {
+				t.Fatal(err)
+			}
+			_, group, ok := strings.Cut(buf.String(), `data-options="category">`)
+			if !ok {
+				t.Fatal("missing category options")
+			}
+			group, _, _ = strings.Cut(group, "</div>")
+			var values []string
+			for _, part := range strings.Split(group, `data-value="`)[1:] {
+				value, _, _ := strings.Cut(part, `"`)
+				values = append(values, value)
+			}
+			if strings.Join(values, " ") != tc.want {
+				t.Fatalf("got %v, want %s", values, tc.want)
+			}
+		})
 	}
 }

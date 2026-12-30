@@ -75,6 +75,7 @@ var paramNames = map[string]map[string][]string{
 		"AcceptInvitation":         {"tokenHash", "now", "newUser", "existingUserID", "sessionHash"},
 		"BindHostedOwner":          {"subject", "email"},
 		"Bootstrap":                {"username", "hash"},
+		"CanDisableAuthentication": {},
 		"ChangeMember":             {"actorID", "userID", "role", "remove"},
 		"ChangePassword":           {"userID", "oldHash", "newHash", "sessionHash"},
 		"ComparePreferences":       {"userID", "expected", "values", "guards"},
@@ -82,14 +83,18 @@ var paramNames = map[string]map[string][]string{
 		"CreateSession":            {"tokenHash", "userID", "expiresAt", "verifiedHash"},
 		"ExtendSession":            {"tokenHash", "now", "expiresAt"},
 		"InitializeServerAdmin":    {"authOff"},
+		"InvitationOrganization":   {"hash", "now"},
 		"Invitations":              {},
+		"MemberPhotos":             {},
 		"Members":                  {},
+		"Memberships":              {},
 		"Organization":             {},
 		"Preferences":              {"userID", "keys"},
 		"RenameOrganization":       {"actor", "name"},
 		"RevokeInvitation":         {"actorID", "id"},
 		"RevokeSession":            {"hash"},
 		"SaveOrganizationSettings": {"actor", "orgID", "originalName", "name", "roles"},
+		"SelectOrganization":       {"sessionHash", "orgID", "createName"},
 		"ServerAccounts":           {"actorID"},
 		"SessionUser":              {"tokenHash", "now"},
 		"SetPreferences":           {"userID", "values"},
@@ -241,6 +246,7 @@ var paramNames = map[string]map[string][]string{
 		"GitHubIssueResourceForTask":                   {"projectID", "taskID"},
 		"GitHubIssueTaskProvenance":                    {"projectID", "taskID"},
 		"HasAutomationConfirmationInput":               {"marker"},
+		"HasPullRequestReview":                         {"projectID", "automationID", "taskID", "resourceID"},
 		"IsCurrentActiveBinding":                       {"projectID", "binding"},
 		"LeaseNextDispatch":                            {"claimant", "now", "lease"},
 		"ListAbandonedQueuedDispatches":                {"limit"},
@@ -475,7 +481,7 @@ var paramNames = map[string]map[string][]string{
 		"FindExecutionByIdempotencyKey":  {"key"},
 		"GetExecutionForTaskProject":     {"taskID", "executionID", "projectID"},
 		"HooksByAgent":                   {"agentID"},
-		"HooksForWhen":                   {"when"},
+		"HooksForWhen":                   {"when", "projectID"},
 		"ListExecutionEventsForProject":  {"lifecycleExecutionID", "projectID"},
 		"ListExecutionsForTaskNewerPage": {"taskID", "limit", "afterValue"},
 		"ListExecutionsForTaskPage":      {"taskID", "limit", "cursorValue"},
@@ -665,22 +671,26 @@ var paramNames = map[string]map[string][]string{
 		"UpdateStatus":        {"taskID", "goalID", "status", "reason", "clearAudit"},
 	},
 	"TaskPullRequests": {
-		"GetByTaskID":         {"taskID"},
-		"GetPendingHead":      {"taskID", "repoURL", "branch"},
-		"ListOpenByProjectID": {"projectID"},
-		"SavePendingHead":     {"taskID", "repoURL", "branch", "sha"},
-		"SetNeedsRepublish":   {"taskID", "needsRepublish"},
-		"Upsert":              {"pr"},
+		"GetByTaskID":             {"taskID"},
+		"GetPendingHead":          {"taskID", "repoURL", "branch"},
+		"ListOpenByProjectID":     {"projectID"},
+		"MarkAutomationRefreshed": {"automationID", "pull"},
+		"RefreshStateIfCurrent":   {"automationID", "pull", "state", "liveURL"},
+		"SavePendingHead":         {"taskID", "repoURL", "branch", "sha"},
+		"SetNeedsRepublish":       {"taskID", "needsRepublish"},
+		"Upsert":                  {"pr"},
 	},
 	"Tasks": {
 		"AbortTaskMove":                                    {"taskID", "transferID"},
 		"AcknowledgeTaskMoveImport":                        {"taskID", "transferID"},
 		"ActivateAllBacklog":                               {"projectID"},
 		"ActivateAutomationChainedTask":                    {"parent", "child", "event"},
+		"ActivateBlockedChild":                             {"child"},
 		"ActiveMergeConflictOwner":                         {"projectID"},
 		"AdmitScheduledCalendarOccurrence":                 {"schedule", "now", "next"},
 		"ApplyModelEffort":                                 {"taskID", "agent"},
 		"ApplySwarmPlan":                                   {"commit"},
+		"AutoArchiveTask":                                  {"projectID", "taskID", "cutoff"},
 		"BeginGitAction":                                   {"id", "executionID", "output", "tokens", "duration", "deferred"},
 		"BeginTaskMove":                                    {"taskID", "destination"},
 		"ClaimAutomationDispatch":                          {"dispatchID", "claimant"},
@@ -707,6 +717,7 @@ var paramNames = map[string]map[string][]string{
 		"DeleteWithCleanupManifest":                        {"id", "beforeDelete"},
 		"DeleteWithCleanupManifestIfCategory":              {"id", "projectID", "category", "beforeDelete"},
 		"DeleteWithCleanupManifestIfObserved":              {"task", "beforeDelete"},
+		"DeleteWithCleanupManifestIfTrashed":               {"projectID", "taskID", "cutoff", "beforeDelete"},
 		"FailWebhookStartup":                               {"taskID", "message"},
 		"FilterNonChatTaskIDs":                             {"ids"},
 		"FinalizeExecutionCancellation":                    {"taskID", "executionID"},
@@ -730,6 +741,7 @@ var paramNames = map[string]map[string][]string{
 		"ImportTaskMove":                                   {"snapshot"},
 		"IsPageConversation":                               {"id"},
 		"ListActivePendingAdmissions":                      {},
+		"ListAutoArchiveCandidates":                        {"cutoff"},
 		"ListAutomationReusableTasks":                      {"projectID", "limit"},
 		"ListBacklogByPriority":                            {"projectID", "priority"},
 		"ListBoardByProjectWithCategorySorts":              {"projectID", "category", "backlogSort", "completedSort"},
@@ -739,6 +751,8 @@ var paramNames = map[string]map[string][]string{
 		"ListByTags":                                       {"tags", "projectID", "category", "minPriority", "status"},
 		"ListChatContextByProject":                         {"projectID"},
 		"ListCustomTags":                                   {"projectID"},
+		"ListExpiredTrash":                                 {"cutoff"},
+		"ListHiddenTasks":                                  {"projectID", "trash"},
 		"ListReservedActiveLaneAdmissions":                 {},
 		"ListRunningChatTaskIDs":                           {"projectID"},
 		"ListStaleQueuedTasks":                             {"staleDuration"},
@@ -763,6 +777,7 @@ var paramNames = map[string]map[string][]string{
 		"ReorderTask":                                      {"taskID", "newPosition", "projectScope"},
 		"ReorderTaskRelative":                              {"taskID", "anchorID", "before", "projectScope"},
 		"ReserveCalendarPlanner":                           {"parentID", "makePlanner"},
+		"ReserveScheduledRun":                              {"id"},
 		"ResetOrphanedRunning":                             {},
 		"RestoreBoardState":                                {"task"},
 		"RetireTaskMove":                                   {"taskID", "transferID"},
@@ -774,6 +789,8 @@ var paramNames = map[string]map[string][]string{
 		"SetModelServiceTier":                              {"taskID", "agent", "tier"},
 		"SetPendingIfNotRunningOrQueued":                   {"id"},
 		"SetPendingIfNotRunningOrQueuedForEnabledSchedule": {"id", "scheduleID"},
+		"SetTaskPinned":                                    {"projectID", "taskID", "pinned"},
+		"SetTaskVisibility":                                {"projectID", "taskID", "action"},
 		"TaskExecutionHistoryCutoff":                       {"taskID"},
 		"TaskModelSettings":                                {"taskID", "selectedID"},
 		"Update":                                           {"t"},
@@ -792,6 +809,7 @@ var paramNames = map[string]map[string][]string{
 		"UpdateSlackOrigin":                                {"id"},
 		"UpdateStatus":                                     {"id", "status"},
 		"UpdateSwarmFields":                                {"id", "role", "status", "config", "sequence"},
+		"UpdateTaskSettings":                               {"before", "task"},
 		"UpdateTelegramOrigin":                             {"id", "chatID"},
 		"UpdateWorktreeInfo":                               {"id", "worktreePath", "branch"},
 		"UpdateXOrigin":                                    {"id"},
@@ -820,7 +838,7 @@ var paramNames = map[string]map[string][]string{
 		"ClaimQueuedForChatExecution":              {"inputID", "task", "exec", "slackContext", "emailContext", "discordContext"},
 		"ClaimQueuedForPageExecution":              {"inputID", "exec"},
 		"ClaimQueuedForTaskExecutionWithModel":     {"inputID", "exec", "expectedAgentID", "agent"},
-		"ClearProviderSteering":                    {"steeringIDs"},
+		"ClearProviderSteering":                    {"runExecutionID", "steeringIDs"},
 		"CloseWorkerSteering":                      {"runExecutionID"},
 		"CommitLocalSteering":                      {"commit"},
 		"ConvertQueuedToSteering":                  {"id", "runExecutionID", "expectedTurnID"},
@@ -840,7 +858,7 @@ var paramNames = map[string]map[string][]string{
 		"ListRecoverableQueuedChatProjectIDsAfter": {"afterProjectID", "limit"},
 		"ListRecoverableQueuedTaskIDsAfter":        {"afterTaskID", "limit"},
 		"MarkApplied":                              {"id", "runExecutionID", "turnID"},
-		"MarkProviderSteeringAmbiguous":            {"steeringIDs"},
+		"MarkProviderSteeringAmbiguous":            {"runExecutionID", "steeringIDs"},
 		"PreparePendingSteering":                   {"runExecutionID", "turnID"},
 		"PreparePendingTextSteering":               {"runExecutionID", "turnID"},
 		"ReleaseExpiredEditHolds":                  {},
@@ -968,6 +986,13 @@ func (s *OrganizationStore) Bootstrap(ctx context.Context, a1 string, a2 string)
 	return s.local.Bootstrap(ctx, a1, a2)
 }
 
+func (s *OrganizationStore) CanDisableAuthentication(ctx context.Context) (r0 bool, r1 error) {
+	if s.r.Remote(ctx, "Organizations", "CanDisableAuthentication", []any{}, func() []any { r0, r1 = s.local.CanDisableAuthentication(ctx); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.CanDisableAuthentication(ctx)
+}
+
 func (s *OrganizationStore) ChangeMember(ctx context.Context, a1 string, a2 string, a3 string, a4 bool) (r0 error) {
 	if s.r.Remote(ctx, "Organizations", "ChangeMember", []any{a1, a2, a3, a4}, func() []any { r0 = s.local.ChangeMember(ctx, a1, a2, a3, a4); return []any{r0} }, &r0) {
 		return
@@ -1017,6 +1042,13 @@ func (s *OrganizationStore) InitializeServerAdmin(ctx context.Context, a1 bool) 
 	return s.local.InitializeServerAdmin(ctx, a1)
 }
 
+func (s *OrganizationStore) InvitationOrganization(ctx context.Context, a1 string, a2 int64) (r0 *models.Organization, r1 error) {
+	if s.r.Remote(ctx, "Organizations", "InvitationOrganization", []any{a1, a2}, func() []any { r0, r1 = s.local.InvitationOrganization(ctx, a1, a2); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.InvitationOrganization(ctx, a1, a2)
+}
+
 func (s *OrganizationStore) Invitations(ctx context.Context) (r0 []models.OrgInvitation, r1 error) {
 	if s.r.Remote(ctx, "Organizations", "Invitations", []any{}, func() []any { r0, r1 = s.local.Invitations(ctx); return []any{r0, r1} }, &r0, &r1) {
 		return
@@ -1024,11 +1056,25 @@ func (s *OrganizationStore) Invitations(ctx context.Context) (r0 []models.OrgInv
 	return s.local.Invitations(ctx)
 }
 
+func (s *OrganizationStore) MemberPhotos(ctx context.Context) (r0 map[string]string, r1 error) {
+	if s.r.Remote(ctx, "Organizations", "MemberPhotos", []any{}, func() []any { r0, r1 = s.local.MemberPhotos(ctx); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.MemberPhotos(ctx)
+}
+
 func (s *OrganizationStore) Members(ctx context.Context) (r0 []models.OrgUser, r1 error) {
 	if s.r.Remote(ctx, "Organizations", "Members", []any{}, func() []any { r0, r1 = s.local.Members(ctx); return []any{r0, r1} }, &r0, &r1) {
 		return
 	}
 	return s.local.Members(ctx)
+}
+
+func (s *OrganizationStore) Memberships(ctx context.Context) (r0 []models.OrganizationMembership, r1 error) {
+	if s.r.Remote(ctx, "Organizations", "Memberships", []any{}, func() []any { r0, r1 = s.local.Memberships(ctx); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.Memberships(ctx)
 }
 
 func (s *OrganizationStore) Organization(ctx context.Context) (r0 *models.Organization, r1 error) {
@@ -1071,6 +1117,13 @@ func (s *OrganizationStore) SaveOrganizationSettings(ctx context.Context, a1 str
 		return
 	}
 	return s.local.SaveOrganizationSettings(ctx, a1, a2, a3, a4, a5)
+}
+
+func (s *OrganizationStore) SelectOrganization(ctx context.Context, a1 string, a2 string, a3 string) (r0 error) {
+	if s.r.Remote(ctx, "Organizations", "SelectOrganization", []any{a1, a2, a3}, func() []any { r0 = s.local.SelectOrganization(ctx, a1, a2, a3); return []any{r0} }, &r0) {
+		return
+	}
+	return s.local.SelectOrganization(ctx, a1, a2, a3)
 }
 
 func (s *OrganizationStore) ServerAccounts(ctx context.Context, a1 string) (r0 []models.ServerAccount, r1 error) {
@@ -2090,6 +2143,13 @@ func (s *AutomationStore) HasAutomationConfirmationInput(ctx context.Context, a1
 	return s.local.HasAutomationConfirmationInput(ctx, a1)
 }
 
+func (s *AutomationStore) HasPullRequestReview(ctx context.Context, a1 string, a2 string, a3 string, a4 string) (r0 bool, r1 error) {
+	if s.r.Remote(ctx, "Automations", "HasPullRequestReview", []any{a1, a2, a3, a4}, func() []any { r0, r1 = s.local.HasPullRequestReview(ctx, a1, a2, a3, a4); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.HasPullRequestReview(ctx, a1, a2, a3, a4)
+}
+
 func (s *AutomationStore) IsCurrentActiveBinding(ctx context.Context, a1 string, a2 models.AutomationBinding) (r0 bool, r1 error) {
 	if s.r.Remote(ctx, "Automations", "IsCurrentActiveBinding", []any{a1, a2}, func() []any { r0, r1 = s.local.IsCurrentActiveBinding(ctx, a1, a2); return []any{r0, r1} }, &r0, &r1) {
 		return
@@ -2138,7 +2198,7 @@ func (s *AutomationStore) ListAutomationInvocations(ctx context.Context, a1 stri
 	return s.local.ListAutomationInvocations(ctx, a1, a2, a3, a4)
 }
 
-func (s *AutomationStore) ListAutomationPullRequests(ctx context.Context, a1 string, a2 string, a3 int) (r0 []models.TaskPullRequest, r1 error) {
+func (s *AutomationStore) ListAutomationPullRequests(ctx context.Context, a1 string, a2 string, a3 int) (r0 []models.AutomationPullRequest, r1 error) {
 	if s.r.Remote(ctx, "Automations", "ListAutomationPullRequests", []any{a1, a2, a3}, func() []any { r0, r1 = s.local.ListAutomationPullRequests(ctx, a1, a2, a3); return []any{r0, r1} }, &r0, &r1) {
 		return
 	}
@@ -3682,11 +3742,11 @@ func (s *LifecycleStore) HooksByAgent(ctx context.Context, a1 string) (r0 []mode
 	return s.local.HooksByAgent(ctx, a1)
 }
 
-func (s *LifecycleStore) HooksForWhen(ctx context.Context, a1 models.LifecycleWhen) (r0 []models.AgentLifecycleHook, r1 error) {
-	if s.r.Remote(ctx, "Lifecycle", "HooksForWhen", []any{a1}, func() []any { r0, r1 = s.local.HooksForWhen(ctx, a1); return []any{r0, r1} }, &r0, &r1) {
+func (s *LifecycleStore) HooksForWhen(ctx context.Context, a1 models.LifecycleWhen, a2 string) (r0 []models.AgentLifecycleHook, r1 error) {
+	if s.r.Remote(ctx, "Lifecycle", "HooksForWhen", []any{a1, a2}, func() []any { r0, r1 = s.local.HooksForWhen(ctx, a1, a2); return []any{r0, r1} }, &r0, &r1) {
 		return
 	}
-	return s.local.HooksForWhen(ctx, a1)
+	return s.local.HooksForWhen(ctx, a1, a2)
 }
 
 func (s *LifecycleStore) ListExecutionEventsForProject(ctx context.Context, a1 string, a2 string) (r0 []models.LifecycleExecutionEvent, r1 bool, r2 error) {
@@ -4978,6 +5038,20 @@ func (s *TaskPullRequestStore) ListOpenByProjectID(ctx context.Context, a1 strin
 	return s.local.ListOpenByProjectID(ctx, a1)
 }
 
+func (s *TaskPullRequestStore) MarkAutomationRefreshed(ctx context.Context, a1 string, a2 models.AutomationPullRequest) (r0 error) {
+	if s.r.Remote(ctx, "TaskPullRequests", "MarkAutomationRefreshed", []any{a1, a2}, func() []any { r0 = s.local.MarkAutomationRefreshed(ctx, a1, a2); return []any{r0} }, &r0) {
+		return
+	}
+	return s.local.MarkAutomationRefreshed(ctx, a1, a2)
+}
+
+func (s *TaskPullRequestStore) RefreshStateIfCurrent(ctx context.Context, a1 string, a2 models.AutomationPullRequest, a3 string, a4 string) (r0 bool, r1 error) {
+	if s.r.Remote(ctx, "TaskPullRequests", "RefreshStateIfCurrent", []any{a1, a2, a3, a4}, func() []any { r0, r1 = s.local.RefreshStateIfCurrent(ctx, a1, a2, a3, a4); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.RefreshStateIfCurrent(ctx, a1, a2, a3, a4)
+}
+
 func (s *TaskPullRequestStore) SavePendingHead(ctx context.Context, a1 string, a2 string, a3 string, a4 string) (r0 error) {
 	if s.r.Remote(ctx, "TaskPullRequests", "SavePendingHead", []any{a1, a2, a3, a4}, func() []any { r0 = s.local.SavePendingHead(ctx, a1, a2, a3, a4); return []any{r0} }, &r0) {
 		return
@@ -5037,6 +5111,13 @@ func (s *TaskStore) ActivateAutomationChainedTask(ctx context.Context, a1 models
 	return s.local.ActivateAutomationChainedTask(ctx, a1, a2, a3)
 }
 
+func (s *TaskStore) ActivateBlockedChild(ctx context.Context, a1 *models.Task) (r0 error) {
+	if s.r.Remote(ctx, "Tasks", "ActivateBlockedChild", []any{a1}, func() []any { r0 = s.local.ActivateBlockedChild(ctx, a1); return []any{r0} }, &r0) {
+		return
+	}
+	return s.local.ActivateBlockedChild(ctx, a1)
+}
+
 func (s *TaskStore) ActiveMergeConflictOwner(ctx context.Context, a1 string) (r0 string, r1 error) {
 	if s.r.Remote(ctx, "Tasks", "ActiveMergeConflictOwner", []any{a1}, func() []any { r0, r1 = s.local.ActiveMergeConflictOwner(ctx, a1); return []any{r0, r1} }, &r0, &r1) {
 		return
@@ -5063,6 +5144,13 @@ func (s *TaskStore) ApplySwarmPlan(ctx context.Context, a1 persistence.SwarmPlan
 		return
 	}
 	return s.local.ApplySwarmPlan(ctx, a1)
+}
+
+func (s *TaskStore) AutoArchiveTask(ctx context.Context, a1 string, a2 string, a3 time.Time) (r0 bool, r1 error) {
+	if s.r.Remote(ctx, "Tasks", "AutoArchiveTask", []any{a1, a2, a3}, func() []any { r0, r1 = s.local.AutoArchiveTask(ctx, a1, a2, a3); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.AutoArchiveTask(ctx, a1, a2, a3)
 }
 
 func (s *TaskStore) BeginGitAction(ctx context.Context, a1 string, a2 string, a3 string, a4 int, a5 int64, a6 bool) (r0 error) {
@@ -5255,6 +5343,14 @@ func (s *TaskStore) DeleteWithCleanupManifestIfObserved(ctx context.Context, a1 
 	return s.local.DeleteWithCleanupManifestIfObserved(ctx, a1, a2)
 }
 
+func (s *TaskStore) DeleteWithCleanupManifestIfTrashed(ctx context.Context, a1 string, a2 string, a3 time.Time, a4 func(persistence.TaskDeletionManifest) error) (r0 persistence.TaskDeletionManifest, r1 bool, r2 error) {
+	if s.r.Refuse(ctx, "Tasks", "DeleteWithCleanupManifestIfTrashed", []any{a1, a2, a3, nil}) {
+		r2 = ErrUnsupported
+		return
+	}
+	return s.local.DeleteWithCleanupManifestIfTrashed(ctx, a1, a2, a3, a4)
+}
+
 func (s *TaskStore) FailWebhookStartup(ctx context.Context, a1 string, a2 string) (r0 bool, r1 error) {
 	if s.r.Remote(ctx, "Tasks", "FailWebhookStartup", []any{a1, a2}, func() []any { r0, r1 = s.local.FailWebhookStartup(ctx, a1, a2); return []any{r0, r1} }, &r0, &r1) {
 		return
@@ -5416,6 +5512,13 @@ func (s *TaskStore) ListActivePendingAdmissions(ctx context.Context) (r0 []persi
 	return s.local.ListActivePendingAdmissions(ctx)
 }
 
+func (s *TaskStore) ListAutoArchiveCandidates(ctx context.Context, a1 time.Time) (r0 []models.Task, r1 error) {
+	if s.r.Remote(ctx, "Tasks", "ListAutoArchiveCandidates", []any{a1}, func() []any { r0, r1 = s.local.ListAutoArchiveCandidates(ctx, a1); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.ListAutoArchiveCandidates(ctx, a1)
+}
+
 func (s *TaskStore) ListAutomationReusableTasks(ctx context.Context, a1 string, a2 int) (r0 []models.Task, r1 error) {
 	if s.r.Remote(ctx, "Tasks", "ListAutomationReusableTasks", []any{a1, a2}, func() []any { r0, r1 = s.local.ListAutomationReusableTasks(ctx, a1, a2); return []any{r0, r1} }, &r0, &r1) {
 		return
@@ -5483,6 +5586,20 @@ func (s *TaskStore) ListCustomTags(ctx context.Context, a1 string) (r0 []string,
 		return
 	}
 	return s.local.ListCustomTags(ctx, a1)
+}
+
+func (s *TaskStore) ListExpiredTrash(ctx context.Context, a1 time.Time) (r0 []models.Task, r1 error) {
+	if s.r.Remote(ctx, "Tasks", "ListExpiredTrash", []any{a1}, func() []any { r0, r1 = s.local.ListExpiredTrash(ctx, a1); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.ListExpiredTrash(ctx, a1)
+}
+
+func (s *TaskStore) ListHiddenTasks(ctx context.Context, a1 string, a2 bool) (r0 []models.Task, r1 error) {
+	if s.r.Remote(ctx, "Tasks", "ListHiddenTasks", []any{a1, a2}, func() []any { r0, r1 = s.local.ListHiddenTasks(ctx, a1, a2); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.ListHiddenTasks(ctx, a1, a2)
 }
 
 func (s *TaskStore) ListReservedActiveLaneAdmissions(ctx context.Context) (r0 []persistence.ActiveLaneTaskAdmission, r1 error) {
@@ -5654,6 +5771,13 @@ func (s *TaskStore) ReserveCalendarPlanner(ctx context.Context, a1 string, a2 fu
 	return s.local.ReserveCalendarPlanner(ctx, a1, a2)
 }
 
+func (s *TaskStore) ReserveScheduledRun(ctx context.Context, a1 string) (r0 *persistence.ActiveLaneTaskAdmission, r1 error) {
+	if s.r.Remote(ctx, "Tasks", "ReserveScheduledRun", []any{a1}, func() []any { r0, r1 = s.local.ReserveScheduledRun(ctx, a1); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.ReserveScheduledRun(ctx, a1)
+}
+
 func (s *TaskStore) ResetOrphanedRunning(ctx context.Context) (r0 int, r1 error) {
 	if s.r.Remote(ctx, "Tasks", "ResetOrphanedRunning", []any{}, func() []any { r0, r1 = s.local.ResetOrphanedRunning(ctx); return []any{r0, r1} }, &r0, &r1) {
 		return
@@ -5732,6 +5856,20 @@ func (s *TaskStore) SetPendingIfNotRunningOrQueuedForEnabledSchedule(ctx context
 		return
 	}
 	return s.local.SetPendingIfNotRunningOrQueuedForEnabledSchedule(ctx, a1, a2)
+}
+
+func (s *TaskStore) SetTaskPinned(ctx context.Context, a1 string, a2 string, a3 bool) (r0 error) {
+	if s.r.Remote(ctx, "Tasks", "SetTaskPinned", []any{a1, a2, a3}, func() []any { r0 = s.local.SetTaskPinned(ctx, a1, a2, a3); return []any{r0} }, &r0) {
+		return
+	}
+	return s.local.SetTaskPinned(ctx, a1, a2, a3)
+}
+
+func (s *TaskStore) SetTaskVisibility(ctx context.Context, a1 string, a2 string, a3 string) (r0 bool, r1 error) {
+	if s.r.Remote(ctx, "Tasks", "SetTaskVisibility", []any{a1, a2, a3}, func() []any { r0, r1 = s.local.SetTaskVisibility(ctx, a1, a2, a3); return []any{r0, r1} }, &r0, &r1) {
+		return
+	}
+	return s.local.SetTaskVisibility(ctx, a1, a2, a3)
 }
 
 func (s *TaskStore) TaskExecutionHistoryCutoff(ctx context.Context, a1 string) (r0 int64, r1 error) {
@@ -5858,6 +5996,13 @@ func (s *TaskStore) UpdateSwarmFields(ctx context.Context, a1 string, a2 models.
 		return
 	}
 	return s.local.UpdateSwarmFields(ctx, a1, a2, a3, a4, a5)
+}
+
+func (s *TaskStore) UpdateTaskSettings(ctx context.Context, a1 *models.Task, a2 *models.Task) (r0 error) {
+	if s.r.Remote(ctx, "Tasks", "UpdateTaskSettings", []any{a1, a2}, func() []any { r0 = s.local.UpdateTaskSettings(ctx, a1, a2); return []any{r0} }, &r0) {
+		return
+	}
+	return s.local.UpdateTaskSettings(ctx, a1, a2)
 }
 
 func (s *TaskStore) UpdateTelegramOrigin(ctx context.Context, a1 string, a2 int64) (r0 error) {
@@ -6036,11 +6181,11 @@ func (s *ThreadInputStore) ClaimQueuedForTaskExecutionWithModel(ctx context.Cont
 	return s.local.ClaimQueuedForTaskExecutionWithModel(ctx, a1, a2, a3, a4)
 }
 
-func (s *ThreadInputStore) ClearProviderSteering(ctx context.Context, a1 []string) (r0 error) {
-	if s.r.Remote(ctx, "ThreadInputs", "ClearProviderSteering", []any{a1}, func() []any { r0 = s.local.ClearProviderSteering(ctx, a1); return []any{r0} }, &r0) {
+func (s *ThreadInputStore) ClearProviderSteering(ctx context.Context, a1 string, a2 []string) (r0 error) {
+	if s.r.Remote(ctx, "ThreadInputs", "ClearProviderSteering", []any{a1, a2}, func() []any { r0 = s.local.ClearProviderSteering(ctx, a1, a2); return []any{r0} }, &r0) {
 		return
 	}
-	return s.local.ClearProviderSteering(ctx, a1)
+	return s.local.ClearProviderSteering(ctx, a1, a2)
 }
 
 func (s *ThreadInputStore) CloseWorkerSteering(ctx context.Context, a1 string) (r0 []models.ThreadInput, r1 error) {
@@ -6180,11 +6325,11 @@ func (s *ThreadInputStore) MarkApplied(ctx context.Context, a1 string, a2 string
 	return s.local.MarkApplied(ctx, a1, a2, a3)
 }
 
-func (s *ThreadInputStore) MarkProviderSteeringAmbiguous(ctx context.Context, a1 []string) (r0 error) {
-	if s.r.Remote(ctx, "ThreadInputs", "MarkProviderSteeringAmbiguous", []any{a1}, func() []any { r0 = s.local.MarkProviderSteeringAmbiguous(ctx, a1); return []any{r0} }, &r0) {
+func (s *ThreadInputStore) MarkProviderSteeringAmbiguous(ctx context.Context, a1 string, a2 []string) (r0 error) {
+	if s.r.Remote(ctx, "ThreadInputs", "MarkProviderSteeringAmbiguous", []any{a1, a2}, func() []any { r0 = s.local.MarkProviderSteeringAmbiguous(ctx, a1, a2); return []any{r0} }, &r0) {
 		return
 	}
-	return s.local.MarkProviderSteeringAmbiguous(ctx, a1)
+	return s.local.MarkProviderSteeringAmbiguous(ctx, a1, a2)
 }
 
 func (s *ThreadInputStore) PreparePendingSteering(ctx context.Context, a1 string, a2 string) (r0 []models.ThreadInput, r1 error) {

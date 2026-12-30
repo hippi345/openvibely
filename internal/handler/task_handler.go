@@ -563,6 +563,7 @@ func (h *Handler) renderNewTask(c echo.Context) error {
 	} else {
 		agentDefs = h.listTaskFormAgentDefinitions(ctx, projectID, nil)
 	}
+	c.SetRequest(c.Request().WithContext(h.withTaskServerPreference(ctx, "")))
 	if isHTMX(c) {
 		return render(c, http.StatusOK, pages.NewTaskContent(project, nil, agentDefs, projects...))
 	}
@@ -573,7 +574,7 @@ func (h *Handler) applyTaskModel(ctx context.Context, task *models.Task, model s
 	switch model {
 	case "", models.TaskModelDefault:
 		task.AgentID, task.ModelSelection = nil, models.TaskModelDefault
-		if task.SwarmRole == "" && h.llmConfigRepo != nil {
+		if task.UsesStandardTaskModel() && h.llmConfigRepo != nil {
 			if agent, err := h.selectTaskAgent(ctx, task.ProjectID, models.TaskModelDefault, "", false); err == nil && agent != nil {
 				task.AgentID, task.ModelSelection = &agent.ID, models.TaskModelExplicit
 			}
@@ -597,6 +598,8 @@ func parseSwarmOptions(c echo.Context) *models.SwarmCreateOptions {
 	}
 	return nil
 }
+
+const delegationRequest = "\n\nUse parallel swarm workers for this task. Coordinate their assignments and verify the combined result."
 
 func isSwarmTaskForm(c echo.Context) bool {
 	v := c.FormValue("swarm_mode")
@@ -662,6 +665,7 @@ func (h *Handler) CreateTask(c echo.Context) error {
 		Prompt:                  c.FormValue("prompt"),
 		Tag:                     models.TaskTag(c.FormValue("tag")),
 		GitAutoAction:           c.FormValue("git_auto_action"),
+		AutoPRTarget:            c.FormValue("auto_pr_target"),
 		GitAutoTrigger:          c.FormValue("git_auto_trigger"),
 		AutoMerge:               formBoolEnabled(c, "auto_merge", false),
 		AutoMergeOnGoalAchieved: formBoolEnabled(c, "auto_merge_on_goal_achieved", false),
@@ -693,6 +697,16 @@ func (h *Handler) CreateTask(c echo.Context) error {
 			return err
 		}
 		args.Chain = &form
+	}
+	if c.FormValue("swarm_mode") == models.DynamicSwarm && args.Prompt != "" {
+		args.Prompt += delegationRequest
+		if threadDraft {
+			c.Request().Form.Set("message", args.Prompt)
+			c.Request().PostForm.Set("message", args.Prompt)
+			if form := c.Request().MultipartForm; form != nil {
+				form.Value["message"] = []string{args.Prompt}
+			}
+		}
 	}
 	args.Swarm = parseSwarmOptions(c)
 	if category == models.CategoryScheduled || scheduledDraft {
@@ -742,7 +756,15 @@ func (h *Handler) CreateTask(c echo.Context) error {
 			var status *echo.HTTPError
 			if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable &&
 				(status.Message == update.ErrLocalServicesDisabled.Error() || status.Message == update.ErrDraining.Error()) {
-				if _, cleanupErr := actDeleteTask(h, context.WithoutCancel(h.actionCtx(c)), TaskRef{TaskID: t.ID}); cleanupErr != nil {
+				cleanupCtx := context.WithoutCancel(h.actionCtx(c))
+				var cleanupErr error
+				if _, remote := remoteid.ServerOf(t.ID); remote {
+					// Remote cleanup runs on the owner. Its public delete action only trashes.
+					_, cleanupErr = actDeleteTask(h, cleanupCtx, TaskRef{TaskID: t.ID})
+				} else {
+					cleanupErr = h.taskSvc.DeleteObservedTask(cleanupCtx, t)
+				}
+				if cleanupErr != nil {
 					applog.Infof("[handler] CreateTask admission rollback task=%s: %v", t.ID, cleanupErr)
 					message := "The first message was not accepted, but the new task could not be removed. Check Backlog before retrying."
 					setHTMXToast(c, message, "failed")
@@ -816,6 +838,7 @@ type createTaskArgs struct {
 	Priority                int
 	Tag                     models.TaskTag
 	GitAutoAction           string `json:"git_auto_action,omitempty"`
+	AutoPRTarget            string `json:"auto_pr_target,omitempty"`
 	GitAutoTrigger          string `json:"git_auto_trigger,omitempty"`
 	AutoMerge               bool
 	AutoMergeOnGoalAchieved bool
@@ -925,6 +948,12 @@ func (h *Handler) createTask(ctx context.Context, a createTaskArgs) (createdTask
 	if err := t.NormalizeGitSettings(); err != nil {
 		return out, statusErr(http.StatusBadRequest, err.Error())
 	}
+	if t.GitAutoAction == models.GitCreatePR {
+		t.AutoPRTargetURL, err = h.resolveAutoPRTarget(ctx, t.ProjectID, a.AutoPRTarget, nil)
+		if err != nil {
+			return out, err
+		}
+	}
 	autoName := draft != nil && t.Title == ""
 	if autoName {
 		t.Title = service.ProvisionalTaskTitle(t.Prompt)
@@ -983,7 +1012,7 @@ func (h *Handler) createTask(ctx context.Context, a createTaskArgs) (createdTask
 			swarmCategory = models.CategoryBacklog
 		}
 		err = createWithTitle(func() error {
-			created, createErr := h.swarmSvc.CreateSwarmTask(ctx, service.CreateSwarmTaskRequest{ProjectID: a.ProjectID, Title: t.Title, Prompt: t.Prompt, Goal: a.Goal, Category: swarmCategory, Priority: t.Priority, AgentID: t.AgentID, AgentDefinitionID: t.AgentDefinitionID, Tag: t.Tag, MaxWorkers: sw.MaxWorkers, WorkerIsolation: sw.WorkerIsolation, ReviewerEnabled: sw.ReviewerEnabled, MergerEnabled: sw.MergerEnabled, GitAutoAction: t.GitAutoAction, GitAutoTrigger: t.GitAutoTrigger, AutoMerge: t.AutoMerge, AutoMergeOnGoalAchieved: t.AutoMergeOnGoalAchieved, MergeTargetBranch: t.MergeTargetBranch})
+			created, createErr := h.swarmSvc.CreateSwarmTask(ctx, service.CreateSwarmTaskRequest{ProjectID: a.ProjectID, Title: t.Title, Prompt: t.Prompt, Goal: a.Goal, Category: swarmCategory, Priority: t.Priority, AgentID: t.AgentID, AgentDefinitionID: t.AgentDefinitionID, Tag: t.Tag, MaxWorkers: sw.MaxWorkers, WorkerIsolation: sw.WorkerIsolation, ReviewerEnabled: sw.ReviewerEnabled, MergerEnabled: sw.MergerEnabled, GitAutoAction: t.GitAutoAction, GitAutoTrigger: t.GitAutoTrigger, AutoPRTargetURL: t.AutoPRTargetURL, AutoMerge: t.AutoMerge, AutoMergeOnGoalAchieved: t.AutoMergeOnGoalAchieved, MergeTargetBranch: t.MergeTargetBranch})
 			if created != nil {
 				*t = *created
 			}
@@ -1071,14 +1100,7 @@ func (h *Handler) createTask(ctx context.Context, a createTaskArgs) (createdTask
 	return out, nil
 }
 
-func (h *Handler) loadTaskDetailContentData(ctx context.Context, taskID string) (*taskDetailContentData, error) {
-	task, err := h.taskSvc.GetByID(ctx, taskID)
-	if err != nil {
-		return nil, err
-	}
-	if task == nil {
-		return nil, echo.NewHTTPError(http.StatusNotFound, "task not found")
-	}
+func (h *Handler) populateTaskWorkflow(ctx context.Context, task *models.Task) {
 	if task.SwarmRole == models.SwarmRoleParent {
 		if children, childErr := h.taskRepo.ListSwarmChildrenForInspection(ctx, task.ProjectID, task.ID); childErr == nil {
 			task.SwarmChildren = children
@@ -1095,9 +1117,9 @@ func (h *Handler) loadTaskDetailContentData(ctx context.Context, taskID string) 
 			task.SwarmParent = parent
 		}
 	}
+}
 
-	executionMetrics, _ := h.execRepo.GetTaskExecutionMetrics(ctx, taskID)
-	schedules, _ := h.scheduleRepo.ListByTask(ctx, taskID)
+func (h *Handler) taskPickerOptions(ctx context.Context, task *models.Task) []models.LLMConfig {
 	agents, _ := h.llmConfigRepo.ListPickerOptions(ctx)
 	if task.AgentID != nil {
 		var retainErr error
@@ -1106,6 +1128,21 @@ func (h *Handler) loadTaskDetailContentData(ctx context.Context, taskID string) 
 			applog.Infof("[handler] unable to load saved provider model: %v", retainErr)
 		}
 	}
+	return agents
+}
+
+func (h *Handler) loadTaskDetailContentData(ctx context.Context, taskID string) (*taskDetailContentData, error) {
+	task, err := h.taskSvc.GetByID(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if task == nil {
+		return nil, echo.NewHTTPError(http.StatusNotFound, "task not found")
+	}
+	h.populateTaskWorkflow(ctx, task)
+	executionMetrics, _ := h.execRepo.GetTaskExecutionMetrics(ctx, taskID)
+	schedules, _ := h.scheduleRepo.ListByTask(ctx, taskID)
+	agents := h.taskPickerOptions(ctx, task)
 	attachments, _ := h.attachmentRepo.ListByTask(ctx, taskID)
 	generated, err := h.attachmentRepo.ListGeneratedFiles(ctx, task.ProjectID, taskID)
 	if err != nil {
@@ -1151,6 +1188,9 @@ func (h *Handler) GetTask(c echo.Context) error {
 	isHTMX := isHTMX(c)
 	applog.Infof("[handler] GetTask id=%s htmx=%v", taskID, isHTMX)
 
+	if isHTMX && c.Request().Header.Get("X-Task-Pane") == "1" && (c.Request().Header.Get("X-OV-Inspector") != "" || c.Request().Header.Get("X-OV-Pane-Version") == "2") {
+		return h.getPaneSnapshot(c, taskID)
+	}
 	data, err := h.loadTaskDetailContentData(c.Request().Context(), taskID)
 	if err != nil {
 		if httpErr, ok := err.(*echo.HTTPError); ok && httpErr.Code == http.StatusNotFound {
@@ -1503,14 +1543,6 @@ func (h *Handler) resolveTaskMergeActionStateForProjectWithLocks(ctx context.Con
 	return state
 }
 
-func (h *Handler) resolveTaskMergeActionState(ctx context.Context, task *models.Task) taskMergeActionState {
-	if task == nil {
-		return taskMergeActionState{}
-	}
-	project, _ := h.projectRepo.GetByID(ctx, task.ProjectID)
-	return h.resolveTaskMergeActionStateForProject(ctx, task, project)
-}
-
 // Order snapshots on the task owner before reading Git state. SQLite updated_at
 // has second precision, and a merge and follow-up can happen in the same second.
 // Unix microseconds fit exactly in JS numbers. Keep consecutive reads monotonic.
@@ -1558,6 +1590,7 @@ func (m *mergeConfirmations) latest(taskID string) string {
 }
 
 type taskChangesWorktreeState struct {
+	ComposerAction    *composerGitAction
 	MergeConfirmation string `remote:"raw"`
 	// Remote summaries use the owner's snapshot, including any Git reconciliation
 	// that happened after the caller's initial task lookup.
@@ -1649,6 +1682,16 @@ func (h *Handler) resolveTaskMergeEligibility(ctx context.Context, task *models.
 		return result
 	}
 
+	if task.SwarmStatus == models.DynamicSwarm {
+		if h.worktreeSvc == nil {
+			result.Reason = "swarm worker status could not be verified"
+			return result
+		}
+		if err := h.worktreeSvc.CheckSharedMerge(ctx, task); err != nil {
+			result.Reason = err.Error()
+			return result
+		}
+	}
 	result.MergeAvailable = true
 	return result
 }
@@ -1661,8 +1704,7 @@ func (h *Handler) resolveTaskChangesWorktreeState(ctx context.Context, task *mod
 	return h.taskChangesState(ctx, task, false)
 }
 
-func (h *Handler) taskChangesState(ctx context.Context, task *models.Task, includeWorktreeSummary bool) taskChangesWorktreeState {
-	var state taskChangesWorktreeState
+func (h *Handler) taskChangesState(ctx context.Context, task *models.Task, includeWorktreeSummary bool) (state taskChangesWorktreeState) {
 	if task == nil {
 		return state
 	}
@@ -1686,8 +1728,14 @@ func (h *Handler) taskChangesState(ctx context.Context, task *models.Task, inclu
 		return preservedDiffOnce.val
 	}
 
-	mergeState := h.resolveTaskMergeActionState(ctx, task)
+	mergeState := h.resolveTaskMergeActionStateForProject(ctx, task, project)
 	if includeWorktreeSummary {
+		// Resolve on the worktree owner, after reconciliation and conflict checks.
+		defer func() {
+			if state.DiffOutput != "" && task.WorktreeBranch != "" && task.MergeStatus != models.MergeStatusMerged && !state.ConflictRecovery {
+				state.ComposerAction = h.composerGitAction(ctx, task, project, !state.LocalMergeUnavailable)
+			}
+		}()
 		// The Worktree panel compares committed branches only. The review below
 		// may include uncommitted edits or a saved diff from before integration.
 		state.HasWorktreeSummary = true
@@ -1914,6 +1962,9 @@ func (h *Handler) GetTaskChangesSummary(c echo.Context) error {
 		"action_revision":    fmt.Sprintf("%s:%s:%s:%s", task.Status, task.MergeStatus, task.WorktreeBranch, task.WorktreePath),
 		"status":             task.Status, "duration": components.FormatDuration(metrics.LatestDurationMs),
 	}
+	if files > 0 {
+		summary["composer_action"] = state.ComposerAction
+	}
 	if state.HasWorktreeSummary {
 		summary["worktree_summary"] = state.WorktreeSummary
 	}
@@ -2137,6 +2188,7 @@ type updateTaskArgs struct {
 	AgentDefinitionID       string
 	GitAutoAction           string `json:"git_auto_action,omitempty"`
 	GitAutoTrigger          string `json:"git_auto_trigger,omitempty"`
+	AutoPRTarget            string `json:"auto_pr_target,omitempty"`
 	AutoMerge               *bool
 	AutoMergeOnGoalAchieved *bool
 	MergeTargetBranch       string
@@ -2166,6 +2218,7 @@ func (h *Handler) UpdateTask(c echo.Context) error {
 		AgentDefinitionID: c.FormValue("agent_definition_id"),
 		GitAutoAction:     c.FormValue("git_auto_action"),
 		GitAutoTrigger:    c.FormValue("git_auto_trigger"),
+		AutoPRTarget:      c.FormValue("auto_pr_target"),
 		MergeTargetBranch: c.FormValue("merge_target_branch"),
 		TargetPresent:     c.Request().Form.Has("merge_target_branch"),
 		Goal: goalEdit{
@@ -2228,25 +2281,15 @@ func updateTaskSettings(h *Handler, ctx context.Context, a updateTaskArgs) (stru
 	if err != nil {
 		return struct{}{}, err
 	}
-	oldCategory := task.Category
-	oldStatus := task.Status
+	oldCategory := task.Location()
 	newCategory := a.Category
-	isCancellableActiveWork := oldStatus == models.StatusRunning || oldStatus == models.StatusQueued || (oldStatus == models.StatusPending && models.IsSwarmChildRole(task.SwarmRole))
-	stopActiveViaCategoryUpdate := oldCategory == models.CategoryActive && newCategory != oldCategory && newCategory != models.CategoryActive && isCancellableActiveWork
-	if oldCategory != newCategory && newCategory == models.CategoryActive {
-		hasModels, err := h.llmConfigRepo.HasAny(ctx)
-		if err != nil {
-			return struct{}{}, statusErr(http.StatusInternalServerError, "failed to check model availability")
-		}
-		if !hasModels {
-			return struct{}{}, errNoModels
-		}
+	if newCategory == "" {
+		newCategory = oldCategory
 	}
-
+	if err := h.validateDetailCategory(ctx, task, newCategory); err != nil {
+		return struct{}{}, err
+	}
 	task.Title = a.Title
-	// Category transitions go through UpdateCategory after the field update so
-	// completed_at, display order, events and execution lifecycle stay consistent.
-	task.Category = oldCategory
 	task.Prompt, err = h.canonicalTaskMentions(ctx, task.ProjectID, a.Prompt)
 	if err != nil {
 		return struct{}{}, err
@@ -2294,8 +2337,18 @@ func updateTaskSettings(h *Handler, ctx context.Context, a updateTaskArgs) (stru
 	if err := task.NormalizeGitSettings(); err != nil {
 		return struct{}{}, statusErr(http.StatusBadRequest, err.Error())
 	}
-	if h.projectAccessSvc != nil && (task.GitAutoAction != oldGit.GitAutoAction || task.GitAutoTrigger != oldGit.GitAutoTrigger || task.MergeTargetBranch != oldGit.MergeTargetBranch) {
+	changeRepository := task.GitAutoAction == models.GitCreatePR && a.AutoPRTarget != "" && a.AutoPRTarget != oldGit.AutoPRTarget()
+	if h.projectAccessSvc != nil && (changeRepository || task.GitAutoAction != oldGit.GitAutoAction || task.GitAutoTrigger != oldGit.GitAutoTrigger || task.MergeTargetBranch != oldGit.MergeTargetBranch) {
 		if err := h.projectAccessSvc.Require(ctx, task.ProjectID, authz.Manage); err != nil {
+			return struct{}{}, err
+		}
+	}
+	if changeRepository {
+		if a.SettingsHash == "" {
+			return struct{}{}, statusErr(http.StatusConflict, persistence.ErrTaskEditConflict.Error())
+		}
+		task.AutoPRTargetURL, err = h.resolveAutoPRTarget(ctx, task.ProjectID, a.AutoPRTarget, nil)
+		if err != nil {
 			return struct{}{}, err
 		}
 	}
@@ -2305,7 +2358,7 @@ func updateTaskSettings(h *Handler, ctx context.Context, a updateTaskArgs) (stru
 		saveCtx = persistence.WithTaskEditBase(ctx, taskID, a.SettingsHash)
 	}
 	if err := h.taskSvc.Update(saveCtx, task); err != nil {
-		if errors.Is(err, persistence.ErrTaskEditConflict) {
+		if errors.Is(err, persistence.ErrTaskEditConflict) || errors.Is(err, models.ErrAutoPRTargetLocked) {
 			return struct{}{}, statusErr(http.StatusConflict, err.Error())
 		}
 		if errors.Is(err, service.ErrDuplicateTask) {
@@ -2334,15 +2387,17 @@ func updateTaskSettings(h *Handler, ctx context.Context, a updateTaskArgs) (stru
 		h.removeTaskAttachmentFileIfUnreferenced(ctx, taskID, att.FilePath, "UpdateTask")
 	}
 
-	// Detail edits are metadata saves: they may change the stored category but
-	// never activate or enqueue work.
-	if stopActiveViaCategoryUpdate {
-		return struct{}{}, h.taskSvc.UpdateCategory(ctx, taskID, newCategory)
+	if oldCategory == newCategory {
+		return struct{}{}, nil
 	}
-	if oldCategory != newCategory {
-		return struct{}{}, h.taskRepo.UpdateCategory(ctx, taskID, newCategory)
+	current, err := h.loadTask(ctx, taskID)
+	if err != nil {
+		return struct{}{}, err
 	}
-	return struct{}{}, nil
+	if current.Location() != oldCategory {
+		return struct{}{}, statusErr(http.StatusConflict, persistence.ErrTaskEditConflict.Error())
+	}
+	return struct{}{}, h.moveDetailCategory(ctx, current, newCategory)
 }
 
 func liveTaskListRequest(c echo.Context) bool {
@@ -2454,7 +2509,7 @@ func (h *Handler) cancelTaskWork(ctx context.Context, task *models.Task, cutoff 
 		result.Message = fmt.Sprintf("Task is not currently cancellable (status=%s, category=%s).", task.Status, task.Category)
 		return result, nil
 	}
-	if task.SwarmRole == models.SwarmRoleParent && h.swarmSvc != nil {
+	if task.LegacySwarmParent() && h.swarmSvc != nil {
 		var pendingSweep func() error
 		if !composerStop && h.threadInputRepo != nil {
 			pendingSweep = func() error { return h.threadInputRepo.CancelPendingForTask(ctx, task.ID) }
@@ -3147,7 +3202,7 @@ var actTaskChain = defineAction("task.chain", ownTaskRef[taskChainArgs], func(h 
 		applog.Infof("[handler] UpdateTaskChainConfig error serializing config: %v", err)
 		return nil, statusErr(http.StatusBadRequest, "invalid chain configuration")
 	}
-	if err := h.taskSvc.UpdatePreservingTitle(ctx, task); err != nil {
+	if err := h.taskSvc.UpdateChainConfig(ctx, taskID, task.ChainConfig); err != nil {
 		applog.Infof("[handler] UpdateTaskChainConfig error updating task: %v", err)
 		return nil, err
 	}
@@ -3169,7 +3224,7 @@ var actTaskChain = defineAction("task.chain", ownTaskRef[taskChainArgs], func(h 
 					applog.Infof("[handler] UpdateTaskChainConfig error creating blocked child: %v", createErr)
 				}
 			}
-		} else {
+		} else if !existing.Hidden() {
 			llmworkflow.ApplyBlockedChildMaterialization(*task, config, existing)
 			if updateErr := h.taskSvc.Update(ctx, existing); updateErr != nil {
 				applog.Infof("[handler] UpdateTaskChainConfig error refreshing blocked child id=%s for parent=%s: %v", existing.ID, taskID, updateErr)
@@ -3199,7 +3254,7 @@ func (h *Handler) TaskThreadComposerAction(c echo.Context) error {
 
 func (h *Handler) taskThreadComposerActionComponent(ctx context.Context, task *models.Task) (templ.Component, error) {
 	taskID := task.ID
-	executions, err := h.execRepo.ListByTaskChronological(ctx, taskID)
+	executions, err := h.execRepo.ListByTaskChronological(persistence.WithExecutionMetadata(ctx), taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -3253,7 +3308,7 @@ var actThreadModel = defineAction("thread.model", ownTaskRef[threadModelArgs], f
 // Persist the parent selection for future swarm children as well as ordinary runs.
 func (h *Handler) persistThreadModel(ctx context.Context, task *models.Task, agentID string, effort effortForm) error {
 
-	if h.taskRepo != nil && ((agentID == "auto" && task.SwarmRole == models.SwarmRoleNone) ||
+	if h.taskRepo != nil && ((agentID == "auto" && task.UsesStandardTaskModel()) ||
 		((agentID == "auto" || agentID == "") && task.SwarmRole == models.SwarmRoleParent)) {
 		return h.taskRepo.UpdateAgentID(ctx, task.ID, "")
 	}
@@ -3488,7 +3543,7 @@ var actThreadSend = defineAction("thread.send", ownTaskRef[threadSendArgs], func
 		}
 		defer func() { h.finishChecklistSession(ctx, sessionID, draft, sendErr == nil) }()
 	}
-	if h.swarmSvc != nil && task.SwarmRole == models.SwarmRoleParent {
+	if h.swarmSvc != nil && task.LegacySwarmParent() {
 		var modelSelection []service.SwarmFollowupModelSelection
 		if agentID == "auto" || agentID == "" {
 			model, err := h.selectTaskAgent(ctx, task.ProjectID, agentID, message, hasPendingImages(sessionID))
@@ -3561,7 +3616,7 @@ var actThreadSend = defineAction("thread.send", ownTaskRef[threadSendArgs], func
 	// A failed picker save can travel with Send. Only repair the task, never
 	// replay a personal preference or turn an automatic choice into a fixed one.
 	modelSaveFailed := false
-	if managedModelSelection && a.Previous != nil && task.SwarmRole == "" &&
+	if managedModelSelection && a.Previous != nil && task.UsesStandardTaskModel() &&
 		agentID != "" && a.Effort.Effort != nil && a.Effort.Tier != nil {
 		if store, ok := h.taskRepo.(persistence.TaskModelSaver); ok {
 			selection := agent
@@ -3877,31 +3932,22 @@ func (h *Handler) getTaskThread(c echo.Context, detail *taskDetailContentData, s
 		executions = []models.Execution{}
 		hasEarlier = false
 	}
+	if !isPoll && beforeExecID == "" && detail == nil && c.Get("newTaskThread") == true {
+		detail, err = h.loadTaskDetailContentData(ctx, taskID)
+		if err != nil {
+			return err
+		}
+	}
 	thread := h.taskThreadComponent(ctx, task, executions, hasEarlier, limit, threadRenderOptions{
-		earlier: beforeExecID != "", snapshot: isPoll, preserved: c.QueryParam("preserved_exec_ids"),
+		detail: detail, earlier: beforeExecID != "", snapshot: isPoll, preserved: c.QueryParam("preserved_exec_ids"),
 		// Opening page chat refreshes the transcript while the user can already type.
 		keepComposer: isPoll && task.Category == models.CategoryPageChat,
 	})
 	if beforeExecID != "" || isPoll {
 		return render(c, http.StatusOK, thread)
 	}
-	if task.SwarmRole == "" {
-		c.Response().Header().Set("Cache-Control", "no-store")
-		choice := task.ModelChoice()
-		selection := components.TaskModelPreference{AgentID: choice}
-		if choice != models.TaskModelAuto {
-			if saved, err := actConversationModel(h, ctx, conversationModelArgs{ProjectID: task.ProjectID, TaskID: taskID, Request: conversationModelRequest{AgentID: choice}}); err == nil && saved.Saved {
-				selection.Effort, selection.Tier = saved.Effort, saved.Tier
-			}
-		}
-		c.SetRequest(c.Request().WithContext(components.WithTaskSelection(c.Request().Context(), selection)))
-	}
-	if detail == nil && c.Get("newTaskThread") == true {
-		detail, err = h.loadTaskDetailContentData(ctx, taskID)
-		if err != nil {
-			return err
-		}
-	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	c.SetRequest(c.Request().WithContext(h.taskSelectionContext(ctx, task)))
 	if detail != nil {
 		c.SetRequest(c.Request().WithContext(components.WithTaskFiles(c.Request().Context(), detail.files)))
 		if !isHTMX(c) {
@@ -3913,16 +3959,41 @@ func (h *Handler) getTaskThread(c echo.Context, detail *taskDetailContentData, s
 	return render(c, http.StatusOK, thread)
 }
 
+func (h *Handler) taskSelectionContext(ctx context.Context, task *models.Task) context.Context {
+	if choice := h.taskSelection(ctx, task); choice != nil {
+		return components.WithTaskSelection(h.withTaskServerPreference(ctx, task.ID), *choice)
+	}
+	return ctx
+}
+func (h *Handler) taskSelection(ctx context.Context, task *models.Task) *components.TaskModelPreference {
+	if task.UsesStandardTaskModel() {
+		choice := task.ModelChoice()
+		selection := components.TaskModelPreference{AgentID: choice}
+		if choice != models.TaskModelAuto {
+			if saved, err := actConversationModel(h, ctx, conversationModelArgs{ProjectID: task.ProjectID, TaskID: task.ID, Request: conversationModelRequest{AgentID: choice}}); err == nil && saved.Saved {
+				selection.Effort, selection.Tier = saved.Effort, saved.Tier
+			}
+		}
+		return &selection
+	}
+	return nil
+}
+
 type threadRenderOptions struct {
+	detail                          *taskDetailContentData
 	earlier, snapshot, keepComposer bool
 	preserved                       string
 }
 
+func (h *Handler) withTaskInputCards(ctx context.Context, task *models.Task, executions []models.Execution, thread templ.Component) templ.Component {
+	return components.WithThreadInputCards(thread, h.taskInputCards(ctx, task, executions))
+}
+
 // Only use the authorized task's execution window. Missing entries (including
 // failed reads) leave the normal execution-scoped browser loader enabled.
-func (h *Handler) withTaskInputCards(ctx context.Context, task *models.Task, executions []models.Execution, thread templ.Component) templ.Component {
+func (h *Handler) taskInputCards(ctx context.Context, task *models.Task, executions []models.Execution) map[string]templ.Component {
 	if h.chatInputRequestRepo == nil || task.ProjectID == "" || task.Category == models.CategoryChat {
-		return thread
+		return nil
 	}
 	ids := make([]string, 0, len(executions))
 	cards := make(map[string]templ.Component, len(executions))
@@ -3933,12 +4004,12 @@ func (h *Handler) withTaskInputCards(ctx context.Context, task *models.Task, exe
 		}
 	}
 	if len(ids) == 0 {
-		return thread
+		return nil
 	}
 	records, err := h.chatInputRequestRepo.ListByExecutions(ctx, task.ProjectID, ids)
 	if err != nil {
 		applog.Infof("[handler] task thread input requests: %v", err)
-		return thread
+		return nil
 	}
 	pending := make(map[string][]*events.ChatInputRequestEvent)
 	for _, r := range records {
@@ -3958,7 +4029,7 @@ func (h *Handler) withTaskInputCards(ctx context.Context, task *models.Task, exe
 	for id, items := range pending {
 		cards[id] = pages.ChatInputRequestCards(items)
 	}
-	return components.WithThreadInputCards(thread, cards)
+	return cards
 }
 
 func (h *Handler) taskThreadComponent(ctx context.Context, task *models.Task, executions []models.Execution, hasEarlier bool, limit int, opts threadRenderOptions) templ.Component {
@@ -3972,18 +4043,17 @@ func (h *Handler) taskThreadView(ctx context.Context, task *models.Task, executi
 	// need picker options to resolve the transcript's effective model.
 	keepComposer := opts.snapshot && opts.keepComposer
 	var agents []models.LLMConfig
-	if !keepComposer || task.AgentID == nil {
+	if opts.detail != nil {
+		agents = opts.detail.agents
+	} else if !keepComposer {
+		agents = h.taskPickerOptions(ctx, task)
+	} else if task.AgentID == nil && task.ModelSelection != models.TaskModelAuto {
 		agents, _ = h.llmConfigRepo.ListPickerOptions(ctx)
 	}
-	if !keepComposer && task.AgentID != nil {
-		var retainErr error
-		agents, retainErr = h.retainProviderModelOption(ctx, agents, *task.AgentID)
-		if retainErr != nil {
-			applog.Infof("[handler] unable to load saved provider model: %v", retainErr)
-		}
+	var chatAttachmentsByExec map[string][]models.ChatAttachment
+	if len(executions) > 0 {
+		chatAttachmentsByExec = h.loadMessageAttachmentsForTask(ctx, task, executions, "GetTaskThread")
 	}
-
-	chatAttachmentsByExec := h.loadMessageAttachmentsForTask(ctx, task, executions, "GetTaskThread")
 
 	pendingInputs := []models.ThreadInput{}
 	if h.threadInputRepo != nil {
@@ -4005,13 +4075,13 @@ func (h *Handler) taskThreadView(ctx context.Context, task *models.Task, executi
 		return components.TaskThreadEarlierMessages(task, executions, chatAttachmentsByExec, hasEarlier, limit)
 	}
 
-	renderTask := h.taskThreadRenderTaskWithEffectiveAgent(ctx, task, agents)
 	pickerDefaultAgentID := ""
-	if !keepComposer && h.projectRepo != nil {
+	if (!keepComposer || task.AgentID == nil && task.ModelSelection != models.TaskModelAuto) && h.projectRepo != nil {
 		if id, err := h.projectRepo.GetDefaultAgentConfigID(ctx, task.ProjectID); err == nil && id != nil {
 			pickerDefaultAgentID = *id
 		}
 	}
+	renderTask := taskWithEffectiveAgent(task, agents, pickerDefaultAgentID)
 	if opts.snapshot {
 		renderTask = taskThreadPollRenderTaskWithExecutionPrompt(renderTask, executions, hasEarlier)
 		preservedExecIDs := make(map[string]bool)
@@ -4040,7 +4110,14 @@ func (h *Handler) taskThreadRenderTaskWithEffectiveAgent(ctx context.Context, ta
 	if h.projectRepo != nil && strings.TrimSpace(task.ProjectID) != "" {
 		projectDefault, _ = h.projectRepo.GetDefaultAgentConfigID(ctx, task.ProjectID)
 	}
-	resolvedID := taskThreadDefaultID(agents, optionalString(projectDefault))
+	return taskWithEffectiveAgent(task, agents, optionalString(projectDefault))
+}
+
+func taskWithEffectiveAgent(task *models.Task, agents []models.LLMConfig, projectDefault string) *models.Task {
+	if task.AgentID != nil || task.ModelSelection == models.TaskModelAuto {
+		return task
+	}
+	resolvedID := taskThreadDefaultID(agents, projectDefault)
 	if resolvedID == "" {
 		return task
 	}
@@ -4220,7 +4297,14 @@ func (h *Handler) TaskListPanel(c echo.Context) error {
 	if err != nil {
 		return err
 	}
-	tasks = service.AttachSwarmChildren(tasks)
+	// Preserve individually pinned children as sidebar entries.
+	grouped := service.AttachSwarmChildren(tasks)
+	for _, task := range tasks {
+		if task.ParentTaskID != nil && models.IsSwarmChildRole(task.SwarmRole) && task.Pinned {
+			grouped = append(grouped, task)
+		}
+	}
+	tasks = grouped
 	menus := make(map[string]templ.Component, len(tasks))
 	for _, task := range tasks {
 		menus[task.ID] = components.TaskListMenuItems(task)

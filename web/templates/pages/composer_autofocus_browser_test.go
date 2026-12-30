@@ -28,6 +28,7 @@ type composerFocusCDP struct {
 	t           *testing.T
 	ctx         context.Context
 	conn        *websocket.Conn
+	contextID   string
 	nextID      int
 	events      []string
 	loads       int
@@ -344,7 +345,113 @@ func (c *composerFocusCDP) navigateHistory(delta int) {
 	c.call("Page.navigateToHistoryEntry", map[string]any{"entryId": history.Entries[target].ID}, nil)
 }
 
+// A target created without browserContextId would belong to the default profile.
+func (c *composerFocusCDP) openTab(url string) string {
+	c.t.Helper()
+	params := map[string]any{"url": url}
+	if c.contextID != "" {
+		params["browserContextId"] = c.contextID
+	}
+	var target struct{ TargetID string }
+	c.call("Target.createTarget", params, &target)
+	if target.TargetID == "" {
+		c.t.Fatal("Chrome returned an empty target ID")
+	}
+	return target.TargetID
+}
+
+// Installed by TestMain on platforms with guarded package-wide Chrome reuse.
+var sharedFixturePage func(*testing.T, string, string, func(*composerFocusCDP))
+
 func runComposerFocusCDP(t *testing.T, chrome, targetURL, profileName string, run func(*composerFocusCDP)) {
+	t.Helper()
+	if sharedFixturePage != nil && strings.HasPrefix(t.Name(), "TestBrowserFunctional_") {
+		sharedFixturePage(t, chrome, targetURL, run)
+		return
+	}
+	runDedicatedComposerFocusCDP(t, chrome, targetURL, profileName, run)
+}
+
+func fixtureChromeCommand(chrome string) *exec.Cmd {
+	return exec.Command(chrome,
+		"--headless=new", "--no-sandbox", "--disable-gpu", "--disable-software-rasterizer",
+		"--disable-dev-shm-usage", "--disable-background-networking", "--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+		"--no-first-run", "--no-default-browser-check", "--window-size=1280,900",
+	)
+}
+
+func runDedicatedComposerFocusCDP(t *testing.T, chrome, targetURL, profileName string, run func(*composerFocusCDP)) {
+	t.Helper()
+	port, stop := launchFixtureChrome(t, chrome, profileName)
+	defer stop()
+	runFixturePage(t, port, "", "", targetURL, run)
+}
+
+// Use the package browser when available. Other builds share Chrome only
+// within this suite and still isolate each scenario in its own context.
+func isolatedFixturePages(t *testing.T, chrome, profileName string) func(*testing.T, string, func(*composerFocusCDP)) {
+	t.Helper()
+	if sharedFixturePage != nil {
+		return func(t *testing.T, url string, run func(*composerFocusCDP)) {
+			t.Helper()
+			sharedFixturePage(t, chrome, url, run)
+		}
+	}
+	port, stop := launchFixtureChrome(t, chrome, profileName)
+	t.Cleanup(stop)
+	client := http.Client{Timeout: time.Second}
+	var version struct{ WebSocketDebuggerURL string }
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", port))
+		if err == nil {
+			err = json.NewDecoder(resp.Body).Decode(&version)
+			resp.Body.Close()
+			if err == nil && version.WebSocketDebuggerURL != "" {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if version.WebSocketDebuggerURL == "" {
+		t.Fatal("Chrome did not expose a browser debugging endpoint")
+	}
+	return func(t *testing.T, url string, run func(*composerFocusCDP)) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, version.WebSocketDebuggerURL, nil)
+		if err != nil {
+			t.Fatalf("connect to fixture browser: %v", err)
+		}
+		defer conn.CloseNow()
+		browser := &composerFocusCDP{t: t, ctx: ctx, conn: conn}
+		var isolated struct{ BrowserContextID string }
+		browser.call("Target.createBrowserContext", map[string]any{"disposeOnDetach": true}, &isolated)
+		defer browser.call("Target.disposeBrowserContext", map[string]any{"browserContextId": isolated.BrowserContextID}, nil)
+		var page struct{ TargetID string }
+		browser.call("Target.createTarget", map[string]any{"browserContextId": isolated.BrowserContextID, "url": "about:blank"}, &page)
+		runFixturePage(t, port, page.TargetID, isolated.BrowserContextID, url, run)
+	}
+}
+
+func TestBrowserFunctional_IsolatedFixturePages(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "<title>isolation</title>") }))
+	defer server.Close()
+	run := isolatedFixturePages(t, chatNavigationChromePath(t), "isolation")
+	for range 2 {
+		run(t, server.URL, func(b *composerFocusCDP) {
+			b.waitFor("fixture loaded", "document.title", "isolation")
+			if got := b.evaluate(`localStorage.getItem('marker') || 'empty'`); got != "empty" {
+				t.Fatalf("shared storage: %s", got)
+			}
+			b.evaluate(`localStorage.setItem('marker','present'); 'ok'`)
+			b.waitFor("storage updated", `localStorage.getItem('marker')`, "present")
+		})
+	}
+}
+
+func launchFixtureChrome(t *testing.T, chrome, profileName string) (int, func()) {
 	t.Helper()
 	debugListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -365,35 +472,36 @@ func runComposerFocusCDP(t *testing.T, chrome, targetURL, profileName string, ru
 		t.Fatalf("create Chrome stderr: %v", err)
 	}
 	defer stderrFile.Close()
-	cmd := exec.Command(chrome,
-		"--headless=new", "--no-sandbox", "--disable-gpu", "--disable-software-rasterizer",
-		"--disable-dev-shm-usage", "--disable-background-networking", "--disable-background-timer-throttling",
-		"--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
-		"--no-first-run", "--no-default-browser-check", "--window-size=1280,900",
-		fmt.Sprintf("--remote-debugging-port=%d", debugPort),
-		"about:blank",
-	)
+	cmd := fixtureChromeCommand(chrome)
+	cmd.Args = append(cmd.Args, fmt.Sprintf("--remote-debugging-port=%d", debugPort), "about:blank")
 	cmd.Stderr = stderrFile
 	if err := startBrowserProcess(t, cmd); err != nil {
 		t.Fatalf("start Chrome: %v", err)
 	}
-	defer stopBrowserProcess(cmd)
+	return debugPort, func() { stopBrowserProcess(cmd) }
+}
 
+func runFixturePage(t *testing.T, debugPort int, targetID, contextID, targetURL string, run func(*composerFocusCDP)) {
+	t.Helper()
 	type debugTarget struct {
+		ID                   string
 		Type                 string `json:"type"`
 		URL                  string `json:"url"`
 		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 	}
 	var target debugTarget
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && target.WebSocketDebuggerURL == ""; {
-		resp, requestErr := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", debugPort))
+	// A cold hosted runner can spend most of ten seconds starting Chrome.
+	// Bound each probe too, so a stalled response cannot bypass the startup budget.
+	probe := &http.Client{Timeout: 2 * time.Second}
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && target.WebSocketDebuggerURL == ""; {
+		resp, requestErr := probe.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", debugPort))
 		if requestErr == nil {
 			var targets []debugTarget
 			decodeErr := json.NewDecoder(resp.Body).Decode(&targets)
 			_ = resp.Body.Close()
 			if decodeErr == nil {
 				for _, candidate := range targets {
-					if candidate.Type == "page" && candidate.WebSocketDebuggerURL != "" {
+					if candidate.Type == "page" && candidate.WebSocketDebuggerURL != "" && (targetID == "" || candidate.ID == targetID) {
 						target = candidate
 						break
 					}
@@ -405,20 +513,24 @@ func runComposerFocusCDP(t *testing.T, chrome, targetURL, profileName string, ru
 		}
 	}
 	if target.WebSocketDebuggerURL == "" {
-		stderr, _ := os.ReadFile(stderrPath)
-		t.Fatalf("find Chrome debugging page target\n%s", stderr)
+		t.Fatalf("find Chrome debugging page target %q", targetID)
 	}
 
+	runFixtureTarget(t, target.WebSocketDebuggerURL, contextID, targetURL, run)
+}
+
+func runFixtureTarget(t *testing.T, endpoint, contextID, targetURL string, run func(*composerFocusCDP)) {
+	t.Helper()
 	// Some fixtures perform several independent 15-second condition waits. Keep
 	// the connection lifetime from expiring underneath a later wait.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, target.WebSocketDebuggerURL, nil)
+	conn, _, err := websocket.Dial(ctx, endpoint, nil)
 	if err != nil {
 		t.Fatalf("connect to Chrome debugging target: %v", err)
 	}
 	defer conn.CloseNow()
-	browser := &composerFocusCDP{t: t, ctx: ctx, conn: conn}
+	browser := &composerFocusCDP{t: t, ctx: ctx, conn: conn, contextID: contextID}
 	browser.call("Runtime.enable", map[string]any{}, nil)
 	browser.call("Log.enable", map[string]any{}, nil)
 	browser.call("Page.enable", map[string]any{}, nil)
@@ -552,6 +664,12 @@ func TestBrowserFunctional_ComposerAutoFocusProductionNavigationInChrome(t *test
 
 		browser.click(`[data-nav-base="/chat"]`)
 		browser.waitFor("sidebar HTMX return to Chat focus", `location.pathname+':'+(document.activeElement&&document.activeElement.id)`, "/chat:message-input")
+		// HTMX can restore focus before the new editor restores its draft and caret.
+		browser.waitFor("restored Chat draft and caret", `(() => {
+			const input = document.getElementById('message-input');
+			return String(input === document.activeElement && input.value === 'direct chat' &&
+				input.selectionStart === input.value.length && input.selectionEnd === input.value.length);
+		})()`, "true")
 		browser.typeText("return chat")
 		browser.waitFor("native returned Chat typing with restored draft", `document.getElementById('message-input').value`, "direct chatreturn chat")
 

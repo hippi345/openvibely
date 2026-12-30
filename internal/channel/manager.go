@@ -10,6 +10,7 @@ import (
 )
 
 type Health struct {
+	Warning                string
 	State                  string
 	Generation             uint64
 	LastSuccess, NextRetry time.Time
@@ -45,13 +46,18 @@ type Generation struct {
 	attempt uint64
 }
 
-func (g Generation) Pulse() bool {
+func (g Generation) Pulse() bool { return g.PulseWithWarning("") }
+
+// PulseWithWarning records a successful poll with an optional user-facing notice.
+func (g Generation) PulseWithWarning(warning string) bool {
 	m, s := g.manager, g.slot
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.slots[s.conn.ID] != s || s.ctx.Err() != nil || s.health.Generation != g.attempt || s.runtime == nil || s.attemptCtx.Err() != nil {
 		return false
 	}
+	s.health.State = "ready"
+	s.health.Warning = warning
 	s.health.LastSuccess = time.Now()
 	// Opening alone does not prove the listener can process events.
 	s.health.Retries = 0
@@ -141,8 +147,13 @@ func (m *Manager) Reload(all []Connection) error {
 		if c.Enabled {
 			identities[key] = true
 		}
-		if old := m.slots[c.ID]; old != nil && (old.conn.Revision > c.Revision || old.conn.Account != c.Account || old.conn.Provider != c.Provider || old.conn.Scope != c.Scope) {
-			return ErrConflict
+		if old := m.slots[c.ID]; old != nil {
+			// A validated mailbox edit can move its IMAP host. The store
+			// fences the old lease and clears the cursor at the new revision.
+			mailboxMove := c.Provider == "email" && c.CredentialRef == "channel_mailboxes" && old.conn.CredentialRef == c.CredentialRef && c.Revision > old.conn.Revision
+			if old.conn.Revision > c.Revision || old.conn.Account != c.Account || old.conn.Provider != c.Provider || old.conn.Scope != c.Scope && !mailboxMove {
+				return ErrConflict
+			}
 		}
 	}
 	for id, s := range m.slots {
@@ -264,6 +275,11 @@ func (m *Manager) loop(s *slot, f Factory) {
 			return
 		}
 		m.mu.Lock()
+		if errors.Is(err, ErrAuthentication) {
+			s.health.State = "authentication_failed"
+			m.mu.Unlock()
+			return
+		}
 		// Idle grant recovery can outlast the normal startup retry window.
 		if errors.Is(err, ErrTerminal) || (s.health.Retries >= 7 && !errors.Is(err, ErrRefreshPending)) {
 			s.health.State = "disconnected"
@@ -320,12 +336,17 @@ func (m *Manager) attempt(s *slot, f Factory) error {
 		return err
 	}
 	defer r.Close()
+	listener, polling := r.(interface{ ReadyOnPulse() bool })
+	waitForPulse := polling && listener.ReadyOnPulse()
 	m.mu.Lock()
 	s.runtime = r
 	s.attemptCtx = ctx
 	s.lease = token
-	s.health.State = "ready"
-	s.health.LastSuccess = time.Now()
+	// Some providers open local settings before contacting their server.
+	if !waitForPulse {
+		s.health.State = "ready"
+		s.health.LastSuccess = time.Now()
+	}
 	g := Generation{m, s, token, s.health.Generation}
 	m.mu.Unlock()
 	err = r.Run(ctx, g)
@@ -371,6 +392,10 @@ func (m *Manager) prepareDelivery(ctx context.Context, a Action, authorize Polic
 	s.inflight.Add(1)
 	m.mu.Unlock()
 	defer s.inflight.Done()
+	// Suppress disabled replies before policy evaluation can request a review.
+	if replies, ok := r.(interface{ AutomaticRepliesEnabled() bool }); ok && a.Operation == "reply" && !replies.AutomaticRepliesEnabled() {
+		return Result{Blocked: true}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(attempt, cancel)
@@ -458,4 +483,27 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// WithBot holds the exact live generation through execution preparation. A
+// disconnected or replaced account cannot supply tools for another bot.
+func (m *Manager) WithBot(ctx context.Context, o Origin, use func(context.Context, Runtime) error) error {
+	m.mu.Lock()
+	s := m.slots[o.ConnectionID]
+	if s == nil || s.runtime == nil || s.ctx.Err() != nil || s.attemptCtx.Err() != nil || s.conn.CredentialRef != "channel_bots" || s.conn.Provider != o.Provider || s.conn.Account != o.Account || s.conn.Scope != o.Scope || s.conn.Revision != o.Revision {
+		m.mu.Unlock()
+		return ErrUnavailable
+	}
+	runtime, attempt, lease := s.runtime, s.attemptCtx, s.lease
+	s.inflight.Add(1)
+	m.mu.Unlock()
+	defer s.inflight.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(attempt, cancel)
+	defer stop()
+	if m.owner != nil && m.owner.Renew(ctx, s.conn, lease) != nil {
+		return ErrUnavailable
+	}
+	return use(ctx, runtime)
 }

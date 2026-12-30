@@ -12,6 +12,7 @@ import (
 
 	"github.com/openvibely/openvibely/pkg/toolschema"
 
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/chatcontrol"
 	llmcontracts "github.com/openvibely/openvibely/internal/llm/contracts"
 	"github.com/openvibely/openvibely/internal/models"
@@ -23,7 +24,7 @@ import (
 func TestRunChannelViewTaskThreadUsesBoundedExecutionPage(t *testing.T) {
 	db := teststores.New(t, teststores.WithIOCounting())
 	counter := db.IO
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := db.Projects
 	taskRepo := db.Tasks
 	execRepo := db.Executions
@@ -87,7 +88,7 @@ func TestRunChannelViewTaskThreadUsesBoundedExecutionPage(t *testing.T) {
 
 func TestRunChannelViewTaskThreadPreservesChannelFormattingContract(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	execRepo := env.Executions
@@ -119,7 +120,7 @@ func TestRunChannelViewTaskThreadPreservesChannelFormattingContract(t *testing.T
 
 func TestChannelRuntimeHandlerMapsCoverAdvertisedTools(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	project := &models.Project{Name: "Channel Handler Coverage"}
 	require.NoError(t, projectRepo.Create(ctx, project))
@@ -176,10 +177,10 @@ func TestChannelRuntimeHandlerMapsCoverAdvertisedTools(t *testing.T) {
 			name:    "Email",
 			surface: chatcontrol.SurfaceEmail,
 			handlers: func() map[string]chatcontrol.RuntimeActionHandler {
-				return (&EmailService{projectRepo: projectRepo}).emailActionHandlers(project.ID, "user@example.com")
+				return (&EmailService{projectRepo: projectRepo}).emailActionHandlers(channel.Origin{Project: project.ID, Sender: "user@example.com"})
 			},
 			runtimes: func() []*llmcontracts.RuntimeTools {
-				return []*llmcontracts.RuntimeTools{(&EmailService{projectRepo: projectRepo}).buildEmailActionToolRuntime(project.ID, "user@example.com")}
+				return []*llmcontracts.RuntimeTools{(&EmailService{projectRepo: projectRepo}).buildEmailActionToolRuntime(channel.Origin{Project: project.ID, Sender: "user@example.com"})}
 			},
 		},
 	}
@@ -262,7 +263,7 @@ func channelRuntimeGenericFallbackTool(name string) bool {
 
 func TestAutomationNotificationCreationAllowsMissingIdempotencyKey(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	project := &models.Project{Name: "Native existing-work dedupe"}
 	require.NoError(t, env.Projects.Create(ctx, project))
 	alertSvc := NewAlertService(env.Alerts, nil)
@@ -279,7 +280,7 @@ func TestAutomationNotificationCreationAllowsMissingIdempotencyKey(t *testing.T)
 
 func TestAlertRuntimeCreateNotificationIgnoresHiddenIdempotencyKey(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	project := &models.Project{Name: "Runtime hidden idempotency"}
 	require.NoError(t, env.Projects.Create(ctx, project))
 	alertSvc := NewAlertService(env.Alerts, nil)
@@ -307,7 +308,7 @@ func TestAlertRuntimeCreateNotificationIgnoresHiddenIdempotencyKey(t *testing.T)
 
 func TestAlertRuntimeCreateNotificationUsesUnicodeCharacterLimits(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	project := &models.Project{Name: "Unicode notification limits"}
 	require.NoError(t, env.Projects.Create(ctx, project))
 	alertSvc := NewAlertService(env.Alerts, nil)
@@ -378,7 +379,7 @@ func TestAlertRuntimeCreateNotificationUsesUnicodeCharacterLimits(t *testing.T) 
 
 func TestAlertRuntimeTerminalProcessingMessagesUseUnicodeCharacterLimits(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Unicode terminal notification limits"}
@@ -493,7 +494,7 @@ func TestAlertRuntimeTerminalProcessingMessagesUseUnicodeCharacterLimits(t *test
 
 func TestAlertRuntimeSuggestionApprovalClaimAndTaskLinkage(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Native SDLC"}
@@ -578,7 +579,7 @@ func TestAlertRuntimeSuggestionApprovalClaimAndTaskLinkage(t *testing.T) {
 
 func TestAlertRuntimeDecideAlertApprovesRejectsAndValidates(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Runtime Alert Decisions"}
@@ -652,7 +653,7 @@ func TestAlertRuntimeDecideAlertApprovesRejectsAndValidates(t *testing.T) {
 
 func TestAlertRuntimeClaimAlertValidatesLeaseSeconds(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Runtime Claim Lease Validation"}
@@ -714,7 +715,7 @@ func TestAlertRuntimeClaimAlertValidatesLeaseSeconds(t *testing.T) {
 
 func TestAlertRuntimeOwnedNotificationMutationsRequireCallerAndService(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Owned notification preflight"}
@@ -759,7 +760,7 @@ func TestAlertRuntimeOwnedNotificationMutationsRequireCallerAndService(t *testin
 
 func TestAlertRuntimeOwnedNotificationMutationsRejectUnownedAutomationInboxNotification(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Unowned inbox notification"}
@@ -798,7 +799,7 @@ func TestAlertRuntimeOwnedNotificationMutationsRejectUnownedAutomationInboxNotif
 
 func TestNativeInboxCollectsAllPagesBeforeShrinkingEligibleSet(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Native inbox pagination"}
@@ -853,7 +854,7 @@ func TestNativeInboxCollectsAllPagesBeforeShrinkingEligibleSet(t *testing.T) {
 func TestAlertRuntimeListToolsRejectExplicitZeroPageSize(t *testing.T) {
 	db := teststores.New(t, teststores.WithIOCounting())
 	counter := db.IO
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := db.Projects
 	taskRepo := db.Tasks
 	project := &models.Project{Name: "Alert list page size"}
@@ -920,7 +921,7 @@ func TestAlertRuntimeListToolsRejectExplicitZeroPageSize(t *testing.T) {
 
 func TestAlertRuntimeCreateAlertPreservesOperationalContract(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Operational Alerts"}
@@ -953,7 +954,7 @@ func TestAlertRuntimeCreateAlertPreservesOperationalContract(t *testing.T) {
 
 func TestAlertRuntimeFiltersPaginationAuthorizationAndRecovery(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Runtime Project"}
@@ -1045,7 +1046,7 @@ func TestAlertRuntimeFiltersPaginationAuthorizationAndRecovery(t *testing.T) {
 
 func TestRunChannelChatFirstTurnBuildsRuntimeAfterPersistingCallerTask(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	execRepo := env.Executions
@@ -1091,7 +1092,7 @@ func TestTaskControlRuntimeOmitsImplementationTaskToolsForLoopAuditor(t *testing
 	require.NotNil(t, runtime)
 	for _, tool := range []string{
 		"create_task",
-		"create_swarm_task",
+		"cancel_task",
 		"execute_tasks",
 		"create_alert_implementation_task",
 		"link_alert_implementation_task",
@@ -1164,7 +1165,7 @@ func TestTaskControlRuntimeNativeInboxKeepsApprovalProcessingTools(t *testing.T)
 
 func TestTaskControlRuntimeExposesExecuteTasksAndStartsExactBacklogTask(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Scheduled Inbox Runtime"}
@@ -1202,7 +1203,7 @@ func TestTaskControlRuntimeExposesExecuteTasksAndStartsExactBacklogTask(t *testi
 
 func TestTaskControlRuntimeListAlertsUsesPersistedProjectAcrossReadStates(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Scheduled Alert Inbox"}
@@ -1267,7 +1268,7 @@ func TestTaskControlRuntimeListAlertsUsesPersistedProjectAcrossReadStates(t *tes
 
 func TestTaskControlRuntimeExposesCreateNotificationForScheduledTask(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Scheduled Notification Runtime"}
@@ -1293,7 +1294,7 @@ func TestTaskControlRuntimeExposesCreateNotificationForScheduledTask(t *testing.
 
 func TestRunChannelTaskThreadSendStartsDirectFollowupWithReplyContext(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	execRepo := env.Executions
@@ -1330,7 +1331,7 @@ func TestRunChannelTaskThreadSendStartsDirectFollowupWithReplyContext(t *testing
 
 func TestBuildChannelGoalActionHandlersUseSharedGoalRuntime(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Goal Actions"}
@@ -1362,7 +1363,7 @@ func TestBuildChannelGoalActionHandlersUseSharedGoalRuntime(t *testing.T) {
 
 func TestBuildChannelUtilityActionHandlersScheduleTaskAndModifyUseSharedLogic(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	scheduleRepo := env.Schedules
@@ -1505,7 +1506,7 @@ func TestBuildChannelUtilityActionHandlersAutomationReadsRejectForeignProject(t 
 
 func TestBuildChannelUtilityActionHandlersUpdateAutomationTemplate(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	scheduleRepo := env.Schedules
@@ -1664,7 +1665,7 @@ func channelAutomationPublishedGraphID(t *testing.T, env *teststores.Env, automa
 
 func TestBuildChannelUtilityActionHandlersListSchedulesDiscovery(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	scheduleRepo := env.Schedules
@@ -1727,7 +1728,7 @@ func TestBuildChannelUtilityActionHandlersListSchedulesDiscovery(t *testing.T) {
 
 func TestBuildChannelUtilityActionHandlersViewPulseUsesUpcomingService(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	scheduleRepo := env.Schedules
@@ -1790,7 +1791,7 @@ func TestBuildChannelUtilityActionHandlersViewPulseUsesUpcomingService(t *testin
 
 func TestBuildChannelUtilityActionHandlersListSchedulesIncludesEmptyDaysAndNullNextRun(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	scheduleRepo := env.Schedules
@@ -1822,7 +1823,7 @@ func TestBuildChannelUtilityActionHandlersListSchedulesIncludesEmptyDaysAndNullN
 
 func TestBuildChannelUtilityActionHandlersListChannelsReportsGitHubAppConnectionSafely(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	settingsRepo := env.Settings
 	projectRepo := env.Projects
 	project := &models.Project{Name: "Channel GitHub App Status"}
@@ -1877,7 +1878,7 @@ func TestBuildChannelUtilityActionHandlersListChannelsReportsGitHubAppConnection
 
 func TestChannelServiceListChannelsIncludesProviderStatusAndCountsSafely(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	settingsRepo := env.Settings
 	projectRepo := env.Projects
 	emailAuthRepo := env.EmailAuth
@@ -1917,18 +1918,16 @@ func TestChannelServiceListChannelsIncludesProviderStatusAndCountsSafely(t *test
 	require.NoError(t, webhookRepo.Create(ctx, &models.WebhookEndpoint{ProjectID: project.ID, Name: "Deploy", Enabled: true, PathToken: "WEBHOOK-PATH-TOKEN-MUST-NOT-LEAK", Secret: "WEBHOOK-SECRET-MUST-NOT-LEAK", DefaultPriority: 2}))
 	require.NoError(t, env.Fixtures.SeedChannelTarget(ctx, models.ChannelTarget{ID: "target-1", ProjectID: project.ID, Platform: "slack", TargetKind: "channel", Name: "ops", TargetID: "RAW-TARGET-ID-MUST-NOT-LEAK", Home: true}))
 	router := NewChannelMessageRouter(channelTargetRepo, settingsRepo)
-	emailStatus := func(context.Context) EmailConnectionStatus {
-		return EmailConnectionStatus{Configured: true, Running: true, Address: "bot@example.com", Provider: EmailProviderCustom, IMAPHost: "imap.example.com", IMAPPort: 993, SMTPHost: "smtp.example.com", SMTPPort: 587}
+	emailStatus := func(context.Context, string) EmailConnectionStatus {
+		return EmailConnectionStatus{Configured: true, Running: true, Accounts: []EmailAccountStatus{{ConnectionID: "mail", Address: "bot@example.com", Provider: EmailProviderCustom, Status: "connected", InboundSenders: "access_list", SendResponses: true}}}
 	}
 
 	slackSvc := NewSlackService(settingsRepo, projectRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	slackSvc.SetEmailStatusProvider(emailStatus)
-	slackSvc.SetEmailAuthRepo(emailAuthRepo)
 	slackSvc.SetWebhookRepo(webhookRepo)
 	slackSvc.SetChannelMessageRouter(router)
 	discordSvc := NewDiscordService(settingsRepo, projectRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	discordSvc.SetEmailStatusProvider(emailStatus)
-	discordSvc.SetEmailAuthRepo(emailAuthRepo)
 	discordSvc.SetWebhookRepo(webhookRepo)
 	discordSvc.SetChannelMessageRouter(router)
 	discordSvc.mu.Lock()
@@ -1936,7 +1935,6 @@ func TestChannelServiceListChannelsIncludesProviderStatusAndCountsSafely(t *test
 	discordSvc.mu.Unlock()
 	telegramSvc := &TelegramService{settingsRepo: settingsRepo, projectRepo: projectRepo}
 	telegramSvc.SetEmailStatusProvider(emailStatus)
-	telegramSvc.SetEmailAuthRepo(emailAuthRepo)
 	telegramSvc.SetWebhookRepo(webhookRepo)
 	telegramSvc.SetChannelMessageRouter(router)
 
@@ -1986,10 +1984,10 @@ func TestChannelServiceListChannelsIncludesProviderStatusAndCountsSafely(t *test
 					Status     string `json:"status"`
 				} `json:"x"`
 				Email struct {
-					Configured            bool   `json:"configured"`
-					Running               bool   `json:"running"`
-					Status                string `json:"status"`
-					AuthorizedSenderCount int    `json:"authorized_sender_count"`
+					Configured bool                 `json:"configured"`
+					Running    bool                 `json:"running"`
+					Status     string               `json:"status"`
+					Accounts   []EmailAccountStatus `json:"accounts"`
 				} `json:"email"`
 				Webhooks struct {
 					Total      int  `json:"total"`
@@ -2061,7 +2059,9 @@ func TestChannelServiceListChannelsIncludesProviderStatusAndCountsSafely(t *test
 			require.True(t, result.Email.Configured)
 			require.True(t, result.Email.Running)
 			require.Equal(t, "running", result.Email.Status)
-			require.Equal(t, 1, result.Email.AuthorizedSenderCount)
+			require.Equal(t, emailStatus(ctx, project.ID).Accounts, result.Email.Accounts)
+			require.NotContains(t, out, "authorized_sender_count")
+			require.NotContains(t, out, "sender@example.com")
 			require.True(t, result.Webhooks.Configured)
 			require.Equal(t, 1, result.Webhooks.Total)
 			require.Equal(t, 1, result.Webhooks.Active)
@@ -2173,7 +2173,7 @@ func (s *summaryOnlyChannelTargetStore) RecordSend(ctx context.Context, send mod
 
 func TestBuildChannelUtilityActionHandlersModelAndProjectInfo(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	settingsRepo := env.Settings
@@ -2197,7 +2197,7 @@ func TestBuildChannelUtilityActionHandlersModelAndProjectInfo(t *testing.T) {
 func TestBuildChannelUtilityActionHandlersModelStatusToolsUseCompactRuntimeSummaries(t *testing.T) {
 	db := teststores.New(t, teststores.WithIOCounting())
 	counter := db.IO
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := db.Projects
 	settingsRepo := db.Settings
 	llmConfigRepo := db.LLMConfigs
@@ -2256,7 +2256,7 @@ func TestBuildChannelUtilityActionHandlersModelStatusToolsUseCompactRuntimeSumma
 
 func TestBuildChannelTaskActionHandlersCreateTaskValidatesSharedInput(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Channel Create Validation"}
@@ -2299,7 +2299,7 @@ func TestBuildChannelTaskActionHandlersCreateTaskValidatesSharedInput(t *testing
 func TestBuildChannelTaskActionHandlersCreateTaskUsesSharedLogicAndOriginCallback(t *testing.T) {
 	db := teststores.New(t, teststores.WithIOCounting())
 	counter := db.IO
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := db.Projects
 	llmConfigRepo := db.LLMConfigs
 	taskRepo := db.Tasks
@@ -2348,12 +2348,13 @@ func TestBuildChannelTaskActionHandlersCreateTaskUsesSharedLogicAndOriginCallbac
 	require.Equal(t, agent.ID, *created.AgentID)
 	require.Contains(t, strings.Join(collector.createdLines, "\n"), callbackTaskIDs[0])
 	require.Equal(t, 1, counter.Snapshot().ModelCreationSelectionReads)
+	require.Equal(t, 1, counter.Snapshot().ModelOwnershipChecks)
 	require.Equal(t, 1, counter.Snapshot().ModelReads)
 }
 
 func TestBuildChannelTaskActionHandlersEditTaskUpdatesPrimaryAgentDefinition(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Channel Edit Primary Agent"}
@@ -2398,7 +2399,7 @@ func TestBuildChannelTaskActionHandlersEditTaskUpdatesPrimaryAgentDefinition(t *
 
 func TestBuildChannelTaskActionHandlersEditTaskRejectsInvalidPriority(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	taskRepo := env.Tasks
 	project := &models.Project{Name: "Channel Edit Invalid Priority"}
@@ -2426,169 +2427,9 @@ func TestBuildChannelTaskActionHandlersEditTaskRejectsInvalidPriority(t *testing
 	}
 }
 
-func TestBuildChannelTaskActionHandlersCreateSwarmTaskUsesSharedSwarmService(t *testing.T) {
-	env := teststores.New(t)
-	ctx := context.Background()
-	projectRepo := env.Projects
-	taskRepo := env.Tasks
-	project := &models.Project{Name: "Channel Swarm Actions"}
-	require.NoError(t, projectRepo.Create(ctx, project))
-	foreignProject := &models.Project{Name: "Foreign Channel Swarm Project"}
-	require.NoError(t, projectRepo.Create(ctx, foreignProject))
-	taskSvc := NewTaskService(taskRepo, nil, nil)
-	swarmSvc := NewSwarmService(taskSvc, taskRepo, nil, nil)
-	taskSvc.SetSwarmService(swarmSvc)
-	collector := newChannelActionSummaryCollector()
-	var callbackTaskIDs []string
-	handlers := buildChannelTaskActionHandlers(channelTaskActionHandlerOptions{
-		ProjectID: project.ID,
-		TaskSvc:   taskSvc,
-		Collector: collector,
-		OnTasksCreated: func(_ context.Context, _ []TaskCreationRequest, tasks []models.Task) error {
-			for _, task := range tasks {
-				callbackTaskIDs = append(callbackTaskIDs, task.ID)
-			}
-			return nil
-		},
-	})
-	payload, err := json.Marshal(SwarmTaskRuntimeInput{Title: "Shared swarm", Prompt: "Split this across workers", ProjectID: foreignProject.ID, Category: string(models.CategoryBacklog)})
-	require.NoError(t, err)
-
-	summary, err := handlers["create_swarm_task"](ctx, payload)
-	require.NoError(t, err)
-	require.Contains(t, summary, "Created swarm task: Shared swarm")
-	require.Contains(t, summary, "Planner starts when the swarm parent is Active")
-	require.Contains(t, summary, "(backlog)")
-	require.Len(t, callbackTaskIDs, 1)
-	created, err := taskRepo.GetByID(ctx, callbackTaskIDs[0])
-	require.NoError(t, err)
-	require.NotNil(t, created)
-	require.Equal(t, project.ID, created.ProjectID)
-	require.Equal(t, models.SwarmRoleParent, created.SwarmRole)
-	require.Equal(t, models.StatusBlocked, created.Status)
-	require.Equal(t, 2, created.Priority)
-	require.Equal(t, models.TagNone, created.Tag)
-	cfg, err := models.ParseSwarmConfig(created.SwarmConfig)
-	require.NoError(t, err)
-	require.True(t, cfg.ReviewerEnabled)
-	require.True(t, cfg.MergerEnabled)
-	foreignTasks, err := taskRepo.ListByProject(ctx, foreignProject.ID, "")
-	require.NoError(t, err)
-	require.Empty(t, foreignTasks)
-	require.Contains(t, strings.Join(collector.createdLines, "\n"), callbackTaskIDs[0])
-	planner, err := taskRepo.FindSwarmChildByRole(ctx, created.ID, models.SwarmRolePlanner)
-	require.NoError(t, err)
-	require.Nil(t, planner)
-}
-
-func TestBuildChannelTaskActionHandlersCreateSwarmTaskPersistsMetadata(t *testing.T) {
-	env := teststores.New(t)
-	ctx := context.Background()
-	projectRepo := env.Projects
-	taskRepo := env.Tasks
-	directProject := &models.Project{Name: "Direct Swarm Metadata"}
-	require.NoError(t, projectRepo.Create(ctx, directProject))
-	channelProject := &models.Project{Name: "Channel Swarm Metadata"}
-	require.NoError(t, projectRepo.Create(ctx, channelProject))
-	foreignProject := &models.Project{Name: "Foreign Channel Swarm Metadata"}
-	require.NoError(t, projectRepo.Create(ctx, foreignProject))
-	llmConfigRepo := env.LLMConfigs
-	modelConfig := &models.LLMConfig{Name: "Channel Swarm Model", Provider: models.ProviderTest, Model: "claude-sonnet-4-5", MaxTokens: 4096}
-	require.NoError(t, llmConfigRepo.Create(ctx, modelConfig))
-	agentRepo := env.Agents
-	agentDef := &models.Agent{Name: "Channel Swarm Agent", Key: "channel-swarm-agent", Enabled: true, SelectableAsPrimary: true}
-	require.NoError(t, agentRepo.Create(ctx, agentDef))
-	taskSvc := NewTaskService(taskRepo, nil, nil)
-	taskSvc.SetAgentRepo(agentRepo)
-	swarmSvc := NewSwarmService(taskSvc, taskRepo, nil, nil)
-	taskSvc.SetSwarmService(swarmSvc)
-	reviewerEnabled := false
-	mergerEnabled := false
-	input := SwarmTaskRuntimeInput{
-		Title:             "Runtime metadata swarm",
-		Prompt:            "Split this channel bug",
-		Goal:              "Channel tests pass",
-		ProjectID:         foreignProject.ID,
-		Category:          string(models.CategoryBacklog),
-		Priority:          4,
-		AgentID:           modelConfig.ID,
-		Agent:             agentDef.Name,
-		Tag:               string(models.TagFeature),
-		ReviewerEnabled:   &reviewerEnabled,
-		MergerEnabled:     &mergerEnabled,
-		MergeTargetBranch: "integration/channel",
-	}
-
-	directParent, directSummary, err := ExecuteCreateSwarmTaskRuntime(ctx, CreateSwarmTaskRuntimeOptions{ProjectID: directProject.ID, Input: input, SwarmSvc: swarmSvc, TaskSvc: taskSvc})
-	require.NoError(t, err)
-	require.Contains(t, directSummary, "Created swarm task: Runtime metadata swarm")
-
-	var callbackTaskIDs []string
-	handlers := buildChannelTaskActionHandlers(channelTaskActionHandlerOptions{
-		ProjectID: channelProject.ID,
-		TaskSvc:   taskSvc,
-		SwarmSvc:  swarmSvc,
-		OnTasksCreated: func(_ context.Context, _ []TaskCreationRequest, tasks []models.Task) error {
-			for _, task := range tasks {
-				callbackTaskIDs = append(callbackTaskIDs, task.ID)
-			}
-			return nil
-		},
-	})
-	payload, err := json.Marshal(input)
-	require.NoError(t, err)
-
-	summary, err := handlers["create_swarm_task"](ctx, payload)
-	require.NoError(t, err)
-	require.Contains(t, summary, "Created swarm task: Runtime metadata swarm")
-	require.Len(t, callbackTaskIDs, 1)
-	created, err := taskRepo.GetByID(ctx, callbackTaskIDs[0])
-	require.NoError(t, err)
-	require.NotNil(t, created)
-	require.Equal(t, channelProject.ID, created.ProjectID)
-
-	type persistedSwarmMetadata struct {
-		Category          models.TaskCategory
-		Priority          int
-		Tag               models.TaskTag
-		AgentID           string
-		AgentDefinitionID string
-		MergeTargetBranch string
-		ReviewerEnabled   bool
-		MergerEnabled     bool
-		Goal              string
-	}
-	loadMetadata := func(task *models.Task) persistedSwarmMetadata {
-		t.Helper()
-		require.NotNil(t, task)
-		require.NotNil(t, task.AgentID)
-		require.NotNil(t, task.AgentDefinitionID)
-		cfg, err := models.ParseSwarmConfig(task.SwarmConfig)
-		require.NoError(t, err)
-		goal, err := env.TaskGoals.GetByTaskID(ctx, task.ID)
-		require.NoError(t, err)
-		require.NotNil(t, goal)
-		return persistedSwarmMetadata{
-			Category:          task.Category,
-			Priority:          task.Priority,
-			Tag:               task.Tag,
-			AgentID:           *task.AgentID,
-			AgentDefinitionID: *task.AgentDefinitionID,
-			MergeTargetBranch: task.MergeTargetBranch,
-			ReviewerEnabled:   cfg.ReviewerEnabled,
-			MergerEnabled:     cfg.MergerEnabled,
-			Goal:              goal.Objective,
-		}
-	}
-	require.Equal(t, loadMetadata(directParent), loadMetadata(created))
-	foreignTasks, err := taskRepo.ListByProject(ctx, foreignProject.ID, "")
-	require.NoError(t, err)
-	require.Empty(t, foreignTasks)
-}
-
 func TestChannelListAgentsResultUsesRuntimeSummariesAndPreservesOutput(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	repo := env.Agents
 	teststores.ClearAgents(t, env.Agents)
 
@@ -2614,6 +2455,13 @@ func TestChannelListAgentsResultUsesRuntimeSummariesAndPreservesOutput(t *testin
 	require.Equal(t, "Channel unavailable.", channelListAgentsResult(ctx, nil, "Channel unavailable."))
 
 	teststores.ClearAgents(t, env.Agents)
+	// Simulate an empty catalog without bypassing system agent deletion protection.
+	remaining, err := env.Agents.ListIncludingArchived(ctx)
+	require.NoError(t, err)
+	for _, a := range remaining {
+		require.NoError(t, env.Fixtures.SetAgentArchivedAt(ctx, a.ID, time.Now()))
+	}
+
 	require.Equal(t, "No agents configured.", channelListAgentsResult(ctx, repo, ""))
 }
 
@@ -2829,7 +2677,7 @@ func TestExecuteCreateGitHubProjectRuntimeHonorsFiniteGlobalWorkerLimit(t *testi
 
 func TestExecuteCreateGitHubProjectRuntimeRollsBackOnCloneFailure(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	projectSvc := NewProjectService(projectRepo)
 
@@ -2881,7 +2729,7 @@ func TestExecuteCreateGitHubProjectRuntimeRejectsLocalPathAndCreateDirectoryInpu
 
 func TestExecuteCreateGitHubProjectRuntimeSwitchAfterCreateWhenSupported(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectSvc := NewProjectService(env.Projects)
 	var switchedTo string
 
@@ -2902,7 +2750,7 @@ func TestExecuteCreateGitHubProjectRuntimeSwitchAfterCreateWhenSupported(t *test
 }
 
 func TestSlackTelegramDiscordRuntimesCreateGitHubProject(t *testing.T) {
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 
 	tests := []struct {
 		name       string
@@ -3048,7 +2896,7 @@ func TestExecuteUpdateProjectSettingsRuntimeUpdatesAndClearsDefaults(t *testing.
 
 func TestExecuteUpdateProjectSettingsRuntimeTreatsZeroProjectLimitAsInherited(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := projectWorkerAdmin(t, env.Organizations)
 	projectRepo := env.Projects
 	projectSvc := NewProjectService(projectRepo)
 	zero := 0
@@ -3212,7 +3060,7 @@ func TestExecuteUpdateProjectSettingsRuntimeRejectsWorkerLimitAboveFiniteGlobal(
 
 func TestExecuteUpdateProjectSettingsRuntimeRejectsAmbiguousModelName(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := models.WithPrincipal(t.Context(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	projectRepo := env.Projects
 	projectSvc := NewProjectService(projectRepo)
 	llmConfigRepo := env.LLMConfigs
@@ -3299,7 +3147,7 @@ func TestBuildChannelProjectActionHandlersCreateProjectUsesOuterWorkerService(t 
 
 func TestCreateAgentRuntimeRollsBackWhenMaterializationFails(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	agentRepo := env.Agents
 	llmConfigRepo := env.LLMConfigs
 	projectRepo := env.Projects
@@ -3354,7 +3202,7 @@ func TestCreateAgentRuntimeRollsBackWhenMaterializationFails(t *testing.T) {
 
 func TestCreateAgentRuntimeCreatesAgentAndRejectsUnsafeInputs(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	agentRepo := env.Agents
 	llmConfigRepo := env.LLMConfigs
 	projectRepo := env.Projects
@@ -3480,7 +3328,7 @@ func TestCreateAgentRuntimeCreatesAgentAndRejectsUnsafeInputs(t *testing.T) {
 
 func TestUpdateAgentRuntimePatchesSafeFieldsAndPreservesOwnership(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	agentRepo := env.Agents
 	llmConfigRepo := env.LLMConfigs
 	projectRepo := env.Projects
@@ -3601,7 +3449,7 @@ func TestUpdateAgentRuntimePatchesSafeFieldsAndPreservesOwnership(t *testing.T) 
 
 func TestUpdateAgentRuntimeRejectsUnsafeTargetsAndInputsWithoutPartialSave(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	agentRepo := env.Agents
 	llmConfigRepo := env.LLMConfigs
 	projectRepo := env.Projects
@@ -3702,7 +3550,7 @@ func decodeUpdateAgentChangedFields(t *testing.T, out string) []string {
 
 func TestChannelUtilityCreateAgentRuntimeAndCompactListAgents(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	agentRepo := env.Agents
 	llmConfigRepo := env.LLMConfigs
 	projectRepo := env.Projects
@@ -3747,7 +3595,7 @@ func TestChannelUtilityCreateAgentRuntimeAndCompactListAgents(t *testing.T) {
 
 func TestChannelAlertResultHelpersPersistAndFormatAlerts(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := env.Projects
 	alertSvc := NewAlertService(env.Alerts, nil)
 	project := &models.Project{Name: "Channel Alert Helpers"}
@@ -3934,7 +3782,7 @@ func TestChannelStatusAndAutomationSummaryHelpers(t *testing.T) {
 }
 
 func TestChannelScheduleToolsMakeConversationTasksRunnable(t *testing.T) {
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	env := teststores.New(t)
 	tasks := env.Tasks
 	schedules := env.Schedules
@@ -3967,7 +3815,7 @@ func TestChannelScheduleToolsMakeConversationTasksRunnable(t *testing.T) {
 
 func TestBackgroundGoalToolsResolveCallerTask(t *testing.T) {
 	env := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projects := env.Projects
 	tasks := env.Tasks
 	project := &models.Project{Name: "Goal runtime"}
@@ -4018,7 +3866,7 @@ func TestBackgroundGoalToolsResolveCallerTask(t *testing.T) {
 
 func TestChannelQueuedTurnFinishesBeforeInsert(t *testing.T) {
 	env := teststores.New(t)
-	ctx := t.Context()
+	ctx := testOrgContext(t)
 	project := &models.Project{Name: "Channel queue"}
 	require.NoError(t, env.Projects.Create(ctx, project))
 	agent, err := env.LLMConfigs.GetDefault(ctx)
@@ -4067,7 +3915,7 @@ func TestChannelQueuedTurnChangesBeforeInsert(t *testing.T) {
 	for _, kind := range []string{"task", "chat", "email"} {
 		t.Run(kind, func(t *testing.T) {
 			env := teststores.New(t)
-			ctx := t.Context()
+			ctx := testOrgContext(t)
 			project := &models.Project{Name: "Channel queue"}
 			require.NoError(t, env.Projects.Create(ctx, project))
 			agent, err := env.LLMConfigs.GetDefault(ctx)
@@ -4134,7 +3982,7 @@ func TestChannelQueuedTurnChangesBeforeInsert(t *testing.T) {
 
 func TestConcurrentProjectChatAdmission(t *testing.T) {
 	env := teststores.New(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(testOrgContext(t), 10*time.Second)
 	defer cancel()
 	project := &models.Project{Name: "Simultaneous sends"}
 	require.NoError(t, env.Projects.Create(ctx, project))

@@ -14,6 +14,7 @@ var ErrUnavailable = errors.New("channel connection unavailable or ambiguous")
 var ErrConflict = errors.New("channel revision or ownership changed")
 var ErrConfigChanged = errors.New("channel configuration changed before dispatch")
 var ErrRefreshPending = errors.New("temporary OAuth refresh failure")
+var ErrAuthentication = errors.New("channel authentication failed")
 var ErrTerminal = errors.New("channel credentials revoked or configuration invalid")
 
 type Connection struct {
@@ -32,6 +33,8 @@ type Assignment struct {
 }
 
 type Origin struct {
+	EmailVerified                                       bool   `json:",omitempty"`
+	EmailSubject, EmailReferences, EmailSession         string `json:",omitempty"`
 	AdmissionTarget                                     string `json:",omitempty"` // Native route can differ from the reply conversation.
 	Project, Provider, ConnectionID, Account, Scope     string
 	TargetKind, Sender, Principal, Conversation, Parent string
@@ -140,7 +143,7 @@ func Capabilities(provider string) []Capability {
 		return []Capability{{"ingest", "endpoint", []string{"endpoint"}}}
 	case "github":
 		var out []Capability
-		for _, op := range []string{"read", "create_issue", "comment", "labels", "close", "publish_pr", "replace_branch", "forward_feedback"} {
+		for _, op := range []string{"read", "create_issue", "comment", "labels", "close", "publish_pr", "publish_branch", "replace_branch", "forward_feedback"} {
 			out = append(out, Capability{op, op, []string{"repository"}})
 		}
 		return out
@@ -193,6 +196,7 @@ type Ownership interface {
 	Release(context.Context, string, string) error
 }
 type Event struct {
+	Claim                                                                string `json:"-"`
 	Origin                                                               Origin
 	TargetKind, Route, Lease, Kind, ID, Checkpoint, Pagination, WorkKind string
 }
@@ -226,4 +230,13 @@ func SendDestinations() string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// InboundSummary is the entire administrator projection. Never expose native
+// identifiers, message bodies, attachment references or raw provider errors.
+type InboundSummary struct {
+	ID, Provider, Connection, Project, Status, Reason string
+	Attempts                                          int
+	Received, Updated, Due, Version                   int64
+	Retryable                                         bool
 }

@@ -75,21 +75,21 @@ const upcomingRunningTasksQuery = `SELECT ` + upcomingTaskListColumns + `,
 	` + upcomingTaskListWithoutScheduleColumns + `
  FROM tasks t
  LEFT JOIN agent_configs ac ON ac.id = t.agent_id
- WHERE t.project_id = ? AND t.status = 'running' AND t.category NOT IN ('chat','page_chat')
+ WHERE t.project_id = ? AND t.archived_at IS NULL AND t.trashed_at IS NULL AND t.status = 'running' AND t.category NOT IN ('chat','page_chat')
  ORDER BY t.updated_at DESC`
 
 const upcomingWaitingActiveTasksQuery = `SELECT ` + upcomingTaskListColumns + `,
 	` + upcomingTaskListWithoutScheduleColumns + `
  FROM tasks t
  LEFT JOIN agent_configs ac ON ac.id = t.agent_id
- WHERE t.project_id = ? AND t.category = 'active' AND t.status IN ('pending', 'queued')
+ WHERE t.project_id = ? AND t.archived_at IS NULL AND t.trashed_at IS NULL AND t.category = 'active' AND t.status IN ('pending', 'queued')
  ORDER BY t.priority DESC, t.display_order ASC`
 
 const upcomingBlockedTasksQuery = `SELECT ` + upcomingTaskListColumns + `,
 	` + upcomingTaskListWithoutScheduleColumns + `
  FROM tasks t
  LEFT JOIN agent_configs ac ON ac.id = t.agent_id
- WHERE t.project_id = ? AND t.category NOT IN ('chat','page_chat') AND t.status = 'blocked'
+ WHERE t.project_id = ? AND t.archived_at IS NULL AND t.trashed_at IS NULL AND t.category NOT IN ('chat','page_chat') AND t.status = 'blocked'
  ORDER BY t.priority DESC, t.display_order ASC, t.updated_at ASC, t.id ASC
  LIMIT ?`
 
@@ -98,7 +98,7 @@ const upcomingScheduledTasksQuery = `SELECT ` + upcomingTaskListColumns + `,
  FROM tasks t
  JOIN schedules s ON s.task_id = t.id
  LEFT JOIN agent_configs ac ON ac.id = t.agent_id
- WHERE t.project_id = ? AND s.enabled = 1 AND s.next_run IS NOT NULL AND s.next_run <= ?
+ WHERE t.project_id = ? AND t.archived_at IS NULL AND t.trashed_at IS NULL AND s.enabled = 1 AND s.next_run IS NOT NULL AND s.next_run <= ?
  ORDER BY s.next_run ASC`
 
 // ListRunningTasks returns tasks currently being executed for a project
@@ -142,10 +142,8 @@ func (r *UpcomingRepo) ListUpcomingScheduledTasks(ctx context.Context, projectID
 }
 
 func (r *UpcomingRepo) listUpcomingTasks(ctx context.Context, query string, args ...any) ([]models.UpcomingTask, error) {
-	if aggregate := stringArg(args, 1); models.IsAggregateProject(aggregate) {
-		query = strings.ReplaceAll(query, "t.project_id = ?", analyticsProjectPredicate(ctx, "t.project_id", aggregate))
-	}
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	query = strings.ReplaceAll(query, "t.project_id = ?", analyticsProjectPredicate(ctx, "t.project_id", stringArg(args, 1)))
+	rows, err := r.db.QueryContext(ctx, catalogScope(ctx)+query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -153,13 +151,13 @@ func (r *UpcomingRepo) listUpcomingTasks(ctx context.Context, query string, args
 	return r.scanUpcomingTasks(rows)
 }
 
-// historyOutputPreviewLen is the maximum bytes of e.output fetched for the
+// historyOutputPreviewLen is the maximum characters of output fetched for the
 // Reflection/History page. The template renders at most 300 chars via
 // truncatePrompt, so selecting the full output column (50–500 KB) wastes
 // bandwidth and memory. SUBSTR always returns at most this many characters.
 const historyOutputPreviewLen = 400
 
-// historyErrorPreviewLen is the maximum bytes of e.error_message fetched.
+// historyErrorPreviewLen is the maximum characters of e.error_message fetched.
 // The template renders at most 200 chars, so we cap at 250 to leave a margin.
 const historyErrorPreviewLen = 250
 
@@ -167,11 +165,22 @@ const historyErrorPreviewLen = 250
 // multi-MB reads on high-volume projects.
 const historyExecutionLimit = 200
 
+// Render a few ordered display items first. If fewer than four exist, only
+// pending stream text can follow them. If four short items do not cover the
+// preview, fall back to the complete projection. SQLite length and substr
+// both count characters, unlike the byte offsets used for reconnects.
+var historyOutputSQL = strings.ReplaceAll(`(SELECT CASE
+ WHEN n < 4 THEN prefix || `+streamOutputSQL+`
+ WHEN length(prefix) >= ? THEN prefix
+ ELSE `+displayOutputSQL+` END
+ FROM (SELECT count(*) AS n, COALESCE(group_concat(rendered, ''), '') AS prefix
+ FROM (`+orderedDisplayItemsSQL+` LIMIT 4)))`, "executions.id", "e.id")
+
 // ListRecentExecutions returns executions completed within the given time range
 func (r *UpcomingRepo) ListRecentExecutions(ctx context.Context, projectID string, since time.Time) ([]models.HistoryExecution, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT e.id, e.task_id, COALESCE(e.agent_config_id, ''), e.status,
-			SUBSTR(`+executionOutputSelectAlias+`, 1, ?),
+			SUBSTR(`+historyOutputSQL+`, 1, ?),
 			SUBSTR(e.error_message, 1, ?),
 			e.tokens_used, e.duration_ms, e.started_at, e.completed_at,
 			t.title as task_title, t.project_id,
@@ -182,7 +191,7 @@ func (r *UpcomingRepo) ListRecentExecutions(ctx context.Context, projectID strin
 		 WHERE `+analyticsProjectPredicate(ctx, "t.project_id", projectID)+` AND t.category NOT IN ('chat','page_chat') AND e.started_at >= ?
 		 ORDER BY e.started_at DESC
 		 LIMIT ?`,
-		historyOutputPreviewLen, historyErrorPreviewLen, projectID, since, historyExecutionLimit)
+		historyOutputPreviewLen, historyOutputPreviewLen, historyErrorPreviewLen, projectID, since, historyExecutionLimit)
 	if err != nil {
 		return nil, fmt.Errorf("listing recent executions: %w", err)
 	}
@@ -237,7 +246,7 @@ func (r *UpcomingRepo) GetTaskSummary(ctx context.Context, projectID string, now
 	// Get counts by status (excluding chat and completed-category tasks)
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT status, COUNT(*) FROM tasks
-		 WHERE `+analyticsProjectPredicate(ctx, "project_id", projectID)+` AND category NOT IN ('chat','page_chat')
+		 WHERE `+analyticsProjectPredicate(ctx, "project_id", projectID)+` AND archived_at IS NULL AND trashed_at IS NULL AND category NOT IN ('chat','page_chat')
 		 GROUP BY status`, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("getting task status counts: %w", err)
@@ -269,7 +278,7 @@ func (r *UpcomingRepo) GetTaskSummary(ctx context.Context, projectID string, now
 	// Get counts by category (excluding chat)
 	rows, err = r.db.QueryContext(ctx,
 		`SELECT category, COUNT(*) FROM tasks
-		 WHERE `+analyticsProjectPredicate(ctx, "project_id", projectID)+` AND category NOT IN ('chat','page_chat')
+		 WHERE `+analyticsProjectPredicate(ctx, "project_id", projectID)+` AND archived_at IS NULL AND trashed_at IS NULL AND category NOT IN ('chat','page_chat')
 		 GROUP BY category`, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("getting task category counts: %w", err)
@@ -295,7 +304,7 @@ func (r *UpcomingRepo) GetTaskSummary(ctx context.Context, projectID string, now
 	// Get counts by priority for non-completed tasks (active + backlog + scheduled)
 	rows, err = r.db.QueryContext(ctx,
 		`SELECT priority, COUNT(*) FROM tasks
-		 WHERE `+analyticsProjectPredicate(ctx, "project_id", projectID)+` AND category IN ('active', 'backlog', 'scheduled')
+		 WHERE `+analyticsProjectPredicate(ctx, "project_id", projectID)+` AND archived_at IS NULL AND trashed_at IS NULL AND category IN ('active', 'backlog', 'scheduled')
 		   AND status NOT IN ('completed', 'cancelled')
 		 GROUP BY priority`, projectID)
 	if err != nil {
@@ -332,7 +341,7 @@ func (r *UpcomingRepo) GetTaskSummary(ctx context.Context, projectID string, now
 			COALESCE(SUM(CASE WHEN s.next_run < ? THEN 1 ELSE 0 END), 0)
 		 FROM tasks t
 		 JOIN schedules s ON s.task_id = t.id
-		 WHERE `+analyticsProjectPredicate(ctx, "t.project_id", projectID)+` AND s.enabled = 1 AND s.next_run IS NOT NULL`,
+		 WHERE `+analyticsProjectPredicate(ctx, "t.project_id", projectID)+` AND t.archived_at IS NULL AND t.trashed_at IS NULL AND s.enabled = 1 AND s.next_run IS NOT NULL`,
 		endOfToday, endOfWeek, now, projectID).
 		Scan(&s.ScheduledToday, &s.ScheduledThisWeek, &s.OverdueCount)
 	if err != nil {

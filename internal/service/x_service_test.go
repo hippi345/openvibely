@@ -21,7 +21,7 @@ func setupXServiceTest(t testing.TB) (context.Context, *XService, persistence.Se
 }
 
 func setupXServiceTestWithStores(t testing.TB, db *teststores.Env) (context.Context, *XService, persistence.SettingsStore, persistence.XAuthStore, *models.Project, *models.Project) {
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projects := db.Projects
 	p1 := &models.Project{Name: "One"}
 	p2 := &models.Project{Name: "Two"}
@@ -306,6 +306,31 @@ func TestXIDNASeparatorsPreserveEmptyInnerSegments(t *testing.T) {
 	}
 }
 
+func TestXURLProtocolAndDomain(t *testing.T) {
+	tests := []struct {
+		candidate      string
+		protocolLength int
+		domain         string
+	}{
+		{"", 0, ""},
+		{"example.com", 0, "example.com"},
+		{"example.com?query", 0, "example.com"},
+		{"http://example.com:8080/path", len("http://"), "example.com"},
+		{"https://例え.テスト#part", len("https://"), "例え.テスト"},
+		{"HTTPS://EXAMPLE.COM/Path?X=Y", len("https://"), "EXAMPLE.COM"},
+		{"HtTp://example.org", len("http://"), "example.org"},
+		{"https:/example.org", 0, "https"},
+	}
+	for _, tt := range tests {
+		if got := xURLProtocolLength(tt.candidate); got != tt.protocolLength {
+			t.Errorf("xURLProtocolLength(%q) = %d, want %d", tt.candidate, got, tt.protocolLength)
+		}
+		if got := xURLDomain(tt.candidate); got != tt.domain {
+			t.Errorf("xURLDomain(%q) = %q, want %q", tt.candidate, got, tt.domain)
+		}
+	}
+}
+
 func TestXURLRangesFollowTwitterTextEntityBoundaries(t *testing.T) {
 	maxURL := "https://example.com/" + strings.Repeat("a", xMaxURLLength-len("https://example.com/"))
 	overlongURL := maxURL + "a"
@@ -407,19 +432,16 @@ func TestXReplyRejectsOversizedURLEntitiesBeforeProviderPost(t *testing.T) {
 	}
 }
 
-func TestXRuntimeCreateSwarmTaskPreservesReplyContext(t *testing.T) {
+func TestXRuntimeCreateTaskPreservesReplyContext(t *testing.T) {
 	ctx, svc, _, _, project, _ := setupXServiceTest(t)
-	taskSvc := NewTaskService(svc.taskRepo, nil, nil)
-	swarmSvc := NewSwarmService(taskSvc, svc.taskRepo, nil, nil)
-	taskSvc.SetSwarmService(swarmSvc)
-	svc.taskSvc = taskSvc
+	svc.taskSvc = NewTaskService(svc.taskRepo, nil, nil)
 
 	runtime := svc.RuntimeTools("parent-task", project.ID, "bot", "author", "conversation", "source-tweet", "alice")
-	output, handled, isError, err := runtime.Executor(ctx, "create_swarm_task", json.RawMessage(`{"title":"X swarm","prompt":"preserve the destination","category":"backlog"}`))
+	output, handled, isError, err := runtime.Executor(ctx, "create_task", json.RawMessage(`{"title":"X task","prompt":"preserve the destination","category":"backlog"}`))
 	require.True(t, handled)
 	require.False(t, isError)
 	require.NoError(t, err)
-	require.Contains(t, output, "X swarm")
+	require.Contains(t, output, "X task")
 
 	tasks, err := svc.taskRepo.ListByProject(ctx, project.ID, "")
 	require.NoError(t, err)
@@ -438,7 +460,7 @@ func TestXRuntimeCreateSwarmTaskPreservesReplyContext(t *testing.T) {
 
 func TestXRuntimeCreateTaskPersistsReplyContextBeforeWorkerSubmission(t *testing.T) {
 	db := teststores.New(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	projectRepo := db.Projects
 	project := &models.Project{Name: "X runtime project"}
 	require.NoError(t, projectRepo.Create(ctx, project))
@@ -528,7 +550,7 @@ type xRuntimeWorkerFixture struct {
 
 func newXRuntimeWorkerFixture(t *testing.T) *xRuntimeWorkerFixture {
 	t.Helper()
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	db := teststores.New(t)
 	projectRepo := db.Projects
 	project := &models.Project{Name: "X runtime worker project"}

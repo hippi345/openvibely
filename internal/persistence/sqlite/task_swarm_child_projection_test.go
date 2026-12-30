@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/testutil"
 )
 
@@ -17,7 +18,7 @@ func TestTaskRepoListSwarmChildrenUsesBoundedProjection(t *testing.T) {
 
 	db, counter := testutil.NewStatementCountingTestDB(t)
 	repo := NewTaskRepo(db, nil)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	_, child := createSwarmProjectionFixture(t, ctx, db, repo, 32*1024, 4*1024, models.SwarmRoleWorker)
 
 	counter.Reset()
@@ -39,7 +40,7 @@ func TestTaskRepoFindSwarmChildByRoleUsesBoundedProjection(t *testing.T) {
 
 	db, counter := testutil.NewStatementCountingTestDB(t)
 	repo := NewTaskRepo(db, nil)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	_, child := createSwarmProjectionFixture(t, ctx, db, repo, 32*1024, 4*1024, models.SwarmRoleReviewer)
 
 	counter.Reset()
@@ -70,7 +71,6 @@ func BenchmarkTaskRepo_ListSwarmChildrenProjection(b *testing.B) {
 	for _, fixture := range fixtures {
 		b.Run(fixture.name, func(b *testing.B) {
 			db, parentID := newSwarmChildrenBenchmarkDB(b, fixture.childCount, fixture.promptSize, fixture.chainConfigSize)
-			defer db.Close()
 			repo := NewTaskRepo(db, nil)
 
 			b.Run("Repository", func(b *testing.B) {

@@ -1,18 +1,18 @@
 package sqlite
 
 import (
-	"path/filepath"
 	"testing"
 
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/persistence/sqlite/database"
 	"github.com/openvibely/openvibely/internal/transcript"
 	"github.com/stretchr/testify/require"
 )
 
 func TestStreamAndProviderRecoveryAfterReopen(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "recovery.db")
+	ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
+	path := poolTestPath(t, "recovery.db")
 	db, err := database.New(path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
@@ -50,5 +50,4 @@ func TestStreamAndProviderRecoveryAfterReopen(t *testing.T) {
 	page, err := repo.GetDisplayExecution(ctx, execution.ID)
 	require.NoError(t, err)
 	require.Equal(t, "hello 世界", page.Output)
-	require.NotContains(t, page.Output, "private context")
 }

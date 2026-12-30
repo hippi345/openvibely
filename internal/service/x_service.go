@@ -292,7 +292,7 @@ func (s *XService) runtimeTools(callerTaskID, projectID, accountID, userID, conv
 		ProjectID: projectID,
 		TaskSvc:   s.taskSvc, TaskRepo: s.taskRepo, ExecRepo: s.execRepo,
 		ThreadInputRepo: s.threadInputRepo, ExecutionStreamHub: s.executionStreamHub,
-		LLMConfigRepo: s.llmConfigRepo, SwarmSvc: swarmFromTaskService(s.taskSvc),
+		LLMConfigRepo: s.llmConfigRepo,
 		PersistTaskCreation: func(ctx context.Context, tx persistence.Tx, task *models.Task) error {
 			if s.taskRepo == nil {
 				return fmt.Errorf("X task repository is not configured")
@@ -317,20 +317,8 @@ func (s *XService) runtimeTools(callerTaskID, projectID, accountID, userID, conv
 			task.CreatedVia = models.TaskOriginX
 			return nil
 		},
-		OnSwarmCreated: func(ctx context.Context, task *models.Task) error {
-			if s.taskRepo == nil {
-				return fmt.Errorf("X task repository is not configured")
-			}
-			if s.taskContextRepo == nil {
-				return fmt.Errorf("X task context repository is not configured")
-			}
-			if err := s.taskRepo.UpdateXOrigin(ctx, task.ID); err != nil {
-				return err
-			}
-			return s.taskContextRepo.Upsert(ctx, &models.XTaskContext{ConnectionID: connection, TaskID: task.ID, ProjectID: projectID, AccountID: accountID, ConversationID: conversationID, ReplyToTweetID: replyToTweetID, XUserID: userID, Username: username})
-		},
 	})
-	mergeSelectedChannelRuntimeActionHandlers(handlers, taskHandlers, "create_task", "create_swarm_task")
+	mergeSelectedChannelRuntimeActionHandlers(handlers, taskHandlers, "create_task")
 	threadHandlers := buildChannelThreadActionHandlers(channelThreadActionHandlerOptions{
 		Platform: "x", ProjectID: projectID, Surface: chatcontrol.SurfaceX, Source: models.TaskOriginX, ActorID: userID,
 		TaskRepo: s.taskRepo, ExecRepo: s.execRepo, ThreadInputRepo: s.threadInputRepo, LLMConfigRepo: s.llmConfigRepo,
@@ -349,9 +337,6 @@ func (s *XService) runtimeTools(callerTaskID, projectID, accountID, userID, conv
 		FilterHistory: filterXChatHistory,
 	})
 	mergeSelectedChannelRuntimeActionHandlers(handlers, threadHandlers, "send_to_task")
-	if s.managed != nil {
-		delete(handlers, "create_swarm_task")
-	}
 	mergeChannelRuntimeActionHandlers(handlers, buildChannelContextModeActionHandlers(channelContextModeActionHandlerOptions{ChannelDisplayName: "X", ProjectID: projectID, ProjectRepo: s.projectRepo}))
 
 	defs := make([]llmcontracts.RuntimeToolDefinition, 0, len(handlers))
@@ -434,12 +419,7 @@ func xValidatedURLSuffixEnd(candidate string) (int, bool) {
 	}
 
 	lower := strings.ToLower(candidate)
-	protocolLength := 0
-	if strings.HasPrefix(lower, "http://") {
-		protocolLength = len("http://")
-	} else if strings.HasPrefix(lower, "https://") {
-		protocolLength = len("https://")
-	}
+	protocolLength := xURLProtocolLength(candidate)
 	if protocolLength == 0 {
 		return len(candidate), true
 	}
@@ -473,27 +453,7 @@ func xValidatedURLSuffixEnd(candidate string) (int, bool) {
 }
 
 func xURLWithinProviderLimit(candidate string) bool {
-	authorityStart := 0
-	lower := strings.ToLower(candidate)
-	if strings.HasPrefix(lower, "http://") {
-		authorityStart = len("http://")
-	} else if strings.HasPrefix(lower, "https://") {
-		authorityStart = len("https://")
-	}
-
-	domainEnd := authorityStart
-	for domainEnd < len(candidate) {
-		r, size := utf8.DecodeRuneInString(candidate[domainEnd:])
-		switch r {
-		case ':', '/', '?', '#':
-			goto domainComplete
-		default:
-			domainEnd += size
-		}
-	}
-
-domainComplete:
-	domain := candidate[authorityStart:domainEnd]
+	domain := xURLDomain(candidate)
 	encodedDomain, ok := xURLIDNAEncodedDomain(domain)
 	if !ok {
 		return false
@@ -503,7 +463,7 @@ domainComplete:
 	// between the original UTF-16 domain and its Punycode form. A
 	// protocol-less URL is checked as if it had the default https:// protocol.
 	length := xUTF16Length(candidate) + xUTF16Length(encodedDomain) - xUTF16Length(domain)
-	if authorityStart == 0 {
+	if !xURLHasProtocol(candidate) {
 		length += xUTF16Length("https://")
 	}
 	return length <= xMaxURLLength
@@ -594,31 +554,25 @@ func xUTF16Length(text string) int {
 	return len(utf16.Encode([]rune(text)))
 }
 
+func xURLProtocolLength(candidate string) int {
+	for _, prefix := range []string{"http://", "https://"} {
+		if len(candidate) >= len(prefix) && strings.EqualFold(candidate[:len(prefix)], prefix) {
+			return len(prefix)
+		}
+	}
+	return 0
+}
+
 func xURLHasProtocol(candidate string) bool {
-	lower := strings.ToLower(candidate)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	return xURLProtocolLength(candidate) > 0
 }
 
 func xURLDomain(candidate string) string {
-	authorityStart := 0
-	lower := strings.ToLower(candidate)
-	if strings.HasPrefix(lower, "http://") {
-		authorityStart = len("http://")
-	} else if strings.HasPrefix(lower, "https://") {
-		authorityStart = len("https://")
+	domain := candidate[xURLProtocolLength(candidate):]
+	if end := strings.IndexAny(domain, ":/?#"); end >= 0 {
+		return domain[:end]
 	}
-
-	domainEnd := authorityStart
-	for domainEnd < len(candidate) {
-		r, size := utf8.DecodeRuneInString(candidate[domainEnd:])
-		switch r {
-		case ':', '/', '?', '#':
-			return candidate[authorityStart:domainEnd]
-		default:
-			domainEnd += size
-		}
-	}
-	return candidate[authorityStart:domainEnd]
+	return domain
 }
 
 func xASCIIURLSuffixRanges(domain string) []xTextRange {

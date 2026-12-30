@@ -12,19 +12,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type removalEmailRuntime struct {
-	EmailServiceProvider
-	stop func()
-}
-
-func (s *removalEmailRuntime) Stop() { s.stop() }
-
 func TestChannelRemovalFailurePreservesCredentialsAndRuntime(t *testing.T) {
-	for _, provider := range []string{"github", "slack", "discord", "email"} {
+	for _, provider := range []string{"github", "slack", "discord"} {
 		for _, failure := range []string{"storage", "revocation"} {
 			t.Run(provider+"/"+failure, func(t *testing.T) {
 				h, e, _, stores := setupTestHandlerWithStores(t)
-				ctx := t.Context()
+				ctx := targetOwnerContext(t)
 				org := service.NewOrganizationService(stores.Organizations, "secret")
 				invite, err := org.Invite(ctx, models.BootstrapUserID, "admin")
 				require.NoError(t, err)
@@ -41,7 +34,6 @@ func TestChannelRemovalFailurePreservesCredentialsAndRuntime(t *testing.T) {
 				h.SetGitHubService(&fakeGitHubService{disconnectFn: disconnect})
 				h.SetSlackService(&fakeSlackService{disconnectFn: disconnect})
 				h.SetDiscordService(&fakeDiscordService{disconnectFn: disconnect})
-				h.emailService = &removalEmailRuntime{stop: func() { calls++ }}
 				wrapper := &removalConfigurationStore{SettingsStore: stores.Settings}
 				if failure == "storage" {
 					wrapper.failure = errors.New("storage unavailable")
@@ -94,13 +86,13 @@ func (s *removalConfigurationStore) RemoveDiscordChannel(ctx context.Context, pr
 
 func TestDiscordRemovalReportsDisconnectFailure(t *testing.T) {
 	h, e, _, stores := setupTestHandlerWithStores(t)
-	require.NoError(t, stores.Settings.Set(t.Context(), service.DiscordSettingBotToken, "old-token"))
+	require.NoError(t, stores.Settings.Set(targetOwnerContext(t), service.DiscordSettingBotToken, "old-token"))
 	h.SetDiscordService(&fakeDiscordService{disconnectFn: func(context.Context) error { return errors.New("disconnect failed") }})
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, httptest.NewRequest("POST", "/channels/discord/remove?project_id=default", nil))
 	require.Equal(t, 500, rec.Code)
 	require.Empty(t, rec.Header().Get("Location"))
-	token, err := stores.Settings.Get(t.Context(), service.DiscordSettingBotToken)
+	token, err := stores.Settings.Get(targetOwnerContext(t), service.DiscordSettingBotToken)
 	require.NoError(t, err)
 	require.Empty(t, token)
 }

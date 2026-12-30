@@ -8,6 +8,7 @@ import (
 
 	"github.com/openvibely/openvibely/internal/chatcontrol"
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/remote"
 	"github.com/openvibely/openvibely/internal/remoteid"
 	"github.com/openvibely/openvibely/internal/service"
 	"github.com/openvibely/openvibely/internal/service/authz"
@@ -17,7 +18,7 @@ import (
 // Share one fresh project lookup between the cache check and the actual search.
 func (h *Handler) withTaskDiscoveryScope(ctx context.Context, projectID string) context.Context {
 	ctx = withProjectLookups(h.projectRuntimePrincipalContext(ctx))
-	ids := []string{principalUserID(ctx), projectID}
+	ids := []string{remote.SessionOwner(ctx), projectID}
 	for _, peer := range h.taskPeerProjects(ctx, projectID) {
 		ids = append(ids, peer.ProjectID)
 	}
@@ -67,7 +68,7 @@ type peerTaskLookup struct {
 
 func (h *Handler) runtimePeerTask(ctx context.Context, project, id string) (*models.Task, error) {
 	lookup, _ := ctx.Value(peerTaskLookupKey{}).(*peerTaskLookup)
-	if lookup == nil || lookup.project != project || lookup.user != principalUserID(ctx) {
+	if lookup == nil || lookup.project != project || lookup.user != remote.SessionOwner(ctx) {
 		return h.peerTask(ctx, project, id)
 	}
 	if lookup.task != nil && lookup.task.ID == id {
@@ -212,6 +213,16 @@ func (h *Handler) installPeerTaskTools(params streamingResponseParams, collector
 				return "", err
 			}
 			if name == "send_to_task" {
+				if result.Summary != "" {
+					// Mailbox receipts arrive as raw JSON with the peer-local task ID.
+					var receipt map[string]json.RawMessage
+					if err := json.Unmarshal([]byte(result.Summary), &receipt); err != nil || receipt == nil {
+						return "", fmt.Errorf("invalid remote mailbox receipt")
+					}
+					receipt["task_id"], _ = json.Marshal(id)
+					out, err := json.Marshal(receipt)
+					return string(out), err
+				}
 				return taskDeliveryResult(id, result)
 			}
 			summary := strings.ReplaceAll(result.Summary, "[TASK_EDITED:"+raw+"]", "[TASK_EDITED:"+id+"]")
@@ -308,6 +319,10 @@ func runPeerTaskWrite(h *Handler, ctx context.Context, a peerTaskWrite) (peerTas
 			return result, err
 		}
 		origin, agent := sanitizeSendToTaskLineage(ctx, req.Origin, req.OriginAgent, streamingResponseParams{ProjectID: a.ProjectID})
+		if req.Mode == service.DeliveryMessage {
+			result.Summary, err = service.PostTaskMessage(ctx, h.taskRepo, a.ProjectID, a.TaskID, "", message)
+			return result, err
+		}
 		req.Message = message
 		sent, err := h.deliverTaskMessage(ctx, a.TaskID, req, origin, agent, service.ChannelReplyContext{})
 		if err != nil {

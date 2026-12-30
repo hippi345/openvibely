@@ -198,39 +198,6 @@ func containsSummaryLine(items []string, target string) bool {
 	return false
 }
 
-func isChannelActionSurface(surface chatcontrol.Surface) bool {
-	switch surface {
-	case chatcontrol.SurfaceSlack, chatcontrol.SurfaceTelegram, chatcontrol.SurfaceDiscord, chatcontrol.SurfaceEmail, chatcontrol.SurfaceX:
-		return true
-	default:
-		return false
-	}
-}
-
-func (h *Handler) executeCreateSwarmTaskTool(ctx context.Context, params streamingResponseParams, input json.RawMessage, collector *chatActionSummaryCollector) (string, error) {
-	var req service.SwarmTaskRuntimeInput
-	if err := chatcontrol.DecodeRuntimeToolInput(input, &req); err != nil {
-		return "", err
-	}
-	projectID := strings.TrimSpace(params.ProjectID)
-	if !isChannelActionSurface(params.Surface) {
-		if override := strings.TrimSpace(req.ProjectID); override != "" {
-			projectID = override
-		}
-	}
-	if projectID == "" {
-		return "", fmt.Errorf("create_swarm_task: no current project")
-	}
-	_, summary, err := service.ExecuteCreateSwarmTaskRuntime(ctx, service.CreateSwarmTaskRuntimeOptions{ProjectID: projectID, Input: req, SwarmSvc: h.swarmSvc, TaskSvc: h.taskSvc})
-	if err != nil {
-		return "", err
-	}
-	if collector != nil {
-		collector.addCreated(summary)
-	}
-	return summary, nil
-}
-
 // chatActionExecutor returns a RuntimeToolExecutor that uses the canonical
 // chatcontrol execution engine with a surface-aware action handler map.
 func (h *Handler) chatActionExecutor(params streamingResponseParams, collector *chatActionSummaryCollector, mode models.ChatMode, surface chatcontrol.Surface) llmcontracts.RuntimeToolExecutor {
@@ -272,7 +239,7 @@ func (h *Handler) cleanupRuntimeAgentMaterializationFromChat(ctx context.Context
 	if h == nil || agent == nil || h.agentSkillRoot == "" {
 		return nil
 	}
-	return cleanupCreatedAgentMaterialization(agent, h.runtimeAgentMaterializationProjectRoot(ctx, projectID, agent), h.agentSkillRoot)
+	return cleanupCreatedAgentMaterialization(ctx, agent, h.runtimeAgentMaterializationProjectRoot(ctx, projectID, agent), h.agentSkillRoot)
 }
 
 func (h *Handler) chatActionHandlers(params streamingResponseParams, collector *chatActionSummaryCollector, mode models.ChatMode, surface chatcontrol.Surface) map[string]chatcontrol.RuntimeActionHandler {
@@ -319,9 +286,6 @@ func (h *Handler) chatActionHandlers(params streamingResponseParams, collector *
 		},
 		"delete_automation": func(ctx context.Context, input json.RawMessage) (string, error) {
 			return h.executeDeleteAutomationTool(ctx, params, input)
-		},
-		"create_swarm_task": func(ctx context.Context, input json.RawMessage) (string, error) {
-			return h.executeCreateSwarmTaskTool(ctx, params, input, collector)
 		},
 		"create_task": func(ctx context.Context, input json.RawMessage) (string, error) {
 			if strings.TrimSpace(params.ProjectID) == "" {
@@ -398,6 +362,9 @@ func (h *Handler) chatActionHandlers(params streamingResponseParams, collector *
 		},
 		"list_tasks": func(ctx context.Context, input json.RawMessage) (string, error) {
 			return service.ExecuteListTasksTool(ctx, h.taskRepo, params.ProjectID, input)
+		},
+		"wait_for_task": func(ctx context.Context, input json.RawMessage) (string, error) {
+			return service.WaitForProjectTask(ctx, h.taskRepo, params.ProjectID, input)
 		},
 		"view_swarm": func(ctx context.Context, input json.RawMessage) (string, error) {
 			return h.executeViewSwarmTool(ctx, params, input)
@@ -1187,6 +1154,10 @@ func (h *Handler) executeSendToTaskTool(ctx context.Context, params streamingRes
 		return "", err
 	}
 	origin, originAgent := sanitizeSendToTaskLineage(ctx, req.Origin, req.OriginAgent, params)
+	// Derive sender identity from the authenticated turn, never from model input.
+	if params.IsTaskFollowup && params.Task != nil && params.Task.ID != "" && params.Task.ID != taskID && originAgent == "" {
+		originAgent = "task:" + params.Task.ID
+	}
 	if err := h.rejectStaleLifecycleSendToTask(ctx); err != nil {
 		return "", err
 	}
@@ -1205,6 +1176,13 @@ func (h *Handler) executeSendToTaskTool(ctx context.Context, params streamingRes
 	ctx, err = h.channelMessageRouter.ForWork(params.TaskID, params.ExecID).FollowupContext(ctx, params.ChannelReply)
 	if err != nil {
 		return "", err
+	}
+	if req.Mode == service.DeliveryMessage {
+		from := ""
+		if params.IsTaskFollowup && params.Task != nil {
+			from = params.Task.ID
+		}
+		return service.PostTaskMessage(ctx, h.taskRepo, params.ProjectID, taskID, from, req.Message)
 	}
 	sent, err := h.deliverTaskMessage(ctx, taskID, req, origin, originAgent, params.ChannelReply)
 	if err != nil {

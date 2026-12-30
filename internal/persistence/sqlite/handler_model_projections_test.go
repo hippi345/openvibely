@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/persistence/sqlite"
 	"github.com/openvibely/openvibely/internal/testutil"
 	"github.com/stretchr/testify/require"
@@ -12,7 +13,7 @@ import (
 func TestHandlerModelExactProjections(t *testing.T) {
 	db, c := testutil.NewStatementCountingTestDB(t)
 	r := sqlite.NewLLMConfigRepo(db)
-	ctx := t.Context()
+	ctx := persistence.WithServerMaintenance(t.Context())
 	for _, tc := range []struct {
 		name  string
 		read  func() error
@@ -32,7 +33,7 @@ func TestHandlerModelExactProjections(t *testing.T) {
 		})
 	}
 	m := models.LLMConfig{Name: "projection", Provider: models.ProviderTest, Model: "test"}
-	require.NoError(t, r.Create(ctx, &m))
+	require.NoError(t, r.Create(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), &m))
 	for _, vision := range []bool{false, true} {
 		c.Reset()
 		c.SetEnabled(true)
@@ -55,7 +56,6 @@ func assertProjectDialogModelProjection(t *testing.T, statements []string) {
 	var modelQueries []string
 	for _, statement := range statements {
 		stmt := strings.ToLower(strings.Join(strings.Fields(statement), " "))
-		stmt = strings.ReplaceAll(stmt, ", provider_connection_id, coalesce((select name from provider_connections pc where pc.id = agent_configs.provider_connection_id), ''), substr(discovered_model_json,1,16384)", "")
 		if strings.Contains(stmt, " from agent_configs ") {
 			modelQueries = append(modelQueries, statement)
 		}

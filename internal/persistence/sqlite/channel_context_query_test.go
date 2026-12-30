@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"context"
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/persistence/sqlite"
 	"github.com/openvibely/openvibely/internal/service"
 	"github.com/openvibely/openvibely/internal/testutil"
@@ -13,7 +14,7 @@ import (
 
 func TestChannelContextNormalizationQueryShape(t *testing.T) {
 	db, counter := testutil.NewStatementCountingTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	taskRepo := sqlite.NewStores(db, nil).Tasks
 	taskSvc := service.NewTaskService(taskRepo, nil, nil)
 
@@ -82,7 +83,6 @@ func TestChannelContextNormalizationQueryShape(t *testing.T) {
 	executionUpdates := 0
 	for _, statement := range statements {
 		normalized := strings.ToLower(strings.Join(strings.Fields(statement), " "))
-		normalized = strings.ReplaceAll(normalized, ", provider_connection_id, coalesce((select name from provider_connections pc where pc.id = agent_configs.provider_connection_id), ''), substr(discovered_model_json,1,16384)", "")
 		switch {
 		case strings.Contains(normalized, "substr(t.prompt, 1, 501)"):
 			compactReads++
@@ -152,7 +152,6 @@ func TestChannelContextNormalizationQueryShape(t *testing.T) {
 	}
 	for _, statement := range counter.Statements() {
 		normalized := strings.ToLower(strings.Join(strings.Fields(statement), " "))
-		normalized = strings.ReplaceAll(normalized, ", provider_connection_id, coalesce((select name from provider_connections pc where pc.id = agent_configs.provider_connection_id), ''), substr(discovered_model_json,1,16384)", "")
 		if strings.Contains(normalized, "select id, project_id, title, category, priority, status, prompt") {
 			t.Fatalf("compact normalization hydrated the full task projection: %s", statement)
 		}
@@ -218,7 +217,7 @@ func assertChannelVisionCompactStatement(t *testing.T, statements []string) {
 func TestChannelModelSelectionQueryShape(t *testing.T) {
 	db, counter := testutil.NewStatementCountingTestDB(t)
 	repo := sqlite.NewStores(db, nil).LLMConfigs
-	ctx := t.Context()
+	ctx := persistence.WithServerMaintenance(t.Context())
 	counter.SetEnabled(true)
 	if _, err := repo.ListChatSelectionOptions(ctx); err != nil {
 		t.Fatal(err)
@@ -238,7 +237,7 @@ func TestChannelTaskContextProjectionOmitsFullDetailColumns(t *testing.T) {
 	db, counter := testutil.NewStatementCountingTestDB(t)
 	repo := sqlite.NewStores(db, nil).Tasks
 	counter.SetEnabled(true)
-	if _, err := repo.ListChatContextByProject(t.Context(), "default"); err != nil {
+	if _, err := repo.ListChatContextByProject(persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID), "default"); err != nil {
 		t.Fatal(err)
 	}
 	counter.SetEnabled(false)

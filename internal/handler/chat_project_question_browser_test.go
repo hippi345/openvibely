@@ -38,11 +38,16 @@ func testProjectQuestionPickerInChrome(t *testing.T, all bool) {
 			if all {
 				scope = models.AllProjectsID
 			}
-			pending, err := tc.handler.chatInputRequests.create(scope, "exec-picker", []chatInputRequestQuestion{
+			ctx := targetOwnerContext(t)
+			task := &models.Task{ProjectID: scope, Title: "Project question", Category: models.CategoryChat, Status: models.StatusRunning}
+			require.NoError(t, tc.taskRepo.Create(ctx, task))
+			run := createExec(t, tc.handler, task.ID, createAgent(t, tc.llmConfigRepo).ID)
+			pending, err := tc.handler.chatInputRequests.create(scope, run.ID, []chatInputRequestQuestion{
 				{ID: "model", Question: "Which model?", Options: []chatInputRequestOption{{Label: "Default", Description: "Use default"}, {Label: "Fast", Description: "Use fast"}}},
 				{ID: "scope", Kind: "projects", Question: "Which projects?", Options: []chatInputRequestOption{{Label: "All projects", Description: "All"}, {Label: "Specific projects", Description: "Choose"}}, Projects: []events.ChatInputProject{{ID: project.ID, Name: project.Name}, {ID: second.ID, Name: second.Name}}},
 			})
 			require.NoError(t, err)
+			require.NoError(t, tc.handler.persistChatInputRequest(ctx, pending))
 			result := make(chan string, 1)
 			runner := fmt.Sprintf(`<script>(async function(){
  const wait=async f=>{for(let i=0;i<200;i++){if(f())return;await new Promise(r=>setTimeout(r,25))}throw Error('timeout')};
@@ -64,7 +69,7 @@ func testProjectQuestionPickerInChrome(t *testing.T, all bool) {
  choices[1].click(); check(!list.classList.contains('hidden'),'picker closed after second selection');
  check(group.querySelectorAll('[data-project-remove]').length===2,'missing selection chips');
  search.value='website';search.dispatchEvent(new Event('input',{bubbles:true}));
- check(choices[0].classList.contains('hidden')&&!choices[1].classList.contains('hidden'),'search failed');
+ check(!choices[0].checkVisibility()&&choices[1].checkVisibility(),'search failed');
  // Escape dismisses results before navigation; outside clicks only dismiss.
  search.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
  check(list.classList.contains('hidden'),'Escape did not dismiss project results');

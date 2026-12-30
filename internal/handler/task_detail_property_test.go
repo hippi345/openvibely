@@ -9,6 +9,9 @@ import (
 	"testing"
 
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
+	"github.com/openvibely/openvibely/internal/service"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTaskDetailPropertyIsScopedAndPreservesOtherFields(t *testing.T) {
@@ -20,7 +23,7 @@ func TestTaskDetailPropertyIsScopedAndPreservesOtherFields(t *testing.T) {
 		task.Category = models.CategoryActive
 		task.WorktreeBranch = "task/example"
 	})
-	options, err := h.llmConfigRepo.ListBadgeOptions(context.Background())
+	options, err := h.llmConfigRepo.ListBadgeOptions(targetOwnerContext(t))
 	if err != nil || len(options) == 0 {
 		t.Fatalf("fixture models: %v", err)
 	}
@@ -28,7 +31,9 @@ func TestTaskDetailPropertyIsScopedAndPreservesOtherFields(t *testing.T) {
 		field, value, project string
 		status                int
 	}{
+		{"auto_pr_target", "project", p.ID, 400},
 		{"git_auto_action", "create_pr", p.ID, 200},
+		{"auto_pr_target", "project", other.ID, 404},
 		{"git_auto_trigger", "goal_achieved", p.ID, 200},
 		{"merge_target_branch", "release/v1", p.ID, 200},
 		{"git_auto_trigger", "either", p.ID, 400},
@@ -69,7 +74,7 @@ func TestTaskDetailPropertyIsScopedAndPreservesOtherFields(t *testing.T) {
 			t.Fatalf("%s: got %d: %s", test.field, rec.Code, rec.Body.String())
 		}
 	}
-	got, err := h.taskRepo.GetByID(context.Background(), task.ID)
+	got, err := h.taskRepo.GetByID(targetOwnerContext(t), task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +113,7 @@ func TestTaskAutoOffPreservesExistingWorktreeTarget(t *testing.T) {
 					e.ServeHTTP(rec, req)
 					assertCode(t, rec, http.StatusOK)
 				}
-				got, err := h.taskRepo.GetByID(t.Context(), task.ID)
+				got, err := h.taskRepo.GetByID(targetOwnerContext(t), task.ID)
 				if err != nil || got.GitAutoAction != models.GitOff || got.MergeTargetBranch != wantTarget || got.WorktreeBranch != task.WorktreeBranch || got.WorktreePath != task.WorktreePath {
 					t.Fatalf("after Auto Off: %+v, %v", got, err)
 				}
@@ -119,7 +124,7 @@ func TestTaskAutoOffPreservesExistingWorktreeTarget(t *testing.T) {
 
 func TestTaskDefaultSelectionUsesProjectModel(t *testing.T) {
 	h, e, repo := setupTestHandler(t)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	global := createAgent(t, repo, func(a *models.LLMConfig) { a.IsDefault = true })
 	projectModel := createAgent(t, repo, func(a *models.LLMConfig) { a.IsDefault = false; a.Name = "Project model" })
 	project := createProject(t, h, "Project default")
@@ -180,8 +185,94 @@ func TestSwarmDetailModelSelection(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
-	got, err := h.taskRepo.GetByID(context.Background(), task.ID)
+	got, err := h.taskRepo.GetByID(targetOwnerContext(t), task.ID)
 	if err != nil || got.AgentID == nil || *got.AgentID != model.ID {
 		t.Fatalf("model not saved: %+v %v", got, err)
 	}
+}
+
+func TestTaskDetailAutoPRTarget(t *testing.T) {
+	ctx := targetOwnerContext(t)
+	h, e, _, db := setupTestHandlerWithStores(t)
+	h.SetTaskPullRequestRepo(db.Stores.TaskPullRequests)
+	p := createProject(t, h, "Task fork")
+	p.RepoURL = "https://github.com/contributor/fork"
+	require.NoError(t, h.projectSvc.UpdateSettings(ctx, p))
+	provider := &changesGitHubProvider{fakeGitHubService: &fakeGitHubService{resolveRepoFn: func(_ context.Context, raw, path string) (*service.GitHubRepoRef, error) {
+		require.Equal(t, p.RepoURL, raw)
+		ref, err := service.ParseGitHubRepoURL(raw)
+		return &ref, err
+	}}}
+	h.SetGitHubService(provider)
+	request := func(method, path string, values url.Values, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(values.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("HX-Request", "true")
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		require.Equal(t, status, rec.Code, rec.Body.String())
+		return rec
+	}
+	form := url.Values{"category": {"backlog"}, "message": {"Fix the login flow"}, "git_auto_action": {"create_pr"}, "auto_pr_target": {"upstream:team/previous"}, "merge_target_branch": {"main"}}
+	request("POST", "/tasks?from=new&thread=1&project_id="+p.ID, form, http.StatusBadRequest)
+	form.Set("auto_pr_target", "upstream:maintainer/original")
+	rec := request("POST", "/tasks?from=new&thread=1&project_id="+p.ID, form, http.StatusOK)
+	id := rec.Header().Get("X-Created-Task-ID")
+	require.NotEmpty(t, id)
+	read := func() *models.Task {
+		t.Helper()
+		task, err := h.taskRepo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, "main", task.MergeTargetBranch)
+		return task
+	}
+	const upstream = "https://github.com/maintainer/original"
+	require.Equal(t, upstream, *read().AutoPRTargetURL)
+	change := func(choice string, status int) {
+		t.Helper()
+		rec := request("PATCH", "/tasks/"+id+"/details/property?project_id="+p.ID, url.Values{"field": {"auto_pr_target"}, "value": {choice}}, status)
+		if status == 200 {
+			require.Contains(t, rec.Body.String(), `data-detail-property="auto_pr_target" data-value="`+strings.Split(choice, ":")[0]+`"`)
+		}
+	}
+	provider.parentURL = "https://github.com/team/renamed"
+	change("upstream:maintainer/original", 400)
+	require.Equal(t, upstream, *read().AutoPRTargetURL)
+	change("upstream:team/renamed", 200)
+	require.Equal(t, provider.parentURL, *read().AutoPRTargetURL)
+	provider.parentURL = upstream
+	// The full edit form can also replace an upstream without changing its role.
+	current := read()
+	edit := url.Values{"title": {current.Title}, "prompt": {current.Prompt}, "priority": {"3"}, "category": {"backlog"}, "settings_hash": {persistence.TaskSettingsFingerprint(current, nil)}, "git_auto_action": {"create_pr"}, "auto_pr_target": {"upstream:maintainer/original"}, "merge_target_branch": {"main"}}
+	request("PUT", "/tasks/"+id+"?project_id="+p.ID, edit, http.StatusOK)
+	require.Equal(t, upstream, *read().AutoPRTargetURL)
+	change("project", 200)
+	require.Equal(t, "", *read().AutoPRTargetURL)
+	change("inherit", 200)
+	require.Nil(t, read().AutoPRTargetURL)
+	change(upstream, 400)
+	require.Nil(t, read().AutoPRTargetURL)
+	change("upstream", 200)
+	require.Equal(t, upstream, *read().AutoPRTargetURL)
+	require.NoError(t, db.Stores.TaskPullRequests.Upsert(ctx, &models.TaskPullRequest{TaskID: id, PRNumber: 44, PRURL: upstream + "/pull/44", PRState: "closed"}))
+	change("project", 200)
+	require.Empty(t, *read().AutoPRTargetURL)
+	board, err := h.taskRepo.GetBoardTaskForProject(ctx, p.ID, id)
+	require.NoError(t, err)
+	require.False(t, board.HasOpenPullRequest)
+	require.Equal(t, "project", board.AutoPRTarget())
+	detail, err := h.loadTaskDetailContentData(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "project", detail.task.AutoPRTarget())
+
+	// A late edit must not race the branch push after Git finalization begins.
+	active := createTask(t, h, p.ID, "Publishing", func(task *models.Task) {
+		task.Status, task.Category, task.GitAutoAction = models.StatusRunning, models.CategoryActive, models.GitCreatePR
+	})
+	exec := &models.Execution{TaskID: active.ID, Status: models.ExecRunning, PromptSent: "test"}
+	require.NoError(t, db.Stores.Executions.Create(ctx, exec))
+	require.NoError(t, h.taskRepo.BeginGitAction(ctx, active.ID, exec.ID, "", 0, 1, false))
+	require.ErrorIs(t, h.taskRepo.UpdateDetailProperty(ctx, active.ID, "auto_pr_target", ""), models.ErrAutoPRTargetLocked)
+	require.ErrorIs(t, h.taskRepo.UpdateDetailProperty(ctx, active.ID, "merge_target_branch", "release"), models.ErrAutoPRTargetLocked)
 }

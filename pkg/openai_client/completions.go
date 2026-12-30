@@ -83,6 +83,8 @@ type CompletionsOptions struct {
 	// OnToolBoundarySteering consumes pending text after all tool results and
 	// images have been appended, before the next model request.
 	OnToolBoundarySteering func(context.Context) (string, error)
+	Mailbox                llmcontracts.MailboxInput
+	OnResponseBoundary     func()
 
 	// Callbacks for real-time output
 	OnText       func(text string)
@@ -287,6 +289,22 @@ func (c *Client) SendCompletions(ctx context.Context, prompt string, opts *Compl
 		exchange.Append(CompletionsHistoryMessage{Role: "user", Content: prompt, ImageContent: promptBlocks})
 	}
 
+	appendMail := func(batch []llmcontracts.AgentMessage) {
+		for _, m := range batch {
+			messages = append(messages, completionsMessage{Role: "user", Content: m.Text})
+			exchange.Append(CompletionsHistoryMessage{Role: "user", Content: m.Text})
+		}
+	}
+	appendMail(llmcontracts.UnreplayedMail(existingCompletionsHistory, opts.Mailbox.Initial, func(m CompletionsHistoryMessage) string {
+		if m.Role != "user" {
+			return ""
+		}
+		if len(m.ImageContent) == 1 && m.ImageContent[0]["type"] == "text" {
+			text, _ := m.ImageContent[0]["text"].(string)
+			return text
+		}
+		return m.Content
+	}))
 	replaySnapshot := func() []CompletionsHistoryMessage {
 		if opts.OnReplayChanged == nil {
 			return cloneCompletionsHistory(exchange.Items())
@@ -429,6 +447,19 @@ func (c *Client) SendCompletions(ctx context.Context, prompt string, opts *Compl
 
 		// If no tool calls, we're done
 		if len(turnResult.toolCalls) == 0 {
+			if turnResult.stopReason == "stop" {
+				more, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail)
+				if err != nil {
+					return result, err
+				}
+				if more {
+					allText.Reset()
+					if opts.OnResponseBoundary != nil {
+						opts.OnResponseBoundary()
+					}
+					continue
+				}
+			}
 			break
 		}
 
@@ -528,7 +559,9 @@ func (c *Client) SendCompletions(ctx context.Context, prompt string, opts *Compl
 				exchange.Append(CompletionsHistoryMessage{Role: "user", Content: steering})
 			}
 		}
-
+		if _, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail); err != nil {
+			return result, err
+		}
 	}
 
 	result.Text = allText.String()

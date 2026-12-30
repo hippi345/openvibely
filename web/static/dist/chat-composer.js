@@ -83,6 +83,8 @@
 					if (!slot || !window.openVibelyTaskTabs) return true;
 					var state = window.openVibelyTaskTabs.snapshot();
 					var tab = state.tabs.find(entry => entry.id === state.selected);
+					// Sidebar tasks live under the project tab, which has no task list.
+					if (tab?.kind === 'project') return window.openVibelyTaskTabs.sidebarTaskID === slot.dataset.taskPaneSlot;
 					return (tab?.focused_task_id || tab?.tasks?.[0]?.task_id) === slot.dataset.taskPaneSlot;
 				}
 
@@ -103,6 +105,8 @@
 					var token = _composerFocusState.token;
 					var interaction = _composerFocusState.interaction;
 					var trigger = options.trigger || null;
+					var row = document.activeElement?.closest('[data-task-list-row]');
+					if (row && row.dataset.taskListRow === form.closest('[data-task-pane-slot]')?.dataset.taskPaneSlot) trigger = row;
 					_composerFocusState.timer = window.setTimeout(function() {
 						_composerFocusState.timer = window.setTimeout(function() {
 							_composerFocusState.timer = 0;
@@ -115,6 +119,8 @@
 							if (!_composerOwnsSelection(liveForm) || _composerFocusOverlayActive()) return;
 							var active = document.activeElement;
 							var allowedTrigger = trigger || _composerFocusState.navigationTrigger;
+							// The selected tab can still hold focus when its composer finishes loading.
+							if (active?.matches(':is([data-project-tab], [data-workspace-tab])[aria-selected="true"]') && liveForm.closest('#main-content')) allowedTrigger = active;
 							_composerFocusState.navigationTrigger = null;
 							if (_composerFocusMeaningful(active) && active !== liveEditor && active !== allowedTrigger) return;
 							liveEditor.focus({ preventScroll: true });
@@ -207,6 +213,7 @@
                 else customSelectMenu(btn).open();
             }
             function openDestinationPicker(btn) {
+                if (btn.disabled) return;
                 var form = btn.form;
                 var panel = form && document.getElementById(form.id + '-destination-picker');
                 var source = btn.parentElement.querySelector('.chat-custom-select-options');
@@ -215,6 +222,20 @@
                 if (!picker) {
                     picker = form._destinationPicker = window.createInspectorPicker(form, panel);
                 }
+                renderDestinations(btn, picker, panel, source);
+                btn.dataset.pickerAlign = 'auto';
+                btn.setAttribute('aria-haspopup', 'dialog');
+                panel.setAttribute('aria-label', btn.getAttribute('aria-label') || 'Choose destination');
+                picker.open(btn);
+                window._composerDestinationPicker = picker;
+                btn._refreshDestinations = function () {
+                    // The project picker can now own this same panel.
+                    if (!picker.isOpen() || btn.getAttribute('aria-expanded') !== 'true') return;
+                    if (btn.disabled || btn.parentElement.hidden) return picker.close();
+                    picker.refresh(() => renderDestinations(btn, picker, panel, source));
+                };
+            }
+            function renderDestinations(btn, picker, panel, source) {
                 var options = panel.querySelector('[data-options]');
                 options.replaceChildren();
                 source.querySelectorAll('li[data-value]').forEach(function(option) {
@@ -223,6 +244,7 @@
                     item.type = 'button';
                     item.className = 'ov-menu-option w-full';
                     item.dataset.value = option.dataset.value;
+                    item.disabled = option.getAttribute('aria-disabled') === 'true';
                     var label = document.createElement('span');
                     label.className = 'min-w-0 break-words text-left';
                     label.textContent = option.textContent.trim();
@@ -241,11 +263,18 @@
                     options.appendChild(item);
                 });
                 btn.dataset.value = btn.dataset.currentValue || '';
-                btn.dataset.pickerAlign = 'auto';
-                btn.setAttribute('aria-haspopup', 'dialog');
-                panel.setAttribute('aria-label', btn.getAttribute('aria-label') || 'Choose destination');
-                picker.open(btn);
-                window._composerDestinationPicker = picker;
+                if (btn.dataset.serverState === 'error') {
+                    const retry = document.createElement('button');
+                    retry.type = 'button';
+                    retry.className = 'ov-menu-option w-full';
+                    retry.textContent = 'Could not load servers. Retry';
+                    retry.onkeydown = event => { if (event.key === 'Enter') event.stopPropagation(); };
+                    retry.onclick = () => {
+                        panel.querySelector('input').focus({preventScroll:true});
+                        btn._retryServers();
+                    };
+                    options.append(retry);
+                }
             }
 
 			function _csHide() {
@@ -342,7 +371,7 @@
 			var firstLi = optList.querySelector('li[data-value]');
 			var label = matchingLi ? (matchingLi.dataset.pickerDisplayName || matchingLi.dataset.pickerName || matchingLi.textContent.trim()) : (btn.dataset.placeholder || (firstLi ? firstLi.textContent.trim() : ''));
 			var labelEl = btn.querySelector('.chat-custom-select-label');
-			if (labelEl) labelEl.textContent = label;
+			if (labelEl && !btn.hasAttribute('data-picker-skeleton')) labelEl.textContent = label;
 			if (!btn._chatCustomSelectBound) {
 				btn._chatCustomSelectBound = true;
 				btn.addEventListener('click', function(e) {
@@ -358,6 +387,13 @@
 		// Update a custom select button's displayed label and stored value.
 		window._setChatCustomSelectValue = function(btn, value) {
 			if (!btn) return;
+			if (btn._ovModels) {
+				const model = btn._ovModels.find(m => m.id === value);
+				if (!model) return;
+				btn.querySelector('.chat-custom-select-label').textContent = model.displayName;
+				btn.dataset.currentValue = value;
+				return;
+			}
 			var optList = btn.parentElement && btn.parentElement.querySelector('.chat-custom-select-options');
 			if (!optList) return;
 			var matchingLi = null;
@@ -371,12 +407,12 @@
 			btn.dataset.currentValue = value;
 		};
 
-		(function initChatComposer() {
+		(function initChatComposer(form) {
 			window.ovInitChatComposer = initChatComposer;
 			// Find our form by walking up from the script tag
 			var script = document.currentScript;
 			var wrapper = script ? script.previousElementSibling : null;
-			var form = wrapper ? wrapper.querySelector('form.chat-input-container') : null;
+			form = form || (wrapper ? wrapper.querySelector('form.chat-input-container') : null);
 			if (!form || form.tagName !== 'FORM') return;
 			// Fragment scripts can run again while the existing composer survives.
 			// Bind once per DOM form so one drop cannot start multiple upload queues.
@@ -407,12 +443,13 @@
 				};
 			}
 			// Pasted text is draft content, kept separate from uploaded files.
-			var pasteScope = form.getAttribute('data-attachment-state-key');
+			var workspacePrefix = window.openVibelyWorkspacePrefix || '';
+            var pasteScope = form.getAttribute('data-attachment-state-key');
 			var pasteKey = pasteScope ? pasteScope + '-pasted-text' : '';
 			window._ovPasteDrafts = window._ovPasteDrafts || {};
 			var pastedTexts = pasteKey ? window._ovPasteDrafts[pasteKey] : [];
 			if (!pastedTexts) {
-				try { pastedTexts = JSON.parse(sessionStorage.getItem(pasteKey) || '[]'); } catch (_) {}
+				try { pastedTexts = JSON.parse(sessionStorage.getItem(workspacePrefix + pasteKey) || '[]'); } catch (_) {}
 				if (!Array.isArray(pastedTexts)) pastedTexts = [];
 				pastedTexts = pastedTexts.filter(function(item) { return item && typeof item.text === 'string' && typeof item.id === 'string'; });
 			}
@@ -424,7 +461,7 @@
 			function savePastes() {
 				if (!pasteKey) return;
 				window._ovPasteDrafts[pasteKey] = pastedTexts;
-				try { sessionStorage.setItem(pasteKey, JSON.stringify(pastedTexts)); } catch (_) {}
+				try { sessionStorage.setItem(workspacePrefix + pasteKey, JSON.stringify(pastedTexts)); } catch (_) {}
 			}
 			form._refreshPastedTextDraft = function() {
 				if (pasteKey) pastedTexts = window._ovPasteDrafts[pasteKey] || [];
@@ -1098,7 +1135,7 @@
                     if (!entries || !entries.length) {
                         entries = [];
                         try {
-                            var raw = localStorage.getItem(messageHistoryStorageKey);
+                            var raw = localStorage.getItem(workspacePrefix + messageHistoryStorageKey);
                             var parsed = raw ? JSON.parse(raw) : [];
                             if (Array.isArray(parsed)) {
                                 entries = parsed.filter(function(entry) { return typeof entry === 'string' && entry.trim() !== ''; }).slice(-messageHistoryLimit);
@@ -1113,7 +1150,7 @@
 				function saveMessageHistory(entries) {
 					if (!messageHistoryStorageKey) return;
 					try {
-						localStorage.setItem(messageHistoryStorageKey, JSON.stringify(entries.slice(-messageHistoryLimit)));
+						localStorage.setItem(workspacePrefix + messageHistoryStorageKey, JSON.stringify(entries.slice(-messageHistoryLimit)));
 						delete window._chatMessageHistories[messageHistoryStorageKey];
 					} catch (e) {
 						// Prefer this newer session copy over a stale cache when storage is full.
@@ -1284,7 +1321,7 @@
 				function storeAttachments(key, state) {
                     if (!key) return;
                     window._chatPendingAttachmentStates[key] = state;
-                    try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (_) {}
+                    try { sessionStorage.setItem(workspacePrefix + key, JSON.stringify(state)); } catch (_) {}
                 }
                 window.saveChatPendingAttachmentState = function(formOrID) {
 					var targetForm = typeof formOrID === 'string' ? document.getElementById(formOrID) : formOrID;
@@ -1311,7 +1348,7 @@
                     var state = window._chatPendingAttachmentStates[key] || null;
 					if (!state) {
 						try {
-							var stored = sessionStorage.getItem(key);
+							var stored = sessionStorage.getItem(workspacePrefix + key);
 							state = stored ? JSON.parse(stored) : null;
 						} catch (_) { state = null; }
 					}
@@ -1348,7 +1385,7 @@
 					if (fileInput) fileInput.value = '';
 					if (attachmentStateKey) {
 						delete window._chatPendingAttachmentStates[attachmentStateKey];
-						try { sessionStorage.removeItem(attachmentStateKey); } catch (_) {}
+						try { sessionStorage.removeItem(workspacePrefix + attachmentStateKey); } catch (_) {}
 					}
 				};
 				window.restoreChatPendingAttachmentState(form);
@@ -1592,9 +1629,15 @@
 			var modeStorageKey = projectId ? 'chat-mode-' + projectId : '';
 
 			if (agentSelect && agentInput) {
-				// Initialize the custom select UI (set label from current value, bind click handler)
+				const serverSwitch = form.querySelector('[data-task-server-switch]');
+				// A pending return to the task's own server supersedes the saved transfer.
+				// Clear its placeholder before initialization so the normal catalog can load.
+				if (serverSwitch?.dataset.preferredServer && form.elements.server_id?.value === serverSwitch.dataset.currentServer && agentSelect.hasAttribute('data-picker-skeleton')) {
+					window.ovModelPicker?.endTaskLoading(agentSelect);
+				}
 				if (window._initChatCustomSelect) window._initChatCustomSelect(agentSelect);
 				if (window.ovModelPicker) window.ovModelPicker.init(agentSelect);
+				serverSwitch?._restoreServerModels?.();
 				agentSelect.addEventListener('chat-select-change', function(e) {
 					agentInput.value = e.detail.value;
 					if (window.ovModelPicker) window.ovModelPicker.changed(agentSelect, true);
@@ -1653,6 +1696,8 @@
 			var projectInput = projectSelect ? document.getElementById(projectSelect.getAttribute('data-project-input')) : null;
 			var serverSelect = form.querySelector('[data-composer-server]');
             if (serverSelect && form.querySelector('[data-task-server-switch]')) window._initChatCustomSelect(serverSelect);
+            var newTask = projectInput?.id === 'new-task-project';
+            var preferredServer = newTask ? projectSelect.dataset.preferredServer : '';
             var selectedServer = '';
             var recoveringDestination = false;
             var projectSendPending = false;
@@ -1664,6 +1709,7 @@
 			}
 			if (projectSelect && projectInput) {
 				if (window._initChatCustomSelect) window._initChatCustomSelect(projectSelect);
+                if (preferredServer && serverSelect?.parentElement.querySelector('li[data-value="' + CSS.escape(preferredServer) + '"]')) selectedServer = preferredServer;
                 var setupServers = [];
                 var setupID = form.dataset.projectSetup;
                 var setupEnabled = setupID && setupID !== '__all_projects__';
@@ -1724,6 +1770,7 @@
                     window._initChatCustomSelect(serverSelect);
                     serverSelect.addEventListener('chat-select-change', function(event) {
                         selectedServer = event.detail.value;
+                        if (newTask) window.saveTaskServer?.('', selectedServer);
                         recoveringDestination = false;
                         var current = projectSelect.parentElement.querySelector('li[data-value="' + CSS.escape(projectInput.value) + '"]');
                         if (!current || current.dataset.destinationServer !== selectedServer) {
@@ -1765,8 +1812,7 @@
                     var options = picker.parentElement.querySelector('.chat-custom-select-options');
                     options.innerHTML = '<li data-value="default">Default</li>';
                     form.querySelectorAll('[name="reasoning_effort"], [name="service_tier"]').forEach(function(field) { field.value = ''; });
-                    picker.disabled = true;
-                    picker.querySelector('.chat-custom-select-label').textContent = 'Loading models…';
+                    window.ovModelPicker.pendingTaskModel(picker);
                     try {
                         var response = await fetch('/tasks/new?model_options=1&project_id=' + encodeURIComponent(chosenProject()));
                         if (!response.ok) throw new Error('Models unavailable');
@@ -1777,10 +1823,11 @@
                         await window.ovModelPicker.restore(picker);
                         if (token !== modelRequest || !form.isConnected) return;
                         if (picker._ovModelState.error) throw new Error(picker._ovModelState.error);
-                        picker.disabled = false;
+                        window.ovModelPicker.endTaskLoading(picker);
                         setDestinationPending(false);
                     } catch (_) {
                         if (token === modelRequest && form.isConnected) {
+                            window.ovModelPicker.endTaskLoading(picker, true);
                             picker.querySelector('.chat-custom-select-label').textContent = 'Models unavailable';
                             retryModels.hidden = false;
                         }
@@ -1833,6 +1880,7 @@
                         }
                         return;
                     }
+                    if (newTask && !serverSelect) rememberProjectServer(e.detail.value);
                     if (destinationStorageKey && usableDestination(e.detail.value)) {
                         try { localStorage.setItem(destinationStorageKey, e.detail.value); } catch (_) {}
                     }
@@ -1852,12 +1900,30 @@
                     readyObserver.observe(form, {attributes:true, attributeFilter:['data-destination-catalog-pending', 'data-destination-models-pending', 'data-destination-attachments-pending']});
                     resumeDestinationSend();
 				});
+                function rememberProjectServer(value) {
+                    var server = projectSelect.parentElement.querySelector('li[data-value="' + CSS.escape(value) + '"]')?.dataset.destinationServer;
+                    if (server && usableDestination(value)) window.saveTaskServer?.('', server);
+                }
                 // Run after page-specific destination listeners and draft restoration are installed.
                 function applyDefaultDestination() {
                     if (!form.isConnected || projectInput.value) return;
                     var savedDestination = '';
                     try { if (destinationStorageKey) savedDestination = localStorage.getItem(destinationStorageKey) || ''; } catch (_) {}
                     var destination = usableDestination(savedDestination) ? savedDestination : projectSelect.dataset.defaultDestination;
+                    if (newTask && projectSelect.dataset.preferredServer !== preferredServer) {
+                        preferredServer = projectSelect.dataset.preferredServer;
+                        if (serverSelect && serverSelect.parentElement.querySelector('li[data-value="' + CSS.escape(preferredServer) + '"]')) {
+                            selectedServer = preferredServer;
+                            syncProjectLabel();
+                        }
+                    }
+                    if (preferredServer) {
+                        var matching = Array.from(projectSelect.parentElement.querySelectorAll('li[data-destination-server]')).filter(item => item.dataset.destinationServer === preferredServer && usableDestination(item.dataset.value));
+                        // All Projects still requires a project choice. Shared tabs have one copy per server.
+                        if (matching.length && !matching.some(item => item.dataset.value === destination)) {
+                            destination = serverSelect ? '' : matching[0].dataset.value;
+                        }
+                    }
                     if (!destination) return;
                     projectInput.value = destination;
                     projectInput.dispatchEvent(new Event('change', {bubbles: true}));
@@ -1879,7 +1945,11 @@
                 projectSelect.addEventListener('chat-select-change', function() { explicitDestination = true; });
                 form.querySelector('[id$="-agent-select"]')?.addEventListener('chat-select-change', function() { explicitDestination = true; });
                 form.closest(':is(#task-detail-content,[id^=task-detail-content--])')?.querySelector(':is(#task-property-picker,[id^="task-property-picker--"])')?.addEventListener('click', function(event) {
-                    if (event.target.closest('[data-options="destination_project"] button[data-value]')) explicitDestination = true;
+                    var choice = event.target.closest('[data-options="destination_project"] button[data-value]');
+                    if (choice) {
+                        explicitDestination = true;
+                        if (newTask) rememberProjectServer(choice.dataset.value);
+                    }
                 }, true);
                 function clearUnavailableDraftDestination() {
                     projectSendPending = false;
@@ -1895,7 +1965,7 @@
                     projectSelect.dataset.localEnabled = 'false';
                     projectSelect.dataset.defaultDestination = '';
                     var root = form.closest(':is(#task-detail-content,[id^=task-detail-content--])');
-                    root?.querySelector('[data-options="destination_project"]')?.replaceChildren();
+                    root?._taskDetailEditors?.refreshOptions('destination_project', () => root.querySelector('[data-options="destination_project"]').replaceChildren());
                     projectInput.value = '';
                     projectInput.dispatchEvent(new Event('change', {bubbles:true}));
                 }
@@ -1958,13 +2028,13 @@
                             // last completed upload as the recoverable draft until it finishes.
                             var savedAttachments = readPendingAttachmentState(form) || window._chatPendingAttachmentStates[oldAttachmentKey];
                             if (!savedAttachments) {
-                                try { savedAttachments = JSON.parse(sessionStorage.getItem(oldAttachmentKey) || 'null'); } catch (_) {}
+                                try { savedAttachments = JSON.parse(sessionStorage.getItem(workspacePrefix + oldAttachmentKey) || 'null'); } catch (_) {}
                             }
                             var attachmentsStored = false;
                             if (savedAttachments && savedAttachments.sessionID) {
                                 window._chatPendingAttachmentStates[attachmentStateKey] = savedAttachments;
                                 try {
-                                    sessionStorage.setItem(attachmentStateKey, JSON.stringify(savedAttachments));
+                                    sessionStorage.setItem(workspacePrefix + attachmentStateKey, JSON.stringify(savedAttachments));
                                     attachmentsStored = true;
                                 } catch (_) {}
                             }
@@ -1974,10 +2044,10 @@
                             if (oldAttachmentKey && oldAttachmentKey !== attachmentStateKey) {
                                 if (attachmentsStored) {
                                     delete window._chatPendingAttachmentStates[oldAttachmentKey];
-                                    try { sessionStorage.removeItem(oldAttachmentKey); } catch (_) {}
+                                    try { sessionStorage.removeItem(workspacePrefix + oldAttachmentKey); } catch (_) {}
                                 }
                                 delete window._ovPasteDrafts[oldPasteKey];
-                                try { sessionStorage.removeItem(oldPasteKey); } catch (_) {}
+                                try { sessionStorage.removeItem(workspacePrefix + oldPasteKey); } catch (_) {}
                             }
                         }
                         projectSelect.dataset.destinationScope = scope;
@@ -1994,13 +2064,17 @@
                             if (caption) caption.textContent = sourceRow.querySelector('span').textContent;
                             var detailOptions = root.querySelector('[data-options="destination_project"]');
                             var previousDetail = Array.from(detailOptions.querySelectorAll('[data-value]')).find(function(item) { return item.dataset.value === projectInput.value; });
-                            detailOptions.innerHTML = doc.querySelector('[data-options="destination_project"]').innerHTML;
-                            if (offline && previousDetail) {
-                                var retainedDetail = previousDetail.cloneNode(true);
-                                retainedDetail.disabled = true;
-                                if (!wasOffline) retainedDetail.appendChild(document.createTextNode(' (Offline)'));
-                                detailOptions.appendChild(retainedDetail);
-                            }
+                            const renderProjects = () => {
+                                detailOptions.innerHTML = doc.querySelector('[data-options="destination_project"]').innerHTML;
+                                if (offline && previousDetail) {
+                                    var retainedDetail = previousDetail.cloneNode(true);
+                                    retainedDetail.disabled = true;
+                                    if (!wasOffline) retainedDetail.appendChild(document.createTextNode(' (Offline)'));
+                                    detailOptions.appendChild(retainedDetail);
+                                }
+                            };
+                            if (root._taskDetailEditors) root._taskDetailEditors.refreshOptions('destination_project', renderProjects);
+                            else renderProjects();
                             var endpoint = new URL(normalPostEndpoint, location.href);
                             endpoint.searchParams.set('project_id', scope);
                             endpoint.searchParams.delete('destination_project');
@@ -2044,6 +2118,9 @@
                                 root.querySelector('[data-detail-property="destination_project"] [data-property-label]').textContent = selected ? selected.textContent.trim() : source.dataset.placeholder;
                             }
                         }
+                        // Refresh the open picker after syncProjectLabel has applied server visibility.
+                        serverSelect?._refreshDestinations?.();
+                        projectSelect._refreshDestinations?.();
                         form.dataset.destinationOffline = String(destinationUnavailable());
                     } catch (_) {
                         // Preserve the draft during transient failures, but do not send to an
@@ -2162,7 +2239,11 @@
                     requestAnimationFrame(function() {
                         if (!form.isConnected || form.closest('#settings-retained-workspace')) return;
                         var chatMessages = document.querySelector(form.getAttribute('hx-target'));
-                        if (chatMessages && window.chatAutoScroll) window.chatAutoScroll.scrollToBottom(chatMessages, true);
+                        if (chatMessages && window.chatAutoScroll) {
+                            // Match prompt jumps: only animate within a single viewport.
+                            var remaining = chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight;
+                            window.chatAutoScroll.scrollToBottom(chatMessages, remaining <= chatMessages.clientHeight);
+                        }
                     });
                 } catch (_) {
                     if (job.controller.signal.aborted || (!job.render && uploadJobs.get(uploadKey) !== job)) return;

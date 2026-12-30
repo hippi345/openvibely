@@ -55,12 +55,23 @@ func (e *Executor) RunWithBoards(ctx context.Context, read Read, boards *BoardSn
 	return Result{Values: encoded, CursorVersion: version}
 }
 
+func callerUserID(ctx context.Context) string {
+	p, _ := models.PrincipalFromContext(ctx)
+	return p.UserID
+}
+
 func (e *Executor) run(ctx context.Context, read Read) ([]reflect.Value, error) {
 	if read.Page != nil {
 		if !cursorRead(read.Page, read.Store, read.Method) || len(read.Page.Token.Sources) > 1 {
 			return nil, cardcursor.ErrInvalid
 		}
 		ctx = cardcursor.With(ctx, read.Page)
+	}
+	if read.Inspector && read.Store == "Tasks" && read.Method == "GetBoardTaskForProject" {
+		ctx = persistence.WithTaskInventory(ctx)
+	}
+	if read.Sidebar && read.boardProjection() {
+		ctx = persistence.WithSidebarTasks(ctx)
 	}
 	if read.Scope != nil {
 		ctx = models.WithScopeProjects(ctx, read.Scope)
@@ -70,6 +81,10 @@ func (e *Executor) run(ctx context.Context, read Read) ([]reflect.Value, error) 
 	}
 	if _, known := paramNames[read.Store][read.Method]; !known {
 		return nil, ErrUnsupported
+	}
+	self := callerUserID(ctx)
+	if self == "" {
+		return nil, authz.ErrDenied
 	}
 	// Recheck on each read, since a socket can outlive the caller's grant.
 	capacity := read.Store == "Workers" || (read.Store == "LLMConfigs" && read.Method == "ListWorkerCapacities")
@@ -100,7 +115,6 @@ func (e *Executor) run(ctx context.Context, read Read) ([]reflect.Value, error) 
 	if err != nil {
 		return nil, fmt.Errorf("decoding arguments: %w", err)
 	}
-	self := callerUserID(ctx)
 	names := paramNames[read.Store][read.Method]
 	for i, a := range args {
 		if i < len(names) && userParam(names[i]) && a.Kind() == reflect.String {

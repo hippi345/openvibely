@@ -61,7 +61,7 @@ func TestTaskChecklistBrowser(t *testing.T) {
 	project := createProject(t, h, "Checklist test")
 	task := createTask(t, h, project.ID, "Review", func(t *models.Task) { t.Status = models.StatusPending; t.Category = models.CategoryActive })
 	ex := createExec(t, h, task.ID, agent.ID, func(x *models.Execution) { x.PromptSent = "review this" })
-	require.NoError(t, h.execRepo.Complete(t.Context(), ex.ID, models.ExecCompleted, "Found two issues.\n\n1. **First issue.** More details.\n2. **Second issue.** Other details.", "", 0, 0))
+	require.NoError(t, h.execRepo.Complete(testOrgContext(t), ex.ID, models.ExecCompleted, "Found two issues.\n\n1. **First issue.** More details.\n2. **Second issue.** Other details.", "", 0, 0))
 	path := "/tasks/" + task.ID
 	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/tasks" && r.Header.Get("HX-Request") == "" {
@@ -341,7 +341,11 @@ func TestTaskChecklistBrowser(t *testing.T) {
  $('.ov-mini [aria-label="Send message"]').click();
  check(quoted.endsWith('\n\nPlan the implementation. Wait for approval before making changes.\ncheck mobile'),'lost optional instruction');
  const sendQuote=()=>{
-   $('.ov-spark').click();choose('Custom');$('.ov-mini ov-editor').value='compare';
+   $('.ov-spark').click();
+   submitCustomQuote();
+ };
+ const submitCustomQuote=()=>{
+   choose('Custom');$('.ov-mini ov-editor').value='compare';
    $('.ov-mini [aria-label="Send message"]').click();
  };
  firstLine.dispatchEvent(new PointerEvent('pointermove',{bubbles:true}));
@@ -357,7 +361,14 @@ func TestTaskChecklistBrowser(t *testing.T) {
    await new Promise(requestAnimationFrame);
    const button=$('.ov-spark');
    check(button && Math.abs(button.getBoundingClientRect().right+10-firstLine.getBoundingClientRect().left)<1,'missing table sparkle in gutter');
-   sendQuote();
+   button.click();
+   const [highlight]=CSS.highlights.get('ov-passage');
+   const scope=target.closest('thead') ? table : target.closest('tr');
+   const cells=scope.querySelectorAll('th,td');
+   check(highlight.startContainer.nodeType===Node.TEXT_NODE && cells[0].contains(highlight.startContainer) &&
+         highlight.endContainer.nodeType===Node.TEXT_NODE && cells[cells.length-1].contains(highlight.endContainer) &&
+         highlight.toString()===scope.textContent,'table highlight escaped cell text');
+   submitCustomQuote();
    check(quoted==='> Quoted context\n> '+expected+'\n\ncompare','table quote '+quoted);
  };
  await quoteCell(finding,'High\tLogin fails');
@@ -375,6 +386,15 @@ func TestTaskChecklistBrowser(t *testing.T) {
  await wait(()=>!s.busy && s.base.items.length,'save table rows');
  const rows=s.base.items.map(i=>i.content);
  check(rows.join('\n')==='High\tLogin fails\nHigh\tLogout fails\nLow\tTypo' && rows.length===3,'expected one item per data row '+JSON.stringify(rows));
+ table.innerHTML='<thead><tr><th> </th></tr></thead><tbody><tr><td></td></tr></tbody>';
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ for (const cell of table.querySelectorAll('th,td')) {
+   cell.dispatchEvent(new PointerEvent('pointermove',{bubbles:true}));
+   await wait(()=>$('.ov-spark'),'empty table hover');
+   $('.ov-spark').click();
+   check(!CSS.highlights.has('ov-passage'),'empty table or row registered a highlight');
+   document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+ }
  table.remove();
  document.querySelectorAll('.ov-list-row .btn').forEach(button=>button.click());
  await wait(()=>!s.busy && !host.firstChild,'cleanup table rows');
@@ -698,7 +718,7 @@ func TestTaskChecklistRemoteSubscription(t *testing.T) {
 
 func TestTaskChecklistFilesOnlyPublishedOnSend(t *testing.T) {
 	withTaskAttachmentUploadsDir(t)
-	h, e, configs := setupTestHandler(t)
+	h, e, configs := setupStreamingHandler(t)
 	h.workerSvc = nil
 	agent := createAgent(t, configs)
 	project := createProject(t, h, "Checklist context")
@@ -785,7 +805,7 @@ func TestTaskChecklistFilesOnlyPublishedOnSend(t *testing.T) {
 }
 
 func TestTaskChecklistQueuedAndSteeredFilesSurviveItemRemoval(t *testing.T) {
-	h, e, configs := setupTestHandler(t)
+	h, e, configs := setupStreamingHandler(t)
 	agent := createAgent(t, configs)
 	project := createProject(t, h, "Pending checklist")
 	task := createTask(t, h, project.ID, "Review", func(task *models.Task) {

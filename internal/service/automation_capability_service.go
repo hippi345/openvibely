@@ -167,8 +167,12 @@ func (b *AutomationCapabilitySnapshotBuilder) githubConfigured(ctx context.Conte
 	if err != nil || !inboxReady {
 		return false
 	}
-	if _, err := resolveAutomationProjectGitHubRepository(ctx, b.githubConnection, project); err != nil {
+	repo, err := resolveAutomationProjectGitHubRepository(ctx, b.githubConnection, project)
+	if err != nil {
 		return false
+	}
+	if managed, configured := managedAutomationGitHub(ctx, b.githubConnection, repo); managed {
+		return configured
 	}
 	mode, err := b.settingsRepo.Get(ctx, GitHubSettingAuthMode)
 	if err != nil {
@@ -182,5 +186,5 @@ func (b *AutomationCapabilitySnapshotBuilder) githubConfigured(ctx context.Conte
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(status.AuthMode), mode) && status.Configured && status.Connected
+	return strings.EqualFold(strings.TrimSpace(status.AuthMode), mode) && status.authConfigured()
 }

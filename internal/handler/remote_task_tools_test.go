@@ -64,7 +64,7 @@ func TestPeerTaskTools(t *testing.T) {
 		x.PromptSent = "Remote conversation text"
 		x.Status = models.ExecCompleted
 	})
-	ctx := models.WithPrincipal(context.Background(), models.Principal{UserID: models.BootstrapUserID})
+	ctx := models.WithPrincipal(context.Background(), models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	old := taskmention.Link(there.Title, peer.ID+"/"+remoteid.ID("0123456789abcdef", there.ID))
 	moved := models.TaskMoveSnapshot{
 		Task: models.Task{ProjectID: "other-source", Prompt: old},
@@ -289,6 +289,24 @@ func TestPeerTaskTools(t *testing.T) {
 	require.Contains(t, rec.Body.String(), `data-task-mention="`+backID+`"`)
 	require.Contains(t, rec.Body.String(), `data-origin-project="`+local.ID+`"`)
 	require.Contains(t, call("send_to_task", `{"task_id":"`+runningID+`","message":"remote follow-up"}`), runningID)
+	t.Run("mailbox receipt preserves the server-qualified task ID", func(t *testing.T) {
+		out := call("send_to_task", `{"task_id":"`+runningID+`","message":"remote update","mode":"message"}`)
+		mail, err := persistence.MailboxFor(owner.taskRepo).TaskMail(ctx, running.ID, 0, true)
+		require.NoError(t, err)
+		require.Len(t, mail, 1)
+		require.Equal(t, "remote update", mail[0].Body)
+		var receipt struct {
+			TaskID    string `json:"task_id"`
+			MessageID int64  `json:"message_id"`
+			Mode      string `json:"mode"`
+			Status    string `json:"status"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &receipt))
+		require.Equal(t, runningID, receipt.TaskID)
+		require.Equal(t, mail[0].ID, receipt.MessageID)
+		require.Equal(t, "message", receipt.Mode)
+		require.Equal(t, "stored", receipt.Status)
+	})
 	steered := call("send_to_task", `{"task_id":"`+runningID+`","message":"remote correction","mode":"steer"}`)
 	require.Contains(t, steered, `"mode":"steer"`)
 	require.NotContains(t, steered, "queued_message_id")

@@ -192,6 +192,10 @@ func GitStatusPorcelain(ctx context.Context, repoDir string) (string, error) {
 // is created from the parent's commit SHA so child tasks inherit parent code changes.
 // Returns the worktree path and branch name, or error.
 func (ws *WorktreeService) SetupWorktree(ctx context.Context, task *models.Task, repoDir string) (worktreePath string, branchName string, err error) {
+	if task.SharedWorker() {
+		dir, err := ws.SharedDirectory(ctx, task)
+		return dir, "", err
+	}
 	return ws.setupWorktree(ctx, task, repoDir, false)
 }
 
@@ -201,6 +205,10 @@ func (ws *WorktreeService) SetupWorktree(ctx context.Context, task *models.Task,
 // The returned skipStartupSync flag is true when the new branch was just created
 // from the current target and therefore does not need startup auto-sync.
 func (ws *WorktreeService) SetupFollowupWorktree(ctx context.Context, task *models.Task, repoDir string) (worktreePath string, branchName string, skipStartupSync bool, err error) {
+	if task.SharedWorker() {
+		dir, err := ws.SharedDirectory(ctx, task)
+		return dir, "", true, err
+	}
 	if repoDir == "" || !IsGitRepo(repoDir) {
 		return "", "", false, fmt.Errorf("not a git repository: %s", repoDir)
 	}
@@ -452,6 +460,11 @@ func (ws *WorktreeService) existingStoredWorktree(task *models.Task) (string, st
 }
 
 func (ws *WorktreeService) shouldContinueFollowupFromCurrentTarget(task *models.Task, repoDir string) bool {
+	// Cleanup clears both fields, and follow-up admission may already have
+	// queued the lead. Restore from the target just as SharedDirectory does.
+	if task != nil && task.SwarmRole == models.SwarmRoleParent && task.SwarmStatus == models.DynamicSwarm && task.WorktreePath == "" && task.WorktreeBranch == "" {
+		return true
+	}
 	if task == nil || !models.IsTerminalStatus(task.Status) {
 		return false
 	}
@@ -604,6 +617,9 @@ func StartupSyncConflictContext(conflict *StartupSyncConflictError) string {
 // merge target/default branch before task execution begins. It only runs when
 // the worktree is clean and does not implicitly fetch or merge remote branches.
 func (ws *WorktreeService) SyncWorktreeFromMainAtStart(ctx context.Context, task *models.Task, repoDir string) error {
+	if task != nil && task.SwarmStatus == models.DynamicSwarm {
+		return nil
+	}
 	return ws.WithRepositoryMutation(repoDir, func() error {
 		return ws.syncWorktreeFromMainAtStartUnlocked(ctx, task, repoDir)
 	})
@@ -1348,6 +1364,15 @@ func (ws *WorktreeService) MergeBranch(ctx context.Context, task *models.Task, r
 // use this to close the render/check-to-mutation race with live eligibility and
 // ancestry state; internal callers without additional policy use MergeBranch.
 func (ws *WorktreeService) MergeBranchValidated(ctx context.Context, task *models.Task, repoDir string, mergeType string, validate func() error) (*MergeResult, error) {
+	if task.SwarmStatus == models.DynamicSwarm && task.SwarmRole == models.SwarmRoleParent {
+		unlock := persistence.LockTaskLifecycle(task.ID)
+		defer unlock()
+	}
+	return ws.mergeBranchValidated(ctx, task, repoDir, mergeType, validate)
+}
+
+// Automatic merges already hold the lead lifecycle lock during finalization.
+func (ws *WorktreeService) mergeBranchValidated(ctx context.Context, task *models.Task, repoDir string, mergeType string, validate func() error) (*MergeResult, error) {
 	leaseKey, acquired := beginRepositoryMutation(repoDir)
 	if !acquired {
 		return &MergeResult{ErrorMessage: ErrMergeInProgress.Error()}, ErrMergeInProgress
@@ -1357,6 +1382,9 @@ func (ws *WorktreeService) MergeBranchValidated(ctx context.Context, task *model
 		if err := validate(); err != nil {
 			return &MergeResult{ErrorMessage: err.Error()}, err
 		}
+	}
+	if err := ws.CheckSharedMerge(ctx, task); err != nil {
+		return &MergeResult{ErrorMessage: err.Error()}, fmt.Errorf("%w: %w", ErrMergeEligibilityChanged, err)
 	}
 	if len(ActiveConflictFiles(repoDir)) > 0 {
 		err := fmt.Errorf("a repository merge conflict is already active")
@@ -2365,6 +2393,21 @@ func (ws *WorktreeService) resolveConflictsWithAILocked(ctx context.Context, tas
 
 // CleanupWorktree removes the worktree and optionally deletes the branch.
 func (ws *WorktreeService) CleanupWorktree(ctx context.Context, task *models.Task, repoDir string, deleteBranch bool) error {
+	if task != nil && task.SwarmStatus == models.DynamicSwarm && task.SwarmRole == models.SwarmRoleParent {
+		unlock := persistence.LockTaskLifecycle(task.ID)
+		defer unlock()
+		fresh, err := ws.taskRepo.GetByID(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if fresh == nil || fresh.Hidden() || fresh.WorktreePath != task.WorktreePath || fresh.WorktreeBranch != task.WorktreeBranch || !models.IsTerminalStatus(fresh.Status) {
+			return ErrMergeEligibilityChanged
+		}
+		task = fresh
+	}
+	if err := ws.checkSharedWriters(ctx, task); err != nil {
+		return err
+	}
 	return ws.WithRepositoryMutation(repoDir, func() error {
 		return ws.cleanupWorktreeUnlocked(ctx, task, repoDir, deleteBranch)
 	})
@@ -2408,7 +2451,7 @@ func (ws *WorktreeService) cleanupWorktreeUnlocked(ctx context.Context, task *mo
 		pruneCmd.Run()
 	}
 
-	finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer finalizeCancel()
 
 	// Delete branch if requested, but guard against active descendants
@@ -2839,7 +2882,10 @@ func (ws *WorktreeService) GetCleanupPolicy(ctx context.Context) string {
 		return "after_merge"
 	}
 	val, err := ws.settingsRepo.Get(ctx, "worktree_cleanup")
-	if err != nil || val == "" {
+	if err != nil {
+		return "keep"
+	}
+	if val == "" {
 		return "after_merge"
 	}
 	return val
@@ -2995,7 +3041,7 @@ func (ws *WorktreeService) validateAutomaticMerge(ctx context.Context, taskID st
 	if err != nil || fresh == nil {
 		return fmt.Errorf("%w: task could not be refreshed", ErrMergeEligibilityChanged)
 	}
-	if fresh.ProjectID != project.ID || fresh.Status == models.StatusFailed || fresh.Status == models.StatusCancelled {
+	if fresh.Hidden() || fresh.ProjectID != project.ID || fresh.Status == models.StatusFailed || fresh.Status == models.StatusCancelled {
 		return errAutomaticMergeNotNeeded
 	}
 	if trigger.goalTriggered {
@@ -3065,6 +3111,21 @@ func (ws *WorktreeService) autoMergeTask(ctx context.Context, taskID string, tri
 	if loadErr != nil || current == nil {
 		return errors.New("Cannot load the task for automatic merge.")
 	}
+	// A later goal event runs outside the execution's finalization gate.
+	if trigger.executionID == "" && current.SwarmStatus == models.DynamicSwarm && current.SwarmRole == models.SwarmRoleParent {
+		unlock := persistence.LockTaskLifecycle(taskID)
+		defer unlock()
+		current, loadErr = ws.taskRepo.GetByID(ctx, taskID)
+		if loadErr != nil {
+			return loadErr
+		}
+		if current == nil || current.Status != models.StatusCompleted {
+			return errAutomaticMergeNotNeeded
+		}
+	}
+	if current.HoldSharedGit() {
+		return errAutomaticMergeNotNeeded
+	}
 	if trigger.executionID != "" && current.GitAutoRun != "" && current.GitAutoRun != trigger.executionID {
 		return errAutomaticMergeNotNeeded
 	}
@@ -3132,7 +3193,7 @@ func (ws *WorktreeService) autoMergeTask(ctx context.Context, taskID string, tri
 		return errors.New("Resolve the active merge conflict before retrying.")
 	}
 	applog.Infof("[worktree] auto-merging task %s after %s: %s -> %s", task.ID, triggerName, task.WorktreeBranch, task.MergeTargetBranch)
-	result, mergeErr := ws.MergeBranchValidated(ctx, task, repoDir, "merge", validate)
+	result, mergeErr := ws.mergeBranchValidated(ctx, task, repoDir, "merge", validate)
 	if errors.Is(mergeErr, errAutomaticBranchAlreadyMerged) {
 		// An unchanged or externally merged branch needs no app merge.
 		// Leave its status alone; periodic cleanup can reclaim the worktree.
@@ -3171,7 +3232,7 @@ func (ws *WorktreeService) cleanupCompletedMerge(ctx context.Context, task *mode
 func (ws *WorktreeService) reconcileMergedWorktree(ctx context.Context, taskID, projectID, repoDir string, cleanupOnly bool) {
 	_ = ws.WithRepositoryMutation(repoDir, func() error {
 		fresh, err := ws.taskRepo.GetByID(ctx, taskID)
-		if err != nil || fresh == nil || fresh.ProjectID != projectID || fresh.WorktreeBranch == "" {
+		if err != nil || fresh == nil || fresh.Hidden() || fresh.ProjectID != projectID || fresh.WorktreeBranch == "" {
 			return errAutomaticMergeNotNeeded
 		}
 		project, err := ws.projectRepo.GetByID(ctx, projectID)
@@ -3213,6 +3274,10 @@ func (ws *WorktreeService) FinalizeTaskOutputChanges(ctx context.Context, task *
 	if task == nil || task.WorktreePath == "" || repoDir == "" {
 		return result
 	}
+	if task.HoldSharedGit() {
+		result.DiffOutput = SharedWorktreeDiff(task, repoDir)
+		return result
+	}
 	if err := ws.WithRepositoryMutation(repoDir, func() error {
 		result = ws.finalizeTaskOutputChangesUnlocked(ctx, task, execModel, repoDir, opts)
 		return result.CommitError
@@ -3221,6 +3286,15 @@ func (ws *WorktreeService) FinalizeTaskOutputChanges(ctx context.Context, task *
 		result.CommitError = err
 	}
 	return result
+}
+
+// SharedWorktreeDiff includes unfinished edits without committing them.
+func SharedWorktreeDiff(lead *models.Task, repoDir string) string {
+	target := lead.MergeTargetBranch
+	if target == "" {
+		target = GetDefaultBranch(repoDir)
+	}
+	return GetWorktreeDiffWithUncommitted(repoDir, lead.WorktreeBranch, target, lead.WorktreePath)
 }
 
 func (ws *WorktreeService) finalizeTaskOutputChangesUnlocked(ctx context.Context, task *models.Task, execModel *models.Execution, repoDir string, opts WorktreeTaskOutputFinalizationOptions) WorktreeTaskOutputFinalizationResult {
@@ -3283,7 +3357,13 @@ func (ws *WorktreeService) ReconcileGoalAutoMerges(ctx context.Context) error {
 			return err
 		}
 		if tasks[i].GitAutoRun != "" {
-			ws.finishDeferredGit(ctx, &tasks[i])
+			if tasks[i].SwarmStatus == models.DynamicSwarm {
+				unlock := persistence.LockTaskLifecycle(tasks[i].ID)
+				ws.finishDeferredGit(ctx, &tasks[i])
+				unlock()
+			} else {
+				ws.finishDeferredGit(ctx, &tasks[i])
+			}
 		} else if tasks[i].Status == models.StatusCompleted && tasks[i].AutoMergeOnGoalAchieved {
 			ws.ReconcileGoalAutoMerge(ctx, tasks[i].ID)
 		}
@@ -3298,6 +3378,44 @@ func (ws *WorktreeService) CleanupMergedWorktrees(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return ws.forCleanupOrganizations(ctx, ws.cleanupMergedWorktrees)
+}
+
+func (ws *WorktreeService) forCleanupOrganizations(ctx context.Context, cleanup func(context.Context, map[string]int) error) error {
+	if !persistence.ServerMaintenance(ctx) {
+		return cleanup(ctx, nil)
+	}
+	inventory, ok := ws.projectRepo.(persistence.WorktreeInventory)
+	if !ok {
+		return persistence.ErrOrgDenied
+	}
+	repos, err := inventory.WorktreeRepositories(ctx)
+	if err != nil {
+		return err
+	}
+	// An orphan has no task to identify its owner. Never infer ownership from
+	// a project-local task list when multiple projects use the same Git repo.
+	references := map[string]int{}
+	for _, paths := range repos {
+		for _, path := range paths {
+			if path != "" {
+				references[canonicalRepositoryMutationKey(ctx, path)]++
+			}
+		}
+	}
+	var failures error
+	for org := range repos {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := cleanup(persistence.WithMaintenanceOrg(ctx, org), references); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("organization %s: %w", org, err))
+		}
+	}
+	return failures
+}
+
+func (ws *WorktreeService) cleanupMergedWorktrees(ctx context.Context, references map[string]int) error {
 	if err := ws.ReconcileGoalAutoMerges(ctx); err != nil {
 		return err
 	}
@@ -3312,10 +3430,6 @@ func (ws *WorktreeService) CleanupMergedWorktrees(ctx context.Context) error {
 	tasks, err := ws.taskRepo.ListWithWorktrees(ctx)
 	if err != nil {
 		return fmt.Errorf("listing tasks with worktrees: %w", err)
-	}
-
-	if len(tasks) == 0 {
-		return nil
 	}
 
 	applog.Debugf("[worktree] cleanup scan: checking %d tasks with worktrees", len(tasks))
@@ -3376,7 +3490,7 @@ func (ws *WorktreeService) CleanupMergedWorktrees(ctx context.Context) error {
 
 			// Cleanup does not establish that an app merge occurred. Preserve merge status.
 			// Cleanup the worktree and delete the branch
-			if err := ws.CleanupWorktree(ctx, &task, repoDir, true); err != nil {
+			if err := ws.cleanupScannedWorktree(ctx, &task, repoDir); err != nil {
 				applog.Infof("[worktree] cleanup: failed to cleanup task %s: %v", task.ID, err)
 			} else {
 				cleanedCount++
@@ -3392,7 +3506,7 @@ func (ws *WorktreeService) CleanupMergedWorktrees(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	orphanedCount, err := ws.CleanupOrphanedWorktrees(ctx)
+	orphanedCount, err := ws.cleanupOrphanedWorktrees(ctx, references)
 	if err != nil {
 		applog.Infof("[worktree] cleanup: failed to cleanup orphaned worktrees: %v", err)
 	} else if orphanedCount > 0 {
@@ -3406,6 +3520,16 @@ func (ws *WorktreeService) CleanupMergedWorktrees(ctx context.Context) error {
 // This can happen when tasks are deleted but their worktrees weren't cleaned up.
 // Returns the number of orphaned worktrees cleaned up.
 func (ws *WorktreeService) CleanupOrphanedWorktrees(ctx context.Context) (int, error) {
+	total := 0
+	err := ws.forCleanupOrganizations(ctx, func(scoped context.Context, references map[string]int) error {
+		count, err := ws.cleanupOrphanedWorktrees(scoped, references)
+		total += count
+		return err
+	})
+	return total, err
+}
+
+func (ws *WorktreeService) cleanupOrphanedWorktrees(ctx context.Context, references map[string]int) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -3431,6 +3555,10 @@ func (ws *WorktreeService) CleanupOrphanedWorktrees(ctx context.Context) (int, e
 			continue
 		}
 
+		if references != nil && references[canonicalRepositoryMutationKey(ctx, project.RepoPath)] != 1 {
+			continue
+		}
+
 		// List all git worktrees for this repo
 		worktrees, err := ListGitWorktreesContext(ctx, project.RepoPath)
 		if err != nil {
@@ -3441,7 +3569,7 @@ func (ws *WorktreeService) CleanupOrphanedWorktrees(ctx context.Context) (int, e
 		// Get all tasks for this project. We need both:
 		// 1) knownPaths (worktree path already recorded in DB)
 		// 2) knownTaskIDs (task exists but may not have worktree_path persisted yet)
-		allTasks, err := ws.taskRepo.ListByProject(ctx, project.ID, "")
+		allTasks, err := ws.taskRepo.ListByProject(persistence.WithTaskInventory(ctx), project.ID, "")
 		if err != nil {
 			applog.Infof("[worktree] cleanup: failed to list tasks for project %s: %v", project.ID, err)
 			continue
@@ -3555,7 +3683,7 @@ func (ws *WorktreeService) cleanupOrphanedWorktree(ctx context.Context, project 
 			return nil
 		}
 
-		allTasks, err := ws.taskRepo.ListByProject(ctx, project.ID, "")
+		allTasks, err := ws.taskRepo.ListByProject(persistence.WithTaskInventory(ctx), project.ID, "")
 		if err != nil {
 			return err
 		}
@@ -3668,7 +3796,7 @@ func (ws *WorktreeService) clearMissingWorktreeInfoUnlocked(ctx context.Context,
 	if err != nil || fresh == nil {
 		return err
 	}
-	if fresh.ProjectID != task.ProjectID || fresh.WorktreePath != task.WorktreePath || fresh.WorktreeBranch != task.WorktreeBranch {
+	if fresh.Hidden() || fresh.ProjectID != task.ProjectID || fresh.WorktreePath != task.WorktreePath || fresh.WorktreeBranch != task.WorktreeBranch {
 		return nil
 	}
 	if fresh.Status == models.StatusRunning || fresh.Status == models.StatusPending || fresh.Status == models.StatusQueued || !missingTaskWorktree(repoDir, fresh) {
@@ -3851,4 +3979,94 @@ func gitOutputContext(ctx context.Context, dir string, args ...string) ([]byte, 
 	cmd := gitidentity.Command(ctx, args...)
 	cmd.Dir = dir
 	return cmd.CombinedOutput()
+}
+
+// Workers never own a worktree record. Resolve the lead again on each turn.
+func (ws *WorktreeService) SharedDirectory(ctx context.Context, worker *models.Task) (string, error) {
+	unlock := persistence.LockTaskLifecycle(*worker.ParentTaskID)
+	defer unlock()
+	lead, err := ws.taskRepo.GetByID(ctx, *worker.ParentTaskID)
+	if err != nil {
+		return "", err
+	}
+	if lead == nil || lead.ProjectID != worker.ProjectID || lead.SwarmStatus != models.DynamicSwarm || lead.SwarmRole != models.SwarmRoleParent || lead.Status == models.StatusCancelled {
+		return "", fmt.Errorf("shared lead worktree unavailable")
+	}
+	// Cleanup can remove an unchanged checkout without marking the lead merged.
+	if lead.Status == models.StatusCompleted && lead.WorktreePath == "" && ws.projectRepo != nil {
+		project, err := ws.projectRepo.GetByID(ctx, lead.ProjectID)
+		if err != nil {
+			return "", err
+		}
+		if project != nil {
+			// Resume from the target tip, even if the lead retains its original chain commit.
+			dir, _, err := ws.setupWorktree(ctx, lead, project.RepoPath, true)
+			return dir, err
+		}
+	}
+	if lead.WorktreePath == "" || !IsGitRepo(lead.WorktreePath) {
+		return "", fmt.Errorf("shared lead worktree unavailable")
+	}
+	return lead.WorktreePath, nil
+}
+
+var errSwarmWorkersActive = errors.New("swarm workers still active")
+
+// CheckSharedMerge is used both for merge controls and under the repository lease.
+func (ws *WorktreeService) CheckSharedMerge(ctx context.Context, t *models.Task) error {
+	err := ws.checkSharedWriters(ctx, t)
+	if errors.Is(err, errSwarmWorkersActive) {
+		return errors.New("Wait for swarm workers to finish before merging.")
+	}
+	return err
+}
+
+func (ws *WorktreeService) checkSharedWriters(ctx context.Context, t *models.Task) error {
+	return checkSharedWriters(ctx, ws.taskRepo, t)
+}
+
+func checkSharedWriters(ctx context.Context, repo persistence.TaskStore, t *models.Task) error {
+	if t == nil || t.SwarmStatus != models.DynamicSwarm {
+		return nil
+	}
+	if t.SharedWorker() {
+		return fmt.Errorf("only the lead can manage the shared worktree")
+	}
+	if repo == nil {
+		return errors.New("cannot verify swarm worker activity")
+	}
+	idle, err := sharedWorkersIdle(ctx, repo, t)
+	if err == nil && !idle {
+		return errSwarmWorkersActive
+	}
+	return err
+}
+
+func sharedWorkersIdle(ctx context.Context, repo persistence.TaskStore, t *models.Task) (bool, error) {
+	children, err := repo.ListSwarmChildrenForInspection(ctx, t.ProjectID, t.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, child := range children {
+		if child.ReservesWorkerSlot() {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Revalidate after the scan and serialize removal with archive/trash. Dynamic
+// leads already acquire this lock and revalidate inside CleanupWorktree.
+func (ws *WorktreeService) cleanupScannedWorktree(ctx context.Context, task *models.Task, repoDir string) error {
+	if task.SwarmStatus != models.DynamicSwarm || task.SwarmRole != models.SwarmRoleParent {
+		defer persistence.LockTaskLifecycle(task.ID)()
+		fresh, err := ws.taskRepo.GetByID(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if fresh == nil || fresh.Hidden() || fresh.WorktreePath != task.WorktreePath || fresh.WorktreeBranch != task.WorktreeBranch || fresh.Status != task.Status {
+			return ErrMergeEligibilityChanged
+		}
+	}
+	return ws.CleanupWorktree(ctx, task, repoDir, true)
 }

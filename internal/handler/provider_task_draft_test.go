@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +21,7 @@ func providerTaskDraftFixture(t *testing.T) (*Handler, *echo.Echo, persistence.L
 	t.Helper()
 	h, e, repo := setupTestHandler(t)
 	e.GET("/events/ws", h.LiveWebSocket)
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	personal := &models.LLMConfig{Name: "Personal", Provider: models.ProviderOpenAI, Model: "gpt-5.6-luna", AuthMethod: models.AuthMethodAPIKey, APIKey: "personal-key", IsDefault: true}
 	_, err := repo.CreateProviderConnection(ctx, personal, "Personal")
 	require.NoError(t, err)
@@ -182,7 +181,7 @@ func TestTaskDraftRetiredAccountInChrome(t *testing.T) {
  document.dispatchEvent(new CustomEvent('openvibely:workspace-restored'));
  assert(details.dataset.value===savedModel && detailsLabel.textContent===selectedLabel,'pending Settings refresh replaced the Details model');
  lookups[3](Error('unavailable'));
- await wait(()=>picker.querySelector('.chat-custom-select-label').textContent==='Models unavailable');
+ await wait(()=>picker.querySelector('.chat-custom-select-label').textContent==='Retry loading models');
  assert(send.disabled && form.dataset.destinationModelsPending==='true','failed Settings refresh enabled Send using cached models');
  assert(input.value===savedModel && details.dataset.value===savedModel && detailsLabel.textContent===selectedLabel,'failed Settings refresh changed the model shown in Details');
 `
@@ -362,7 +361,7 @@ func runTaskModelScenario(t *testing.T, e *echo.Echo, path, scenario string) {
 
 func TestTaskDraftLiveCatalogRetainsExplicitModelInChrome(t *testing.T) {
 	h, e, repo, work, _, personal := providerTaskDraftFixture(t)
-	ctx := t.Context()
+	ctx := targetOwnerContext(t)
 	cfg, err := repo.GetByID(ctx, work)
 	require.NoError(t, err)
 	require.NoError(t, repo.SaveProviderCatalog(ctx, cfg.ProviderConnectionID, []models.DiscoveredModel{{ID: cfg.Model, Visible: true}}, "live"))
@@ -412,7 +411,7 @@ func TestTaskDraftLiveCatalogRetainsFollowUpModelInChrome(t *testing.T) {
 	for _, scenario := range []string{"same parent", "different parent", "editor only", "during refresh"} {
 		t.Run(scenario, func(t *testing.T) {
 			h, e, repo, work, _, personal := providerTaskDraftFixture(t)
-			ctx := t.Context()
+			ctx := targetOwnerContext(t)
 			cfg, err := repo.GetByID(ctx, work)
 			require.NoError(t, err)
 			require.NoError(t, repo.SaveProviderCatalog(ctx, cfg.ProviderConnectionID, []models.DiscoveredModel{{ID: cfg.Model, Visible: true}}, "live"))
@@ -450,7 +449,7 @@ func TestTaskDraftLiveCatalogRetainsFollowUpModelInChrome(t *testing.T) {
      window.watchTaskCatalog=watch;
      initial=watch(...args);
      await new Promise(done=>document.addEventListener('openvibely:task-catalog',function changed({detail}){
-       if (!detail.html?.includes('replacement')) return;
+       if (!JSON.stringify(detail.models || []).includes('replacement')) return;
        document.removeEventListener('openvibely:task-catalog',changed);
        done();
      }));
@@ -460,7 +459,7 @@ func TestTaskDraftLiveCatalogRetainsFollowUpModelInChrome(t *testing.T) {
    assert(p.disabled,'destination did not refresh');
    // Ensure the first snapshot predates discovery even on a slow runner.
    const before=await initial;
-   assert(!before.html.includes('replacement'),'initial catalog already refreshed');
+   assert(!JSON.stringify(before.models).includes('replacement'),'initial catalog already refreshed');
  }
  assert((await fetch('/test/discovery',{method:'POST'})).ok,'discovery failed');
  await wait(()=>![...child.options].some(o=>o.value===work && !o.hidden));
@@ -494,7 +493,7 @@ func TestTaskDraftDefaultFallbackSettingsInChrome(t *testing.T) {
 	for _, scenario := range []string{"live", "destination", "draft override"} {
 		t.Run(scenario, func(t *testing.T) {
 			h, e, repo, work, _, _ := providerTaskDraftFixture(t)
-			ctx := t.Context()
+			ctx := targetOwnerContext(t)
 			cfg, err := repo.GetByID(ctx, work)
 			require.NoError(t, err)
 			require.NoError(t, repo.SaveProviderCatalog(ctx, cfg.ProviderConnectionID, []models.DiscoveredModel{{ID: cfg.Model, Visible: true}}, "live"))
@@ -549,7 +548,7 @@ func TestTaskDraftDefaultResolutionChangeInChrome(t *testing.T) {
 				m.Provider = models.ProviderOpenAI
 				m.Model = "gpt-6.2-sol"
 			})
-			ctx := t.Context()
+			ctx := targetOwnerContext(t)
 			require.NoError(t, repo.SetDefault(ctx, a.ID))
 			controls := conversationModelRequest{AgentID: b.ID, Tier: "priority", Effort: "high", RememberTier: true, RememberEffort: true}
 			require.NoError(t, h.settingsRepo.SetMany(ctx, controls.taskPreferences("", b.ID, b.Model)))
@@ -597,7 +596,7 @@ func TestTaskDraftProjectDestinationModelInChrome(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			h, e, repo := setupTestHandler(t)
 			e.GET("/events/ws", h.LiveWebSocket)
-			ctx := t.Context()
+			ctx := targetOwnerContext(t)
 			model := func(name, id string) *models.LLMConfig {
 				return createAgent(t, repo, func(m *models.LLMConfig) { m.Name = name; m.Provider = models.ProviderOpenAI; m.Model = id })
 			}
@@ -633,18 +632,19 @@ func TestTaskDraftProjectDestinationModelInChrome(t *testing.T) {
  const label=p.querySelector('.chat-custom-select-label');
  const send=p.form.querySelector('[id$="-primary-action"] button[type="submit"]');
  assert(send.disabled,'Send enabled while loading');
- assert(manual ? !!label.textContent.trim() : !label.textContent.trim() && p.hasAttribute('data-model-skeleton'),'wrong pending label '+label.textContent);
+ assert(manual ? !!label.textContent.trim() : !label.textContent.trim() && p.hasAttribute('data-picker-skeleton'),'wrong pending label '+label.textContent);
  release();
  if(!manual){
    await wait(()=>p.dataset.catalogFailed==='true');
    assert(send.disabled && p.form.dataset.destinationModelsPending==='true','stale destination can be submitted');
-   assert(label.textContent==='Models unavailable','missing catalog error');
+   assert(label.textContent==='Retry loading models','missing catalog error');
  }else{
    await wait(()=>!p.disabled);
    assert(p.dataset.currentValue==='`+manual.ID+`','lost manual choice');
  }
  window.ovModelPicker.taskCatalogOptions=read;
- p.form.dispatchEvent(new Event('composer-destination-catalog-updated'));
+ if(manual)p.form.dispatchEvent(new Event('composer-destination-catalog-updated'));
+ else p.click();
  await wait(()=>dest.value===project && !p.disabled && window.ovModelPicker.modelKey(p,'default')==='`+target.ID+`:`+target.Model+`');
  await wait(()=>p.form.dataset.destinationCatalogPending==='false' && p.form.dataset.modelCatalogPending!=='true' && p.form.dataset.destinationAttachmentsPending!=='true');
  assert(!send.disabled,'Send still disabled after recovery');
@@ -661,7 +661,7 @@ func TestDeletedTaskModelInChrome(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			h, e, repo := setupTestHandler(t)
 			e.GET("/events/ws", h.LiveWebSocket)
-			ctx := t.Context()
+			ctx := targetOwnerContext(t)
 			project := createProject(t, h, "Replacement")
 			gone := createAgent(t, repo)
 			task := createTask(t, h, project.ID, "Deleted model", func(m *models.Task) { m.AgentID = &gone.ID; m.Category = models.CategoryBacklog })

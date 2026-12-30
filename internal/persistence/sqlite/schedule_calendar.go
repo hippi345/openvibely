@@ -90,6 +90,11 @@ func (r *ScheduleRepo) CalendarState(ctx context.Context, projectID string) (mod
 // returns an inverse containing only rows actually changed by this action.
 func (r *ScheduleRepo) ApplyCalendarAction(ctx context.Context, projectID string, action models.ScheduleCalendarAction, now time.Time) (models.ScheduleCalendarAction, error) {
 	var inverse models.ScheduleCalendarAction
+	if _, identified := models.PrincipalFromContext(ctx); !identified && !persistence.ServerMaintenance(ctx) {
+		if org, scoped := persistence.MaintenanceOrg(ctx); !scoped || org == "" {
+			return inverse, persistence.ErrProjectDenied
+		}
+	}
 	err := withImmediateTx(ctx, r.db, func(exec sqlExecutor) error {
 		var err error
 		if models.IsAggregateProject(projectID) {
@@ -136,6 +141,8 @@ func applyCalendarAction(ctx context.Context, exec sqlExecutor, projectID string
 			if err := projectAudit(ctx, exec, projectID, actor.UserID, "schedule.calendar."+action.Action, projectID, string(details)); err != nil {
 				return err
 			}
+		} else if err := requireProjectMutation(ctx, exec, projectID, false); err != nil {
+			return err
 		}
 
 		var exists bool
@@ -324,28 +331,8 @@ func applyCalendarAction(ctx context.Context, exec sqlExecutor, projectID string
 			}
 			// Reconcile missed starts even when no scheduler tick occurred during
 			// the pause. Keep each schedule's independently enabled/paused state.
-			rows, err := exec.QueryContext(ctx, `SELECT s.id, s.run_at, s.timezone, s.local_time, s.monthly_day, s.occurrence_moves, s.repeat_type, s.repeat_interval, s.next_run FROM schedules s JOIN tasks t ON t.id = s.task_id WHERE t.project_id = ? AND s.enabled = 1 AND s.next_run IS NOT NULL AND s.next_run <= ?`, projectID, now)
-			if err != nil {
+			if err := resumeSchedules(ctx, exec, "t.project_id = ?", projectID, now); err != nil {
 				return err
-			}
-			var overdue []models.Schedule
-			for rows.Next() {
-				var schedule models.Schedule
-				if err := rows.Scan(&schedule.ID, &schedule.RunAt, &schedule.Timezone, &schedule.LocalTime, &schedule.MonthlyDay, (*occurrenceMoves)(&schedule.OccurrenceMoves), &schedule.RepeatType, &schedule.RepeatInterval, &schedule.NextRun); err != nil {
-					rows.Close()
-					return err
-				}
-				overdue = append(overdue, schedule)
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				return err
-			}
-			for _, schedule := range overdue {
-				if _, err := exec.ExecContext(ctx, `UPDATE schedules SET next_run = ?, updated_at = ? WHERE id = ?`, schedule.ComputeNextRun(now), now, schedule.ID); err != nil {
-					return err
-				}
 			}
 			if _, err := exec.ExecContext(ctx, `DELETE FROM schedule_project_pauses WHERE project_id = ?`, projectID); err != nil {
 				return err
@@ -357,6 +344,39 @@ func applyCalendarAction(ctx context.Context, exec sqlExecutor, projectID string
 		return nil
 	}()
 	return inverse, err
+}
+
+// resumeTaskSchedules runs under the same write lock as restoration. Leave
+// disabled schedules, future starts and already consumed one-offs untouched.
+func resumeTaskSchedules(ctx context.Context, exec sqlExecutor, taskID string, now time.Time) error {
+	return resumeSchedules(ctx, exec, "s.task_id = ?", taskID, normalizeScheduleTime(now).UTC())
+}
+
+func resumeSchedules(ctx context.Context, exec sqlExecutor, scope, id string, now time.Time) error {
+	rows, err := exec.QueryContext(ctx, `SELECT s.id, s.run_at, s.timezone, s.local_time, s.monthly_day, s.occurrence_moves, s.repeat_type, s.repeat_interval, s.next_run FROM schedules s JOIN tasks t ON t.id = s.task_id WHERE `+scope+` AND s.enabled = 1 AND s.next_run IS NOT NULL AND s.next_run <= ?`, id, now)
+	if err != nil {
+		return err
+	}
+	var overdue []models.Schedule
+	for rows.Next() {
+		var schedule models.Schedule
+		if err := rows.Scan(&schedule.ID, &schedule.RunAt, &schedule.Timezone, &schedule.LocalTime, &schedule.MonthlyDay, (*occurrenceMoves)(&schedule.OccurrenceMoves), &schedule.RepeatType, &schedule.RepeatInterval, &schedule.NextRun); err != nil {
+			rows.Close()
+			return err
+		}
+		overdue = append(overdue, schedule)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, schedule := range overdue {
+		if _, err := exec.ExecContext(ctx, `UPDATE schedules SET next_run = ?, updated_at = ? WHERE id = ?`, schedule.ComputeNextRun(now), now, schedule.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SuppressedOccurrence is checked before either ordinary or automation dispatch.
@@ -508,9 +528,9 @@ func updateScheduleSkips(ctx context.Context, exec sqlExecutor, updated models.S
 	old := models.Schedule{ID: id}
 	var project string
 	err := exec.QueryRowContext(ctx, `SELECT t.project_id,s.timezone,s.run_at,s.local_time,s.monthly_day,s.repeat_type,s.repeat_interval,s.occurrence_moves
- FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.id=?`, id).Scan(&project, &old.Timezone, &old.RunAt, &old.LocalTime, &old.MonthlyDay, &old.RepeatType, &old.RepeatInterval, (*occurrenceMoves)(&old.OccurrenceMoves))
+ FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.id=? AND `+scheduleAccess(ctx, true), id).Scan(&project, &old.Timezone, &old.RunAt, &old.LocalTime, &old.MonthlyDay, &old.RepeatType, &old.RepeatInterval, (*occurrenceMoves)(&old.OccurrenceMoves))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return persistence.ErrNotFound
 	}
 	if err != nil {
 		return err
@@ -755,7 +775,7 @@ func (r *ScheduleRepo) ClaimCalendarOccurrence(ctx context.Context, schedule mod
    AND NOT EXISTS (SELECT 1 FROM schedule_dispatch_admissions a WHERE a.task_id = schedules.task_id)
    AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.task_id = schedules.task_id AND e.status IN ('running','queued'))
    AND NOT EXISTS (SELECT 1 FROM automation_task_run_reservations a WHERE a.task_id = schedules.task_id)
-   AND EXISTS (SELECT 1 FROM tasks WHERE id = schedules.task_id AND status NOT IN ('running','queued') AND NOT `+taskThreadInputOwnsAdmissionPredicate+`)`,
+   AND EXISTS (SELECT 1 FROM tasks WHERE id = schedules.task_id AND archived_at IS NULL AND trashed_at IS NULL AND status NOT IN ('running','queued') AND NOT `+taskThreadInputOwnsAdmissionPredicate+`)`,
 			normalizeScheduleTime(now), normalizeScheduleNextRun(next), schedule.ID, schedule.TaskID, normalizeScheduleTime(*schedule.NextRun), normalizeScheduleTime(now))
 		if err != nil {
 			return err
@@ -767,6 +787,15 @@ func (r *ScheduleRepo) ClaimCalendarOccurrence(ctx context.Context, schedule mod
 		task, err := getTaskWithExecutor(ctx, exec, `SELECT `+taskSelectColumns+` FROM tasks WHERE id = ?`, schedule.TaskID)
 		if err != nil {
 			return err
+		}
+		if task.SharedWorker() {
+			// Consume this occurrence without creating a run. Capacity is checked
+			// at dispatch so a busy swarm can still queue the occurrence.
+			if err := checkSharedWorker(ctx, exec, task.ID, true); errors.Is(err, errSwarmLeadCancelled) {
+				return nil
+			} else if err != nil {
+				return err
+			}
 		}
 		// Legacy conversation schedules enter the same runnable category atomically
 		// with occurrence bookkeeping and execution reservation.
@@ -788,7 +817,7 @@ func (r *ScheduleRepo) ClaimCalendarOccurrence(ctx context.Context, schedule mod
 			return err
 		}
 		var executionID *string
-		if task.SwarmRole != models.SwarmRoleParent {
+		if !task.LegacySwarmParent() {
 			agent := ""
 			if task.AgentID != nil {
 				agent = *task.AgentID
@@ -879,7 +908,8 @@ func (r *ScheduleRepo) AdvanceSuppressedOccurrence(ctx context.Context, schedule
 }
 
 func (r *ScheduleRepo) ListCalendarAdmissions(ctx context.Context) ([]persistence.ActiveLaneTaskAdmission, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT task_id, COALESCE(execution_id,''), starts_new_context, run_as_user_id FROM schedule_dispatch_admissions`)
+	rows, err := r.db.QueryContext(ctx, `SELECT task_id, COALESCE(execution_id,''), starts_new_context, run_as_user_id FROM schedule_dispatch_admissions a
+    WHERE a.schedule_id IS NULL OR EXISTS (SELECT 1 FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.id=a.schedule_id AND t.archived_at IS NULL AND t.trashed_at IS NULL)`)
 	if err != nil {
 		return nil, err
 	}
@@ -909,7 +939,7 @@ func (r *ScheduleRepo) ListCalendarAdmissions(ctx context.Context) ([]persistenc
 		if err != nil {
 			return nil, err
 		}
-		if task != nil {
+		if task != nil && !task.Hidden() {
 			task.StartsNewContext = ref.clear
 			result = append(result, persistence.ActiveLaneTaskAdmission{Task: *task, ExecutionID: ref.executionID, RunAsUserID: ref.runAsUserID})
 		}

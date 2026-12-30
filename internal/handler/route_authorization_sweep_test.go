@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/service"
 	"github.com/openvibely/openvibely/internal/service/authz"
 	"github.com/stretchr/testify/require"
@@ -36,11 +37,12 @@ func sweepRegisteredRoutes(t *testing.T, role string) {
 	tc, e := organizationTestApp(t, true)
 	tc.handler.SetProjectAccessService(service.NewProjectAccessService(tc.stores.ProjectAccess))
 	tc.handler.SetThreadInputRepo(tc.stores.ThreadInputs)
+	tc.handler.SetAgentSkillRoot(t.TempDir())
 	tc.handler.SetProjectFolderPicker(func(context.Context) (string, bool, error) { return "", true, nil })
 	guarded := authz.NewProjectStore(tc.stores.Projects, &authz.Authorizer{Store: tc.stores.ProjectAccess})
 	tc.handler.projectRepo = guarded
 	tc.handler.projectSvc = service.NewProjectService(guarded)
-	ctx := t.Context()
+	ctx := targetOwnerContext(t)
 	org := tc.handler.organizationSvc
 	token, err := org.Invite(ctx, models.BootstrapUserID, "member")
 	require.NoError(t, err)
@@ -50,7 +52,7 @@ func sweepRegisteredRoutes(t *testing.T, role string) {
 	const marker = "zq-private-marker"
 	project := &models.Project{Name: marker + " project"}
 	require.NoError(t, tc.stores.Projects.Create(ctx, project))
-	policy, err := tc.stores.ProjectAccess.Get(ctx, project.ID)
+	policy, err := tc.stores.ProjectAccess.Get(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), project.ID)
 	require.NoError(t, err)
 	policy.Visibility = "private"
 	require.NoError(t, tc.stores.ProjectAccess.Update(ctx, models.BootstrapUserID, *policy))
@@ -150,6 +152,14 @@ func sweepRegisteredRoutes(t *testing.T, role string) {
 					require.NotContains(t, header, marker)
 				}
 			}
+			// Creation selects the new organization and makes the sweeper its owner.
+			// Restore the original membership before exercising any other route.
+			if route.Path == "/organization/create" {
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				restored := orgRequest(e, http.MethodPost, "/organization/switch", url.Values{"org_id": {models.DefaultOrgID}}, cookie)
+				require.Equal(t, http.StatusOK, restored.Code, restored.Body.String())
+				return
+			}
 			// Read receipts belong to the viewer. The owner must still see an unread alert below.
 			if role == "viewer" && route.Method == http.MethodPost && (route.Path == "/alerts/:id/read" || route.Path == "/alerts/read-all" || route.Path == "/alerts/read-bulk") {
 				require.Equal(t, http.StatusOK, rec.Code)
@@ -157,6 +167,17 @@ func sweepRegisteredRoutes(t *testing.T, role string) {
 				stored, err := tc.alertRepo.GetByIDForProject(viewer, project.ID, alert.ID)
 				require.NoError(t, err)
 				require.True(t, stored.IsRead)
+				return
+			}
+			// Pinning is a personal preference. It must not change the owner's view.
+			if role == "viewer" && route.Method == http.MethodPost && (route.Path == "/tasks/:taskId/pin" || route.Path == "/tasks/:taskId/unpin") {
+				require.Equal(t, http.StatusNoContent, rec.Code)
+				personal, err := tc.stores.Tasks.GetByID(models.WithPrincipal(ctx, sweeper.Principal), task.ID)
+				require.NoError(t, err)
+				require.Equal(t, route.Path == "/tasks/:taskId/pin", personal.Pinned)
+				ownerTask, err := tc.stores.Tasks.GetByID(ctx, task.ID)
+				require.NoError(t, err)
+				require.False(t, ownerTask.Pinned)
 				return
 			}
 			if scoped || role != "" && rec.Code < 300 && !orgLevelRoutes[route.Path] {
@@ -174,7 +195,7 @@ func sweepRegisteredRoutes(t *testing.T, role string) {
 	require.NoError(t, err)
 	require.Equal(t, task.Title, storedTask.Title)
 	require.Equal(t, models.StatusPending, storedTask.Status)
-	require.Equal(t, models.CategoryBacklog, storedTask.Category)
+	require.Equal(t, models.CategoryScheduled, storedTask.Category)
 	storedSchedule, err := tc.stores.Schedules.GetByID(ctx, schedule.ID)
 	require.NoError(t, err)
 	require.NotNil(t, storedSchedule)
@@ -190,11 +211,11 @@ func sweepRegisteredRoutes(t *testing.T, role string) {
 	storedProject, err := tc.stores.Projects.GetByID(ctx, project.ID)
 	require.NoError(t, err)
 	require.Equal(t, project.Name, storedProject.Name)
-	storedPolicy, err := tc.stores.ProjectAccess.Get(ctx, project.ID)
+	storedPolicy, err := tc.stores.ProjectAccess.Get(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), project.ID)
 	require.NoError(t, err)
 	require.Equal(t, "private", storedPolicy.Visibility)
 	require.Equal(t, models.BootstrapUserID, storedPolicy.OwnerUserID)
-	owner := models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID})
+	owner := models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	alerts, err := tc.alertRepo.ListByProject(owner, project.ID, 10)
 	require.NoError(t, err)
 	require.Len(t, alerts, 1)

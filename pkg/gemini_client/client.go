@@ -105,6 +105,8 @@ type Options struct {
 	// OnReplayChanged saves the exchange snapshot and the first changed index.
 	OnReplayChanged        func(context.Context, []Content, int) error
 	OnToolBoundarySteering func(context.Context) (string, error)
+	Mailbox                llmcontracts.MailboxInput
+	OnResponseBoundary     func()
 	OnText                 func(string)
 	OnToolUse              func(name string, input json.RawMessage)
 	OnToolResult           func(name, output string, isError bool)
@@ -208,6 +210,19 @@ func (c *Client) Send(ctx context.Context, prompt string, opts *Options) (*Respo
 		contents = executionenv.Ensure(contents, opts.WorkDir, readContent, makeUserText)
 	}
 
+	appendMail := func(batch []llmcontracts.AgentMessage) {
+		for _, m := range batch {
+			msg := TextContent("user", m.Text)
+			contents = append(contents, msg)
+			exchange.Append(msg)
+		}
+	}
+	appendMail(llmcontracts.UnreplayedMail(history, opts.Mailbox.Initial, func(c Content) string {
+		if c.Role != "user" {
+			return ""
+		}
+		return contentText(c)
+	}))
 	saveReplay := func(saveCtx context.Context) error {
 		if opts.OnReplayChanged == nil {
 			return nil
@@ -292,6 +307,19 @@ func (c *Client) Send(ctx context.Context, prompt string, opts *Options) (*Respo
 
 		calls := turnResult.calls()
 		if len(calls) == 0 {
+			if turnResult.finishReason == "STOP" || turnResult.finishReason == "" {
+				more, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail)
+				if err != nil {
+					return result, err
+				}
+				if more {
+					allText.Reset()
+					if opts.OnResponseBoundary != nil {
+						opts.OnResponseBoundary()
+					}
+					continue
+				}
+			}
 			if note := earlyStopNote(turnResult.finishReason); note != "" {
 				allText.WriteString(note)
 				if opts.OnText != nil {
@@ -387,6 +415,9 @@ func (c *Client) Send(ctx context.Context, prompt string, opts *Options) (*Respo
 				contents = append(contents, msg)
 				exchange.Append(msg)
 			}
+		}
+		if _, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail); err != nil {
+			return result, err
 		}
 	}
 	result.Text = allText.String()

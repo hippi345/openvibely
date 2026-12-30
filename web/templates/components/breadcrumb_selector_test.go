@@ -61,7 +61,7 @@ func TestBreadcrumbSelectorRendersAccessibleBoundedDialog(t *testing.T) {
 	for _, want := range []string{
 		`data-breadcrumb-selector`, `aria-expanded="false"`, `aria-haspopup="dialog"`,
 		`role="dialog"`, `aria-modal="true"`, `aria-label="Select Task"`, `Search Tasks`, `type="text"`,
-		`hx-trigger="input changed delay:200ms, search"`, `hx-sync="this:replace"`,
+		`hx-trigger="input delay:200ms, search"`, `hx-sync="this:replace"`,
 		`hx-include="closest [data-breadcrumb-selector]"`, `name="tab" value="changes"`,
 		`name="from" value="schedule" data-breadcrumb-selector-origin`, `max-w-[calc(100vw-1rem)]`, `overflow-hidden`, `data-breadcrumb-selector-status`,
 		`data-searchable-selector-search-shell`, `class="ov-menu-search"`,
@@ -101,7 +101,19 @@ func TestBrowserFunctional_BreadcrumbSelectorKeyboardFocusAndContainmentInChrome
 	    if(!dialog.open || button.getAttribute('aria-expanded')!=='true' || document.activeElement!==input) throw new Error('keyboard open or search focus failed');
 	    await waitFor(function(){ return document.querySelectorAll('[data-breadcrumb-selector-option]').length===2; });
 	    input.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
-	    if(!document.activeElement.matches('[data-breadcrumb-selector-option]')) throw new Error('ArrowDown did not focus an option');
+	    const previous=document.activeElement;
+	    if(previous.dataset.searchableSelectorId!=='two') throw new Error('ArrowDown did not advance past the selected row');
+	    window.dispatchEvent(new Event('openvibely-project-catalog-updated'));
+	    if(!dialog.open || document.activeElement!==previous) throw new Error('unchanged catalog interrupted the picker');
+	    htmx.trigger(input,'search');
+	    await waitFor(()=>!previous.isConnected);
+	    if(document.activeElement.dataset.searchableSelectorId!=='two' || !document.activeElement.hasAttribute('data-selector-active')) throw new Error('server refresh lost keyboard focus or highlight');
+	    // Hovering another result must not redirect keyboard activation.
+	    dialog.querySelector('[data-searchable-selector-id="one"]').dispatchEvent(new PointerEvent('pointermove',{bubbles:true}));
+	    let clicked;
+	    dialog.addEventListener('click', e=>{clicked=e.target.dataset.searchableSelectorId;e.preventDefault();e.stopPropagation();},{once:true});
+	    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+	    if(clicked!=='two') throw new Error('Enter did not activate the focused row');
 	    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
 		    if(dialog.open || document.activeElement!==button || button.getAttribute('aria-expanded')!=='false') throw new Error('Escape did not close and restore focus');
 		    var clickX=button.getBoundingClientRect().left+24;
@@ -148,7 +160,7 @@ func TestBrowserFunctional_BreadcrumbSelectorKeyboardFocusAndContainmentInChrome
 func TestBrowserFunctional_BreadcrumbSelectorKeepsOpenResultsStableOnTaskSSEInChrome(t *testing.T) {
 	chrome := testChromePath(t)
 	var selector bytes.Buffer
-	if err := BreadcrumbSelector(models.BreadcrumbSelector{ID: "live-selector", Kind: "Task", CurrentID: "one", CurrentName: "Current", SearchURL: "/results"}).Render(context.Background(), &selector); err != nil {
+	if err := BreadcrumbSelector(models.BreadcrumbSelector{ID: "live-selector", Kind: "Task", CreateURL: "/tasks/new", CreateLabel: "Create New Task", CurrentID: "one", CurrentName: "Current", SearchURL: "/results"}).Render(context.Background(), &selector); err != nil {
 		t.Fatal(err)
 	}
 	renderResults := func(name string) string {
@@ -192,14 +204,42 @@ func TestBrowserFunctional_BreadcrumbSelectorKeepsOpenResultsStableOnTaskSSEInCh
 	    await new Promise(function(resolve){ setTimeout(resolve,300); });
 	    if(document.activeElement!==hovered || replacements) throw new Error('task event disturbed keyboard selection');
 	    observer.disconnect();
-	    window.openVibelySearchableSelector.close(document.querySelector('[data-breadcrumb-selector]'), true);
-	    button.click();
-	    await waitFor(function(){ return dialog.open && results.textContent.indexOf('After SSE') !== -1; });
 	    var input=document.querySelector('[data-breadcrumb-selector-search]');
-	    var beforeSearch=results.firstElementChild;
+	    var destination='';
+	    window.openVibelyNavigate=url=>{ destination=url; };
+	    input.focus();
 	    input.value='Other';
 	    input.dispatchEvent(new Event('input', {bubbles:true}));
+	    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
+	    if(dialog.open || destination!=='/tasks/two') throw new Error('Enter did not select preview before the server response');
+	    input.value='';
+	    button.click();
+	    await waitFor(function(){ return dialog.open && results.textContent.indexOf('After SSE') !== -1; });
+	    var beforeSearch=results.firstElementChild;
+	    function filter(q) {
+	      input.value=q;
+	      input.dispatchEvent(new Event('input', {bubbles:true}));
+	      return Array.from(results.querySelectorAll('[data-breadcrumb-selector-option]'), row=>row.dataset.searchableSelectorId).join(',');
+	    }
+	    results.querySelector('[href="/tasks/two"]').dispatchEvent(new PointerEvent('pointermove', {bubbles:true, pointerType:'mouse'}));
+	    filter('SSE');
+	    filter('');
+	    var active=results.querySelectorAll('[data-selector-active]');
+	    if(active.length!==1 || active[0].dataset.searchableSelectorId!=='one') throw new Error('clearing search left a stale highlight');
+	    if(filter('other')!=='two' || !results.querySelector('[data-selector-active][href="/tasks/two"]')) throw new Error('matching option unavailable before debounce');
+	    if(filter('')!=='one,two' || !results.querySelector('[aria-current="true"]')) throw new Error('clear did not restore order');
+	    if(filter('nobody')!=='') throw new Error('unmatched task is still selectable');
+	    destination='';
+	    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
+	    if(!dialog.open || destination) throw new Error('Enter activated an action with no matches: '+destination);
+	    if(filter('SSE')!=='one') throw new Error('current task missing');
+	    if(filter('_')!=='one,two') throw new Error('unsupported query narrowed locally');
+	    input.value='Other';
+	    input.dispatchEvent(new Event('input', {bubbles:true}));
+	    results.querySelector('[href="/tasks/two"]').focus();
 	    await waitFor(function(){ return results.firstElementChild!==beforeSearch; });
+	    if(results.querySelector('[data-breadcrumb-selector-option]') || !results.querySelector('[data-breadcrumb-selector-empty]')) throw new Error('stale task remained after server removal');
+	    if(document.activeElement!==input || input.value!=='Other') throw new Error('removed result did not return focus to the current query');
 	    document.body.setAttribute('data-test-result','pass');
 	  })().catch(function(error){ var message=String(error.stack||error); document.body.setAttribute('data-test-result','fail'); document.body.setAttribute('data-test-error',message); document.body.appendChild(document.createTextNode(' BREADCRUMB_SSE_TEST_ERROR: '+message)); });
 	});
@@ -217,7 +257,9 @@ func TestBrowserFunctional_BreadcrumbSelectorKeepsOpenResultsStableOnTaskSSEInCh
 			w.Header().Set("Content-Type", "text/javascript")
 			_, _ = w.Write(htmx2011)
 		case "/results":
-			if resultRequests.Add(1) == 1 {
+			if r.URL.Query().Get("search") == "Other" {
+				_ = BreadcrumbSelectorResults("Task", "one", nil, false, true, "project-1").Render(r.Context(), w)
+			} else if resultRequests.Add(1) == 1 {
 				_, _ = fmt.Fprint(w, beforeResults)
 			} else {
 				_, _ = fmt.Fprint(w, afterResults)
@@ -449,6 +491,27 @@ func TestBreadcrumbSelectorResultsMarksCurrentAndUsesAuthoritativeURLs(t *testin
 	for _, forbidden := range []string{`text-warning`, `break-words`} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("breadcrumb selector results should not contain %q", forbidden)
+		}
+	}
+}
+
+func TestBreadcrumbPreviewOnlyForCompleteTaskLists(t *testing.T) {
+	for _, tc := range []struct {
+		kind, project         string
+		more, active, preview bool
+	}{
+		{"Task", "p", false, false, true},
+		{"Task", "p", true, false, false},
+		{"Task", "p", false, true, false},
+		{"Task", models.AllProjectsID, false, false, false},
+		{"Automation", "p", false, false, false},
+	} {
+		var out bytes.Buffer
+		if err := BreadcrumbSelectorResults(tc.kind, "", []models.BreadcrumbSelectorItem{{ID: "1", Name: "one"}}, tc.more, tc.active, tc.project).Render(context.Background(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "data-complete-task-list") != tc.preview {
+			t.Errorf("unexpected preview marker for %+v", tc)
 		}
 	}
 }

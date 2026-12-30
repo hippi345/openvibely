@@ -97,7 +97,8 @@ func TestBrowserFunctional_ImportedThemeStylesTitlebarMenusAndSchedulePickers(t 
 	}))
 	defer server.Close()
 
-	runComposerFocusCDP(t, chrome, server.URL, "imported-theme-chrome", func(browser *composerFocusCDP) {
+	// Native colors and focus styling differ in incognito windows.
+	runDedicatedComposerFocusCDP(t, chrome, server.URL, "imported-theme-chrome", func(browser *composerFocusCDP) {
 		browser.waitFor("theme runtime", `String(!!(window.openVibelyThemes && window.openVibelyThemes.apply))`, "true")
 		browser.waitFor("page body ready", `String(document.readyState !== 'loading' && !!document.getElementById('fixture-hover-card') && !!document.getElementById('desktop-project-titlebar'))`, "true")
 		// Set layout preferences explicitly so theme assertions do not depend on app defaults.
@@ -141,8 +142,9 @@ func TestBrowserFunctional_ImportedThemeStylesTitlebarMenusAndSchedulePickers(t 
 		browser.waitFor("transparent rail restored", `window.computed('#sidebar', 'backgroundColor')`, "rgba(0, 0, 0, 0)")
 		browser.evaluate(`window.openVibelyThemes.apply('vscode-kimbie-dark');'ok'`)
 
-		browser.evaluate(`document.querySelector('#fixture-search [data-kanban-search]').dataset.open = 'true';'ok'`)
 		for _, themeID := range []string{"vscode-dark-2026", "vscode-light-2026", "github-light", "catppuccin-mocha"} {
+			// Blurring the empty search after each theme closes it.
+			browser.evaluate(`document.querySelector('#fixture-search [data-kanban-search]').dataset.open = 'true';'ok'`)
 			browser.evaluate(`window.openVibelyThemes.apply('` + themeID + `');'ok'`)
 			for _, property := range []string{"backgroundColor", "borderTopColor", "borderTopWidth", "borderRadius", "boxShadow"} {
 				browser.waitFor(themeID+" search matches card search "+property, `String(window.computed('#fixture-search .kanban-search', '`+property+`') === getComputedStyle(document.querySelector('[data-card-search="themes"]').parentElement)['`+property+`'])`, "true")

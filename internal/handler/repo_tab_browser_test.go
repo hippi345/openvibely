@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +30,7 @@ func TestOneCopyRepoUsesOneTabInChrome(t *testing.T) {
 	other := createProject(t, h, "Other")
 	tab := models.SharedProjectID("github.com/acme/foo")
 	// An old pin saved under the copy's own ID opens the repository's tab.
-	require.NoError(t, h.settingsRepo.Set(context.Background(), uiPreferencePinnedProjectIDsKey, `["`+foo.ID+`","`+other.ID+`"]`))
+	require.NoError(t, h.settingsRepo.Set(preferenceOwnerContext(t), uiPreferencePinnedProjectIDsKey, `["`+foo.ID+`","`+other.ID+`"]`))
 
 	runner := `<script>
  (async function(){
@@ -115,7 +114,7 @@ func TestOpenPageFollowsRemoteServerInChrome(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, serversRequest(http.MethodPost, "/servers", url.Values{"name": {"Box"}, "url": {box.URL}, "username": {"alice"}, "password": {"secret"}}))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	ctx := context.Background()
+	ctx := preferenceOwnerContext(t)
 	require.Eventually(t, func() bool { return len(h.sharedProjects(ctx, h.remoteServerGroups(ctx))) == 1 }, 5*time.Second, 50*time.Millisecond)
 	tab := models.SharedProjectID("github.com/acme/foo")
 	bar := remoteid.ID(savedServerID(t, h), boxOnly.ID)
@@ -216,9 +215,9 @@ func TestRemoteTextLinksGetServerOnClickInChrome(t *testing.T) {
  document.body.appendChild(box);
  box.addEventListener('click',e=>e.preventDefault());
  for (const id of ['r1','r2','l1']) document.getElementById(id).click();
- assert(document.getElementById('r1').getAttribute('href')==='/tasks/` + remote + `?project_id=` + remote + `#out','remote link: '+document.getElementById('r1').getAttribute('href'));
+ assert(document.getElementById('r1').getAttribute('href')==='/tasks/` + remote + `?project_id=` + remote + `&ov_org=default#out','remote link: '+document.getElementById('r1').getAttribute('href'));
  assert(document.getElementById('r2').getAttribute('href')==='https://example.com/tasks/` + hex + `','external link changed');
- assert(document.getElementById('l1').getAttribute('href')==='/tasks/` + hex + `','local link changed');
+ assert(document.getElementById('l1').href===location.origin+'/tasks/` + hex + `?ov_org=default','local link changed');
  await fetch('/browser-result',{method:'POST',body:'pass'});
  }catch(e){await fetch('/browser-result',{method:'POST',body:String(e.stack||e)})}
  })();</script>`

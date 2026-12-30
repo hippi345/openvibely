@@ -12,6 +12,7 @@ import (
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 func TestExecutionRepo_ListByTaskExecutionWindowUsesTaskStartedIndex(t *testing.T) {
@@ -46,7 +47,7 @@ func TestExecutionRepo_ListByTaskChronologicalPage(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	task := &models.Task{ProjectID: "default", Title: "Thread Page Test", Category: models.CategoryBacklog, Status: models.StatusCompleted, Prompt: "original"}
 	if err := taskRepo.Create(ctx, task); err != nil {
 		t.Fatalf("create task: %v", err)
@@ -98,7 +99,7 @@ func TestExecutionRepo_GetTaskExecutionMetrics(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	task := &models.Task{ProjectID: "default", Title: "Metrics Test", Category: models.CategoryActive, Status: models.StatusCompleted, Prompt: "test"}
 	if err := taskRepo.Create(ctx, task); err != nil {
 		t.Fatalf("create task: %v", err)
@@ -182,16 +183,13 @@ func TestExecutionRepo_CreateAndComplete(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
-	// Create a task
 	task := &models.Task{ProjectID: "default", Title: "Exec Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	taskRepo.Create(ctx, task)
 
-	// Get default agent
 	agent, _ := agentRepo.GetDefault(ctx)
 
-	// Create execution
 	exec := &models.Execution{
 		TaskID:        task.ID,
 		AgentConfigID: agent.ID,
@@ -205,7 +203,6 @@ func TestExecutionRepo_CreateAndComplete(t *testing.T) {
 		t.Fatal("expected ID to be set")
 	}
 
-	// Complete execution
 	if err := execRepo.Complete(ctx, exec.ID, models.ExecCompleted, "output text", "", 100, 500); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -213,7 +210,6 @@ func TestExecutionRepo_CreateAndComplete(t *testing.T) {
 		t.Fatalf("ReplaceReasoningReplay: %v", err)
 	}
 
-	// Verify
 	got, err := execRepo.GetByID(ctx, exec.ID)
 	if err != nil {
 		t.Fatalf("GetByID: %v", err)
@@ -240,7 +236,7 @@ func TestExecutionRepo_ReplaceReasoningReplay(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Replay Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	if err := taskRepo.Create(ctx, task); err != nil {
@@ -298,7 +294,7 @@ func TestExecutionRepo_CompleteFailed(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Fail Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	taskRepo.Create(ctx, task)
@@ -328,7 +324,7 @@ func TestExecutionRepo_CompleteFailedPreservesStreamedOutput(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Fail Preserve Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test prompt"}
 	taskRepo.Create(ctx, task)
@@ -346,7 +342,6 @@ func TestExecutionRepo_CompleteFailedPreservesStreamedOutput(t *testing.T) {
 	// Simulate streaming writer writing partial output during execution
 	execRepo.FinalizeOutput(ctx, exec.ID, streamed)
 
-	// Verify output was written
 	before, _ := execRepo.GetByID(ctx, exec.ID)
 	if before.Output == "" {
 		t.Fatal("expected output to be set before Complete")
@@ -375,7 +370,7 @@ func TestExecutionRepo_CompleteNonFailedPreservesOutput(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Preserve Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	taskRepo.Create(ctx, task)
@@ -409,13 +404,12 @@ func TestExecutionRepo_ListByTask(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "List Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	taskRepo.Create(ctx, task)
 	agent, _ := agentRepo.GetDefault(ctx)
 
-	// Create two executions
 	var executionIDs []string
 	for i := 0; i < 2; i++ {
 		exec := &models.Execution{TaskID: task.ID, AgentConfigID: agent.ID, Status: models.ExecRunning, PromptSent: "test"}
@@ -453,11 +447,10 @@ func TestExecutionRepo_ListChatHistory(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	agent, _ := agentRepo.GetDefault(ctx)
 
-	// Create chat tasks and executions
 	chatMessages := []struct {
 		prompt string
 		output string
@@ -504,7 +497,6 @@ func TestExecutionRepo_ListChatHistory(t *testing.T) {
 	}
 	execRepo.Create(ctx, regularExec)
 
-	// Test ListChatHistory
 	history, err := execRepo.ListChatHistory(ctx, "default", 50)
 	if err != nil {
 		t.Fatalf("ListChatHistory: %v", err)
@@ -526,12 +518,10 @@ func TestExecutionRepo_ListChatHistory(t *testing.T) {
 		t.Errorf("expected third message to be 'What's the weather?', got %q", history[2].PromptSent)
 	}
 
-	// Verify outputs
 	if history[0].Output != "Hi there!" {
 		t.Errorf("expected first output to be 'Hi there!', got %q", history[0].Output)
 	}
 
-	// Test limit parameter
 	limitedHistory, err := execRepo.ListChatHistory(ctx, "default", 2)
 	if err != nil {
 		t.Fatalf("ListChatHistory with limit: %v", err)
@@ -546,13 +536,12 @@ func TestExecutionRepo_IsFollowup(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Followup Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "original prompt"}
 	taskRepo.Create(ctx, task)
 	agent, _ := agentRepo.GetDefault(ctx)
 
-	// Create a regular execution (not a followup)
 	regularExec := &models.Execution{
 		TaskID:        task.ID,
 		AgentConfigID: agent.ID,
@@ -564,7 +553,6 @@ func TestExecutionRepo_IsFollowup(t *testing.T) {
 		t.Fatalf("Create regular exec: %v", err)
 	}
 
-	// Create a followup execution
 	followupExec := &models.Execution{
 		TaskID:        task.ID,
 		AgentConfigID: agent.ID,
@@ -576,7 +564,6 @@ func TestExecutionRepo_IsFollowup(t *testing.T) {
 		t.Fatalf("Create followup exec: %v", err)
 	}
 
-	// Verify regular execution
 	got, err := execRepo.GetByID(ctx, regularExec.ID)
 	if err != nil {
 		t.Fatalf("GetByID regular: %v", err)
@@ -585,7 +572,6 @@ func TestExecutionRepo_IsFollowup(t *testing.T) {
 		t.Error("expected regular execution to have IsFollowup=false")
 	}
 
-	// Verify followup execution
 	got, err = execRepo.GetByID(ctx, followupExec.ID)
 	if err != nil {
 		t.Fatalf("GetByID followup: %v", err)
@@ -619,13 +605,12 @@ func TestExecutionRepo_ListByTaskChronological(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Chrono Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	taskRepo.Create(ctx, task)
 	agent, _ := agentRepo.GetDefault(ctx)
 
-	// Create executions in order
 	prompts := []string{"first", "second", "third"}
 	for _, p := range prompts {
 		exec := &models.Execution{
@@ -656,7 +641,6 @@ func TestExecutionRepo_ListByTaskChronological(t *testing.T) {
 		t.Errorf("expected third execution to be 'third', got %q", execs[2].PromptSent)
 	}
 
-	// Verify chronological order: first should come before third
 	if execs[0].StartedAt.After(execs[2].StartedAt) {
 		t.Error("expected chronological order: first execution should not be after third")
 	}
@@ -667,7 +651,7 @@ func TestExecutionRepo_ListByTaskChronological_FollowupOrder(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Followup Order Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "original prompt"}
 	taskRepo.Create(ctx, task)
@@ -705,7 +689,6 @@ func TestExecutionRepo_ListByTaskChronological_FollowupOrder(t *testing.T) {
 	execRepo.Create(ctx, exec3)
 	execRepo.Complete(ctx, exec3.ID, models.ExecCompleted, "followup 2 output", "", 50, 200)
 
-	// ListByTaskChronological should return in creation order
 	execs, err := execRepo.ListByTaskChronological(ctx, task.ID)
 	if err != nil {
 		t.Fatalf("ListByTaskChronological: %v", err)
@@ -743,7 +726,7 @@ func TestExecutionRepo_DiffOutput(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Diff Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	taskRepo.Create(ctx, task)
@@ -759,18 +742,15 @@ func TestExecutionRepo_DiffOutput(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	// Complete the execution
 	if err := execRepo.Complete(ctx, exec.ID, models.ExecCompleted, "output text", "", 100, 500); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
 
-	// Update diff output
 	diffData := "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,3 +1,4 @@\n package main\n+import \"fmt\"\n func main() {\n }\n"
 	if err := execRepo.UpdateDiffOutput(ctx, exec.ID, diffData); err != nil {
 		t.Fatalf("UpdateDiffOutput: %v", err)
 	}
 
-	// Verify via GetByID
 	got, err := execRepo.GetByID(ctx, exec.ID)
 	if err != nil {
 		t.Fatalf("GetByID: %v", err)
@@ -803,7 +783,6 @@ func TestExecutionRepo_DiffOutput(t *testing.T) {
 		t.Errorf("ListByTaskChronological: expected DiffOutput to be empty (light query), got %q", chronoExecs[0].DiffOutput)
 	}
 
-	// Verify the targeted diff lookup returns the stored diff.
 	latestDiff, err := execRepo.GetLatestNonEmptyDiffOutput(ctx, task.ID)
 	if err != nil {
 		t.Fatalf("GetLatestNonEmptyDiffOutput: %v", err)
@@ -829,7 +808,7 @@ func TestExecutionRepo_ListByTaskIDs(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	agent, _ := agentRepo.GetDefault(ctx)
 
@@ -838,7 +817,6 @@ func TestExecutionRepo_ListByTaskIDs(t *testing.T) {
 	taskRepo.Create(ctx, task1)
 	taskRepo.Create(ctx, task2)
 
-	// Create executions: 2 for task1, 1 for task2
 	for i := 0; i < 2; i++ {
 		exec := &models.Execution{TaskID: task1.ID, AgentConfigID: agent.ID, Status: models.ExecCompleted, PromptSent: "prompt"}
 		execRepo.Create(ctx, exec)
@@ -846,7 +824,6 @@ func TestExecutionRepo_ListByTaskIDs(t *testing.T) {
 	exec3 := &models.Execution{TaskID: task2.ID, AgentConfigID: agent.ID, Status: models.ExecCompleted, PromptSent: "prompt"}
 	execRepo.Create(ctx, exec3)
 
-	// Batch load
 	result, err := execRepo.ListByTaskIDs(ctx, []string{task1.ID, task2.ID})
 	if err != nil {
 		t.Fatalf("ListByTaskIDs: %v", err)
@@ -869,7 +846,6 @@ func TestExecutionRepo_ListByTaskIDs(t *testing.T) {
 		t.Errorf("expected 0 executions for task3, got %d", len(result2[task3.ID]))
 	}
 
-	// Empty input
 	result3, err := execRepo.ListByTaskIDs(ctx, []string{})
 	if err != nil {
 		t.Fatalf("ListByTaskIDs empty: %v", err)
@@ -884,7 +860,7 @@ func TestExecutionRepo_MultiTurnOrderingWithReRuns(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{ProjectID: "default", Title: "Multi-turn Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "original task prompt"}
 	taskRepo.Create(ctx, task)
@@ -917,7 +893,6 @@ func TestExecutionRepo_MultiTurnOrderingWithReRuns(t *testing.T) {
 		execRepo.Complete(ctx, exec.ID, models.ExecCompleted, "output "+exec.ID, "", 50, 100)
 	}
 
-	// ListByTaskChronological must return in creation order (ASC)
 	execs, err := execRepo.ListByTaskChronological(ctx, task.ID)
 	if err != nil {
 		t.Fatalf("ListByTaskChronological: %v", err)
@@ -926,7 +901,6 @@ func TestExecutionRepo_MultiTurnOrderingWithReRuns(t *testing.T) {
 		t.Fatalf("expected 4 executions, got %d", len(execs))
 	}
 
-	// Verify order matches creation order
 	for i, exec := range execs {
 		if exec.ID != execIDs[i] {
 			t.Errorf("execution %d: expected ID %s, got %s", i, execIDs[i], exec.ID)
@@ -956,7 +930,7 @@ func TestExecutionRepo_MultiTurnOrderingWithReRuns(t *testing.T) {
 func TestExecutionRepo_CompleteSuccessIfNoPendingSteeringReportsTerminalState(t *testing.T) {
 	db, writer, _ := testutil.NewFileBackedSplitStatementCountingTestDB(t)
 	t.Cleanup(RegisterDedicatedWriter(db, writer))
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
@@ -1009,7 +983,7 @@ func TestExecutionRepo_CompleteSuccessIfNoPendingSteeringReportsTerminalState(t 
 
 func TestExecutionRepo_CancelActiveByTaskCancelsRunningAndQueuedOnly(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
 
@@ -1068,7 +1042,7 @@ func TestExecutionRepo_CancelActiveByTaskCancelsRunningAndQueuedOnly(t *testing.
 
 func TestExecutionRepo_CancelActiveByTaskCutoffPreservesFollowupAdmittedAfterStop(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
 	task := &models.Task{ProjectID: "default", Title: "Stop then follow up", Category: models.CategoryActive, Status: models.StatusQueued, Prompt: "initial"}
@@ -1124,7 +1098,7 @@ func TestExecutionRepo_ChatHistoryWindowReturnsLatestChronologicalAndBeforeCurso
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	agent, _ := agentRepo.GetDefault(ctx)
 
 	created := make([]models.Execution, 0, 5)
@@ -1162,7 +1136,7 @@ func TestExecutionRepo_TaskExecutionWindowReturnsLatestChronologicalAndBeforeCur
 	taskRepo := NewTaskRepo(db, nil)
 	agentRepo := NewLLMConfigRepo(db)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	agent, _ := agentRepo.GetDefault(ctx)
 
 	task := &models.Task{ProjectID: "default", Title: "Thread Task", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "prompt"}
@@ -1199,7 +1173,7 @@ func TestExecutionRepo_TaskExecutionWindowUsesRowIDForEqualStartTimes(t *testing
 	db := testutil.NewTestDB(t)
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	task := &models.Task{ProjectID: "default", Title: "Equal Start Time Task", Category: models.CategoryActive, Status: models.StatusCompleted, Prompt: "prompt"}
 	if err := taskRepo.Create(ctx, task); err != nil {
 		t.Fatalf("create task: %v", err)
@@ -1277,7 +1251,7 @@ func promptsOf(execs []models.Execution) []string {
 
 func TestExecutionRepo_CancelActiveByTaskReturnedIDsMatchHistory(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
 	projectRepo := NewProjectRepo(db)
@@ -1322,7 +1296,7 @@ func TestExecutionRepo_CancelActiveByTaskReturnedIDsMatchHistory(t *testing.T) {
 
 func TestExecutionRepo_StreamOutputItemsRemainVisibleAfterCompletion(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
 	task := &models.Task{ProjectID: "default", Title: "Stream chunks", Prompt: "prompt", Status: models.StatusPending, Category: models.CategoryActive}
@@ -1416,7 +1390,7 @@ func TestExecutionRepo_LiveSnapshotOrderMatchesHistory(t *testing.T) {
 	for _, category := range []models.TaskCategory{models.CategoryActive, models.CategoryChat} {
 		t.Run(string(category), func(t *testing.T) {
 			db := testutil.NewTestDB(t)
-			ctx := t.Context()
+			ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
 			task := &models.Task{ProjectID: "default", Title: "Same-second runs", Category: category, Status: models.StatusRunning}
 			if err := NewTaskRepo(db, nil).Create(ctx, task); err != nil {
 				t.Fatal(err)
@@ -1477,4 +1451,62 @@ func seedExecutionDisplay(tb testing.TB, db sqlExecutor, id, output string) {
 	if err := replaceDisplayOutput(context.Background(), db, id, output); err != nil {
 		tb.Fatalf("seed display for %s: %v", id, err)
 	}
+}
+
+func TestCancelQueuedOrdinaryRequiresTaskEdit(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
+	task := createThreadInputTask(t, ctx, db, "default")
+	repo := NewExecutionRepo(db)
+	run := &models.Execution{TaskID: task.ID, Status: models.ExecQueued}
+	require.NoError(t, repo.Create(ctx, run))
+	_, err := db.Exec(`INSERT INTO organizations VALUES('second','Second');
+ INSERT INTO users(id,username) VALUES('member','member');
+ INSERT INTO org_memberships VALUES('default','member','member');
+ INSERT INTO project_members VALUES('default','member','editor')`)
+	require.NoError(t, err)
+	member := models.WithPrincipal(t.Context(), models.Principal{UserID: "member", OrgID: models.DefaultOrgID})
+	_, err = db.Exec(`UPDATE project_members SET role='viewer' WHERE user_id='member'`)
+	require.NoError(t, err)
+	for _, denied := range []context.Context{t.Context(), persistence.WithMaintenanceOrg(t.Context(), "second"), member} {
+		ids, err := repo.CancelQueuedOrdinaryByTaskReturningIDs(denied, task.ID, "forbidden")
+		require.ErrorIs(t, err, persistence.ErrProjectDenied)
+		require.Empty(t, ids)
+	}
+	saved, err := repo.GetByID(ctx, run.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.ExecQueued, saved.Status)
+	require.Empty(t, saved.ErrorMessage)
+	require.Nil(t, saved.CompletedAt)
+	_, err = db.Exec(`UPDATE project_members SET role='editor' WHERE user_id='member'`)
+	require.NoError(t, err)
+	ids, err := repo.CancelQueuedOrdinaryByTaskReturningIDs(member, task.ID, "stop")
+	require.NoError(t, err)
+	require.Equal(t, []string{run.ID}, ids)
+}
+
+func TestLatestSavedDiffRequiresTaskReadAccess(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	repo := NewExecutionRepo(db)
+	ctx := t.Context()
+	_, err := db.Exec(`INSERT INTO users(id,username) VALUES('viewer','viewer');
+		INSERT INTO org_memberships VALUES('default','viewer','member');
+		INSERT INTO project_members VALUES('default','viewer','viewer');
+		INSERT INTO tasks(id,project_id,title) VALUES('t','default','Private changes');
+		INSERT INTO executions(id,task_id,prompt_sent,diff_output) VALUES('run','t','test','saved diff')`)
+	require.NoError(t, err)
+	check := func(c context.Context, want string) {
+		t.Helper()
+		got, err := repo.GetLatestNonEmptyDiffOutput(c, "t")
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	check(ctx, "")
+	check(persistence.WithMaintenanceOrg(ctx, "other"), "")
+	check(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), "saved diff")
+	viewer := models.WithPrincipal(ctx, models.Principal{UserID: "viewer", OrgID: models.DefaultOrgID})
+	check(viewer, "saved diff")
+	_, err = db.Exec(`DELETE FROM project_members WHERE user_id='viewer'`)
+	require.NoError(t, err)
+	check(viewer, "")
 }

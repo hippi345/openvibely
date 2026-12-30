@@ -1,14 +1,19 @@
 package channel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
 
 var ErrInvalidPolicy = errors.New("invalid channel permission change or unverified member")
 var ErrReview = errors.New("channel action requires review in Alerts")
+
+// ErrEmailSenderDenied is a definitive policy decision, never a lookup or verification failure.
+var ErrEmailSenderDenied = fmt.Errorf("email sender denied: %w", ErrUnavailable)
 
 type Member struct {
 	ID    string `json:"id"`
@@ -17,6 +22,7 @@ type Member struct {
 
 // nil Members inherits. A non-nil empty slice is an explicit denial in list mode.
 type Rule struct {
+	RunAs   string   `json:"run_as,omitempty"` // Inherited together with Allow all.
 	Mode    string   `json:"mode"`
 	Members []Member `json:"members"`
 }
@@ -29,9 +35,10 @@ type Field struct {
 }
 type Effective struct {
 	Rule
-	InheritsMode bool `json:"inherits_mode"`
-	InheritsList bool `json:"inherits_list"`
-	Count        int  `json:"count"`
+	InheritsMode  bool     `json:"inherits_mode"`
+	InheritsList  bool     `json:"inherits_list"`
+	Count         int      `json:"count"`
+	UnverifiedIDs []string `json:"unverified_ids,omitempty"`
 }
 type AccountPolicy struct {
 	ID         string               `json:"id"`
@@ -48,6 +55,8 @@ type FilterCounts struct {
 	CustomList int            `json:"custom_list"`
 }
 type Snapshot struct {
+	DirectMembers   bool                    `json:"direct_members,omitempty"`
+	RequireRunAs    bool                    `json:"require_run_as,omitempty"`
 	CanEditDefaults bool                    `json:"can_edit_defaults"`
 	Operations      []Capability            `json:"operations"`
 	Filters         map[string]FilterCounts `json:"filters"`
@@ -64,6 +73,7 @@ type Snapshot struct {
 	Changed         []string                `json:"changed_ids"`
 }
 type Edit struct {
+	RunAs   string   `json:"run_as,omitempty"`
 	IDs     []string `json:"ids"`
 	Field   string   `json:"field"`
 	Op      string   `json:"op"`
@@ -111,13 +121,17 @@ func Fields(provider string) map[string]Field {
 				f["inbound.endpoint"] = Field{Modes: []string{"off", "enabled"}}
 				continue
 			}
+			if provider == "email" {
+				f["inbound.sender"] = Field{[]string{"off", "list", "all"}, true}
+				continue
+			}
 			for _, k := range append(slices.Clone(c.Targets), "sender") {
 				f["inbound."+k] = Field{[]string{"off", "list", "all"}, true}
 			}
 			continue
 		}
 		modes := []string{"off", "ask", "allow"}
-		if provider == "x" && slices.Contains([]string{"timeline", "search", "bookmarks"}, c.Operation) || c.Operation == "read" || c.Operation == "ack" || c.Operation == "publish_pr" || c.Operation == "replace_branch" || c.Operation == "forward_feedback" {
+		if provider == "x" && slices.Contains([]string{"timeline", "search", "bookmarks"}, c.Operation) || c.Operation == "read" || c.Operation == "ack" || c.Operation == "publish_branch" || c.Operation == "publish_pr" || c.Operation == "replace_branch" || c.Operation == "forward_feedback" {
 			modes = []string{"off", "allow"}
 		}
 		f["actions."+c.Operation] = Field{Modes: modes}
@@ -128,13 +142,16 @@ func Fields(provider string) map[string]Field {
 			f["outbound."+k] = Field{[]string{"list", "all"}, true}
 		}
 	}
+	if provider == "telegram" {
+		f["inbound.user"] = Field{[]string{"off", "list", "all"}, true}
+	}
 	return f
 }
 func (d Document) Resolve(id, key string, f Field) Effective {
 	base, own := d[""][key], d[id][key]
 	v := Effective{Rule: own, InheritsMode: id != "" && own.Mode == "", InheritsList: id != "" && f.List && own.Members == nil}
 	if v.Mode == "" {
-		v.Mode = base.Mode
+		v.Mode, v.RunAs = base.Mode, base.RunAs
 	}
 	if v.Mode == "" {
 		v.Mode = f.Modes[0]
@@ -161,7 +178,7 @@ func (d Document) Apply(id string, e Edit, f Field) error {
 		if !slices.Contains(f.Modes, e.Mode) {
 			return ErrInvalidPolicy
 		}
-		r.Mode = e.Mode
+		r.Mode, r.RunAs = e.Mode, e.RunAs
 	case "defaults":
 		if id == "" {
 			return ErrInvalidPolicy
@@ -229,6 +246,23 @@ func (d Document) Apply(id string, e Edit, f Field) error {
 	return nil
 }
 
+// SenderActor resolves only explicit delegations. Never substitute the installation owner.
+func (d Document) EmailActor(id, sender string) string { return d.SenderActor(id, sender) }
+func (d Document) SenderActor(id, sender string) string {
+	v := d.Resolve(id, "inbound.sender", Fields("email")["inbound.sender"])
+	switch v.Mode {
+	case "all":
+		return v.RunAs
+	case "list":
+		for _, m := range v.Members {
+			if m.ID == sender {
+				return m.RunAs
+			}
+		}
+	}
+	return ""
+}
+
 // Evaluate combines every applicable gate. The caller separately verifies the
 // installation, grant, actor, and the current binding for each matched member.
 func (d Document) Evaluate(a Action, verify func(string, Member) bool) error {
@@ -246,6 +280,7 @@ func (d Document) Evaluate(a Action, verify func(string, Member) bool) error {
 	}
 	fields := Fields(o.Provider)
 	ask := false
+	admissionErr := ErrUnavailable
 	gate := func(key, target string) bool {
 		f, ok := fields[key]
 		if !ok {
@@ -265,6 +300,10 @@ func (d Document) Evaluate(a Action, verify func(string, Member) bool) error {
 				}
 			}
 		}
+		// A matching list entry whose verification failed above must remain retryable.
+		if o.Provider == "email" && a.Operation == "ingest" && key == "inbound.sender" && (v.Mode == "off" || v.Mode == "list") {
+			admissionErr = ErrEmailSenderDenied
+		}
 		return false
 	}
 	if (a.Operation == "reply" || a.Operation == "ack") && (o.Sender == "" || a.Kind != o.TargetKind || a.Target != o.Conversation || a.Thread != o.Parent) {
@@ -279,8 +318,11 @@ func (d Document) Evaluate(a Action, verify func(string, Member) bool) error {
 			kind, target = a.Kind, a.Target
 		}
 		kind = policyKind(policyKind(kind, o.Conversation), target)
-		if o.Sender == "" || !gate("inbound."+kind, target) || o.Provider != "webhook" && !gate("inbound.sender", o.Sender) {
-			return ErrUnavailable
+		if o.Provider == "telegram" && kind == "chat" && !strings.HasPrefix(target, "-") {
+			kind = "user"
+		}
+		if o.Sender == "" || o.Provider != "email" && !gate("inbound."+kind, target) || o.Provider != "webhook" && !gate("inbound.sender", o.Sender) {
+			return admissionErr
 		}
 	}
 	if a.Operation != "ingest" {
@@ -288,7 +330,7 @@ func (d Document) Evaluate(a Action, verify func(string, Member) bool) error {
 		if a.discordThreadReply() {
 			destination = o.AdmissionTarget
 		}
-		if o.Provider == "telegram" && a.Thread != "" && a.Operation == "send" {
+		if o.Provider == "telegram" && a.Thread != "" {
 			destination += ":" + a.Thread
 		}
 		// Check the same immutable issue payload on initial dispatch and approval.
@@ -302,6 +344,9 @@ func (d Document) Evaluate(a Action, verify func(string, Member) bool) error {
 			return ErrUnavailable
 		}
 		kind := policyKind(a.Kind, destination)
+		if kind == "user" && (o.Provider == "slack" || o.Provider == "discord") && (a.Operation == "reply" || a.Operation == "ack") {
+			destination = o.Sender
+		}
 		if o.Provider == "x" {
 			switch a.Operation {
 			case "reply":
@@ -326,4 +371,20 @@ func (d Document) Evaluate(a Action, verify func(string, Member) bool) error {
 		return ErrReview
 	}
 	return nil
+}
+
+// BotProof binds a successful adapter lookup to a specific configuration.
+// Proofs are internal request context, never decoded from browser changes.
+type BotProof struct {
+	Connection, Field, ID string
+	Revision              int64
+}
+type proofKey struct{}
+
+func WithBotProofs(ctx context.Context, proofs map[BotProof]bool) context.Context {
+	return context.WithValue(ctx, proofKey{}, proofs)
+}
+func HasBotProof(ctx context.Context, p BotProof) bool {
+	v, _ := ctx.Value(proofKey{}).(map[BotProof]bool)
+	return v[p]
 }

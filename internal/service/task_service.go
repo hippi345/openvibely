@@ -35,6 +35,8 @@ type TaskService struct {
 	taskChainChangedHook              func(context.Context, *models.Task)
 	taskInputQueuedHook               func(models.ThreadInput)
 	reserveBulkDeletion               func(string) (func(), bool)
+	authorizeHiddenTaskStop           func(context.Context, string) error
+	stopHiddenTaskInputs              func(context.Context, string, int64) error
 	videoThumbnails                   filecontent.VideoThumbnails
 	computerSvc                       *ProjectComputerService
 	repo                              persistence.TaskStore
@@ -137,7 +139,7 @@ func (s *TaskService) submitActivatedTask(ctx context.Context, task models.Task,
 		s.workerSvc.ClearCancellationRequested(task.ID)
 	}
 	s.resumeGoalStoppedByUser(ctx, task.ID, actor)
-	if task.SwarmRole == models.SwarmRoleParent {
+	if task.LegacySwarmParent() {
 		if s.swarmSvc == nil {
 			return errors.New("swarm service unavailable")
 		}
@@ -287,6 +289,9 @@ func (s *TaskService) ListBoardByProjectWithCategorySorts(ctx context.Context, p
 			return nil, err
 		}
 	}
+	for i := range tasks {
+		s.markScheduledQueueWait(&tasks[i])
+	}
 	applog.Debugf("[task-svc] ListBoardByProjectWithCategorySorts returned %d tasks", len(tasks))
 	if models.IsAggregateProject(projectID) {
 		models.SortTasksWithCategorySorts(tasks, category, backlogSort, completedSort)
@@ -304,7 +309,7 @@ func (s *TaskService) ListTaskReferences(ctx context.Context, projectID string) 
 	}
 	moved := 0
 	for _, reference := range references {
-		if reference.Category != models.CategoryActive ||
+		if reference.RestoredActive || reference.Category != models.CategoryActive ||
 			(reference.Status != models.StatusFailed && reference.Status != models.StatusCancelled) {
 			continue
 		}
@@ -329,13 +334,32 @@ func (s *TaskService) BoardTask(ctx context.Context, projectID, id string) (*mod
 	} else if moved != 0 {
 		return s.repo.GetBoardTaskForProject(ctx, projectID, id)
 	}
+	s.markScheduledQueueWait(t)
 	return t, nil
+}
+
+// A task queued before its schedule was added has no calendar reservation.
+// Pending alone also describes an idle timer, so check the worker pool.
+func (s *TaskService) markScheduledQueueWait(t *models.Task) {
+	if t.Category == models.CategoryScheduled && t.Status == models.StatusPending && !t.WorkerCapacityQueued && !t.AutomationCapacityQueued && s.workerSvc != nil {
+		t.WorkerCapacityQueued = s.workerSvc.hasPendingTask(t.ID)
+	}
+}
+
+// A queued task can acquire a schedule after submission. In that case only
+// the worker pool knows about the immediate run. Calendar and automation
+// requests can also be waiting for submission in the database.
+func (s *TaskService) scheduledRunPending(ctx context.Context, id string) (bool, error) {
+	if s.workerSvc != nil && s.workerSvc.hasPendingTask(id) {
+		return true, nil
+	}
+	return s.repo.HasPendingAutomationDispatch(ctx, id)
 }
 
 func (s *TaskService) normalizeActiveTerminalTasks(ctx context.Context, tasks []models.Task) (int, error) {
 	moved := 0
 	for _, task := range tasks {
-		if task.Category != models.CategoryActive {
+		if task.Hidden() || task.RestoredActive || task.Category != models.CategoryActive {
 			continue
 		}
 		if task.Status != models.StatusFailed && task.Status != models.StatusCancelled {
@@ -376,6 +400,9 @@ func (s *TaskService) ValidateTaskIDsForProject(ctx context.Context, projectID s
 		}
 		if task == nil || task.Category == models.CategoryChat || pageOwned {
 			return fmt.Errorf("%w: %s", ErrTaskNotFoundInProject, id)
+		}
+		if task.Hidden() {
+			return ErrTaskHidden
 		}
 	}
 	return nil
@@ -468,6 +495,11 @@ func (s *TaskService) CreateWithGoalAndCallback(ctx context.Context, t *models.T
 			Reason:    "set at task creation",
 		}
 	}
+	if t.SharedWorker() {
+		// Serialize promotion and submission with Stop's role check and queue purge.
+		unlock := persistence.LockTaskLifecycle(*t.ParentTaskID)
+		defer unlock()
+	}
 	if err := s.repo.CreateWithGoalAndCallback(ctx, t, goal, callback); err != nil {
 		if errors.Is(err, persistence.ErrDuplicateTask) {
 			applog.Infof("[task-svc] Create duplicate task title=%q", t.Title)
@@ -485,6 +517,11 @@ func (s *TaskService) CreateWithGoalAndCallback(ctx context.Context, t *models.T
 	if t.Category == models.CategoryActive && t.Status != models.StatusBlocked && s.workerSvc != nil {
 		applog.Infof("[task-svc] Create auto-submitting active task id=%s to worker pool", t.ID)
 		if err := s.workerSvc.SubmitAs(ctx, *t); err != nil {
+			if t.SharedWorker() && t.Status == models.StatusPending {
+				// The scheduler retries saved active workers. A creation error could prompt the lead to spawn a duplicate.
+				applog.Infof("[task-svc] Worker %s pending scheduler retry after submission failed: %v", t.ID, err)
+				return nil
+			}
 			if t.CreatedVia == models.TaskOriginWebhook && t.SwarmRole == "" {
 				s.failWebhookStartup(ctx, t, err)
 				return nil
@@ -506,21 +543,24 @@ func (s *TaskService) failWebhookStartup(ctx context.Context, task *models.Task,
 		applog.Infof("[webhook] could not record startup failure for %s: %v", task.ID, err)
 	} else if changed {
 		task.Status = models.StatusFailed
-		if task.SwarmRole == models.SwarmRoleParent {
+		if task.LegacySwarmParent() {
 			task.SwarmStatus = "failed"
 		}
 	}
 }
 
 func (s *TaskService) Update(ctx context.Context, t *models.Task) error {
-	return s.updateTask(ctx, t, false)
+	return s.updateTask(ctx, t, s.repo.Update)
 }
 
-func (s *TaskService) UpdatePreservingTitle(ctx context.Context, t *models.Task) error {
-	return s.updateTask(ctx, t, true)
+func (s *TaskService) UpdateChainConfig(ctx context.Context, id, config string) error {
+	if err := s.requireBoardTask(ctx, id); err != nil {
+		return err
+	}
+	return s.repo.UpdateDetailProperty(ctx, id, "chain_config", config)
 }
 
-func (s *TaskService) updateTask(ctx context.Context, t *models.Task, preserveTitle bool) error {
+func (s *TaskService) updateTask(ctx context.Context, t *models.Task, save func(context.Context, *models.Task) error) error {
 	if err := s.requireBoardTask(ctx, t.ID); err != nil {
 		return err
 	}
@@ -541,10 +581,6 @@ func (s *TaskService) updateTask(ctx context.Context, t *models.Task, preserveTi
 		}
 	}
 	applog.Infof("[task-svc] Update id=%s title=%q category=%s", t.ID, t.Title, t.Category)
-	save := s.repo.Update
-	if preserveTitle {
-		save = s.repo.UpdatePreservingTitle
-	}
 	if err := save(ctx, t); err != nil {
 		if errors.Is(err, persistence.ErrDuplicateTask) {
 			applog.Infof("[task-svc] Update duplicate task title=%q", t.Title)
@@ -555,15 +591,19 @@ func (s *TaskService) updateTask(ctx context.Context, t *models.Task, preserveTi
 	return nil
 }
 
+func (s *TaskService) pauseGoalOnStop(ctx context.Context, id string) {
+	if s.goalSvc != nil {
+		if err := s.goalSvc.PauseActiveGoalStoppedByUser(ctx, id); err != nil && !errors.Is(err, ErrTaskGoalNotFound) {
+			applog.Infof("[task-svc] pauseGoalOnStop error pausing active goal after user stop id=%s: %v", id, err)
+		}
+	}
+}
+
 func (s *TaskService) cancelActiveTaskWork(ctx context.Context, id string) error {
 	if s.workerSvc != nil {
 		s.workerSvc.MarkCancellationRequested(id)
 	}
-	if s.goalSvc != nil {
-		if err := s.goalSvc.PauseActiveGoalStoppedByUser(ctx, id); err != nil && !errors.Is(err, ErrTaskGoalNotFound) {
-			applog.Infof("[task-svc] cancelActiveTaskWork error pausing active goal after user stop id=%s: %v", id, err)
-		}
-	}
+	s.pauseGoalOnStop(ctx, id)
 	if s.workerSvc != nil {
 		s.workerSvc.CancelRunningTask(id)
 		if err := s.workerSvc.CancelQueuedTask(context.WithoutCancel(ctx), id, "Automation task was cancelled by the user"); err != nil {
@@ -611,6 +651,27 @@ func (s *TaskService) MoveTasksToActiveLane(ctx context.Context, projectID strin
 			return ErrTaskStillStopping
 		}
 	}
+	// A committed Active move is recoverable by the scheduler even if worker
+	// submission fails. Authorize the whole selection before making it runnable.
+	if s.workerSvc.runIdentities != nil {
+		var err error
+		ctx, err = s.workerSvc.submissionContext(ctx)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			task, err := s.repo.GetByID(ctx, id)
+			if err != nil {
+				return err
+			}
+			if task == nil || (!models.IsAggregateProject(projectID) && task.ProjectID != projectID) {
+				return ErrTaskNotFoundInProject
+			}
+			if err := s.workerSvc.checkRunPermission(ctx, *task); err != nil {
+				return err
+			}
+		}
+	}
 	admissions, err := s.repo.MoveTasksToActiveLane(ctx, projectID, moves, status)
 	if errors.Is(err, persistence.ErrActiveLaneLifecycleOwned) && len(moves) == 1 {
 		release() // lifecycle routing can reenter RunTask for this task
@@ -620,7 +681,9 @@ func (s *TaskService) MoveTasksToActiveLane(ctx context.Context, projectID strin
 			s.beforeActiveLaneLifecycleRoute()
 		}
 		var routeErr error
-		if move.ExpectedCategory == models.CategoryActive || move.ExpectedStatus == models.StatusFailed {
+		if selected, ok := persistence.TaskVisibilitySelection(ctx); ok && selected.ID == move.ID && selected.Hidden() {
+			routeErr = s.routeActiveTask(routeCtx, &selected)
+		} else if move.ExpectedCategory == models.CategoryActive || move.ExpectedStatus == models.StatusFailed {
 			routeErr = s.RunTask(routeCtx, move.ID)
 		} else {
 			routeErr = s.UpdateCategory(routeCtx, move.ID, models.CategoryActive)
@@ -646,6 +709,39 @@ func (s *TaskService) MoveTasksToActiveLane(ctx context.Context, projectID strin
 		}
 	}
 	return nil
+}
+
+// Admit pending work through its owner instead of replaying the original task.
+func (s *TaskService) routeActiveTask(ctx context.Context, task *models.Task) error {
+	id := task.ID
+	if s.queuedTaskThreadFollowupHook != nil {
+		handled, hookErr := s.queuedTaskThreadFollowupHook(ctx, id)
+		if hookErr != nil {
+			return hookErr
+		}
+		if handled {
+			s.resumeGoalAfterFollowup(ctx, id)
+			return nil
+		}
+	}
+	if s.failedTaskThreadFollowupRetryHook != nil {
+		handled, hookErr := s.failedTaskThreadFollowupRetryHook(ctx, id)
+		if hookErr != nil {
+			return hookErr
+		}
+		if handled {
+			s.resumeGoalAfterFollowup(ctx, id)
+			return nil
+		}
+	}
+	if task.LegacySwarmParent() && s.swarmSvc != nil {
+		if startErr := s.swarmSvc.StartPlanner(ctx, id); startErr != nil {
+			return startErr
+		}
+		s.resumeGoalAfterFollowup(ctx, id)
+		return nil
+	}
+	return fmt.Errorf("%w: %s", persistence.ErrActiveLaneTaskChanged, id)
 }
 
 func (s *TaskService) UpdateCategory(ctx context.Context, id string, category models.TaskCategory) error {
@@ -674,6 +770,9 @@ func (s *TaskService) UpdateCategory(ctx context.Context, id string, category mo
 		applog.Infof("[task-svc] UpdateCategory error fetching previous task state: %v", err)
 		return err
 	}
+	if previousTask != nil && previousTask.Hidden() {
+		return ErrTaskHidden
+	}
 	if category != models.CategoryActive && previousTask != nil && previousTask.SwarmRole == models.SwarmRoleParent && s.swarmSvc != nil {
 		// Keep child callbacks out from the board write through cancellation.
 		// Refresh after acquiring the gate: a callback may have finished while
@@ -690,34 +789,7 @@ func (s *TaskService) UpdateCategory(ctx context.Context, id string, category mo
 		if previousTask == nil {
 			return fmt.Errorf("%w: %s", persistence.ErrActiveLaneTaskChanged, id)
 		}
-		if s.queuedTaskThreadFollowupHook != nil {
-			handled, hookErr := s.queuedTaskThreadFollowupHook(ctx, id)
-			if hookErr != nil {
-				return hookErr
-			}
-			if handled {
-				s.resumeGoalAfterFollowup(ctx, id)
-				return nil
-			}
-		}
-		if s.failedTaskThreadFollowupRetryHook != nil {
-			handled, hookErr := s.failedTaskThreadFollowupRetryHook(ctx, id)
-			if hookErr != nil {
-				return hookErr
-			}
-			if handled {
-				s.resumeGoalAfterFollowup(ctx, id)
-				return nil
-			}
-		}
-		if previousTask.SwarmRole == models.SwarmRoleParent && s.swarmSvc != nil {
-			if startErr := s.swarmSvc.StartPlanner(ctx, id); startErr != nil {
-				return startErr
-			}
-			s.resumeGoalAfterFollowup(ctx, id)
-			return nil
-		}
-		return fmt.Errorf("%w: %s", persistence.ErrActiveLaneTaskChanged, id)
+		return s.routeActiveTask(ctx, previousTask)
 	}
 	rollbackActivation := func(activationErr error) error {
 		if category != models.CategoryActive || previousTask == nil || errors.Is(activationErr, ErrTaskStillStopping) {
@@ -737,7 +809,12 @@ func (s *TaskService) UpdateCategory(ctx context.Context, id string, category mo
 		applog.Infof("[task-svc] UpdateCategory rolled back failed activation id=%s category=%s status=%s", id, previousTask.Category, previousTask.Status)
 		return activationErr
 	}
-	if err := s.repo.UpdateCategory(ctx, id, category); err != nil {
+	moveCtx := ctx
+	if _, selected := persistence.TaskVisibilitySelection(ctx); !selected && previousTask != nil && previousTask.Category != category {
+		// Recheck schedule ownership and visibility in the board write transaction.
+		moveCtx = persistence.WithTaskVisibilitySelection(ctx, previousTask)
+	}
+	if err := s.repo.UpdateCategory(moveCtx, id, category); err != nil {
 		applog.Infof("[task-svc] UpdateCategory error: %v", err)
 		return err
 	}
@@ -781,6 +858,10 @@ func (s *TaskService) UpdateCategory(ctx context.Context, id string, category mo
 			return err
 		}
 		if s.swarmSvc != nil && models.IsSwarmChildRole(previousTask.SwarmRole) {
+			// Release the child gate before taking the parent gate in finalization.
+			if previousTask.SharedWorker() {
+				release()
+			}
 			if err := s.swarmSvc.OnChildCompleted(ctx, id); err != nil {
 				applog.Infof("[task-svc] UpdateCategory error notifying swarm child cancellation id=%s: %v", id, err)
 				return err
@@ -867,6 +948,13 @@ func (s *TaskService) UpdateStatus(ctx context.Context, id string, status models
 		if s.workerSvc.IsTaskStopping(id) {
 			return ErrTaskStillStopping
 		}
+		task, err := s.repo.GetByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if task != nil && task.Hidden() {
+			return ErrTaskHidden
+		}
 	}
 	if err := s.repo.UpdateStatus(ctx, id, status); err != nil {
 		applog.Infof("[task-svc] UpdateStatus error: %v", err)
@@ -896,7 +984,8 @@ func (s *TaskService) UpdateStatus(ctx context.Context, id string, status models
 // when a subsequent file or desktop cleanup operation failed.
 func (s *TaskService) DeleteWithResult(ctx context.Context, id string) (bool, error) {
 	applog.Infof("[task-svc] Delete id=%s", id)
-	return s.deleteTask(ctx, id, "", "")
+	ids, err := s.deleteTask(ctx, id, "", "")
+	return len(ids) > 0, err
 }
 
 // DeleteObservedTask skips tasks whose project, category, or status changed since selection.
@@ -930,7 +1019,7 @@ func (s *TaskService) cleanupDeletedProjectRuntime(ctx context.Context, taskIDs 
 	var cleanupErrors []error
 	for _, taskID := range taskIDs {
 		s.workerSvc.CancelRunningTask(taskID)
-		if err := s.workerSvc.CancelQueuedTask(context.WithoutCancel(ctx), taskID, "Project deleted"); err != nil {
+		if err := s.workerSvc.cancelQueuedTask(context.WithoutCancel(ctx), taskID, "Project deleted", true); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("canceling queued task %s after project deletion: %w", taskID, err))
 		}
 	}
@@ -1000,13 +1089,13 @@ func (s *TaskService) cleanupDeletionFiles(manifest persistence.TaskDeletionMani
 	return errors.Join(cleanupErrors...)
 }
 
-func (s *TaskService) deleteTask(ctx context.Context, id, projectID string, category models.TaskCategory, observed ...*models.Task) (bool, error) {
+func (s *TaskService) deleteTask(ctx context.Context, id, projectID string, category models.TaskCategory, observed ...*models.Task) ([]string, error) {
 	// Category and observed-state deletes come from bulk actions. Reserve each
 	// task separately before touching its runtime or database state.
 	if projectID != "" && s.reserveBulkDeletion != nil {
 		release, ok := s.reserveBulkDeletion(id)
 		if !ok {
-			return false, nil
+			return nil, nil
 		}
 		defer release()
 	}
@@ -1033,12 +1122,25 @@ func (s *TaskService) deleteTask(ctx context.Context, id, projectID string, cate
 		manifest, deleted, err = s.repo.DeleteWithCleanupManifestIfCategory(ctx, id, projectID, category, prepareDelete)
 	}
 	if err != nil || !deleted {
-		return deleted, err
+		return nil, err
 	}
 
-	s.videoThumbnails.CancelTasks(id)
+	return s.finishTaskDeletion(ctx, id, computerProjectID, manifest)
+}
+
+func (s *TaskService) finishTaskDeletion(ctx context.Context, id, computerProjectID string, manifest persistence.TaskDeletionManifest) ([]string, error) {
+	deletedIDs := manifest.TaskIDs
+	if len(deletedIDs) == 0 {
+		deletedIDs = []string{id}
+	}
+	if len(deletedIDs) > 1 && s.workerSvc != nil {
+		// Running tasks were cancelled before commit. Prune queued swarm work
+		// only after commit because dispatch rechecks task state in SQLite.
+		s.workerSvc.PruneQueuedWork()
+	}
+	s.videoThumbnails.CancelTasks(deletedIDs...)
 	var computerCleanupErrors []error
-	if computerProjectID != "" {
+	if computerProjectID != "" && s.computerSvc != nil {
 		for _, taskID := range append([]string{id}, manifest.SwarmChildTaskIDs...) {
 			if err := s.computerSvc.CloseTaskDesktop(ctx, computerProjectID, taskID); err != nil {
 				computerCleanupErrors = append(computerCleanupErrors, fmt.Errorf("desktop cleanup failed: %w", err))
@@ -1049,18 +1151,18 @@ func (s *TaskService) deleteTask(ctx context.Context, id, projectID string, cate
 	// through deletion. A concurrent upload metadata write therefore either lands
 	// in the manifest first or fails after the task rows disappear and rolls back
 	// its newly published file. Filesystem and git work remain outside SQLite.
-	if err := s.cleanupChecklistFiles([]string{id}); err != nil {
+	if err := s.cleanupChecklistFiles(deletedIDs); err != nil {
 		computerCleanupErrors = append(computerCleanupErrors, err)
 	}
 	if err := s.cleanupDeletionFiles(manifest); err != nil {
 		computerCleanupErrors = append(computerCleanupErrors, err)
 	}
 	if err := errors.Join(computerCleanupErrors...); err != nil {
-		return true, fmt.Errorf("task deleted but %w", err)
+		return deletedIDs, fmt.Errorf("task deleted but %w", err)
 	}
 
 	applog.Infof("[task-svc] Delete success id=%s (deleted %d task attachments, %d execution attachments, %d pending upload sessions)", id, len(manifest.TaskAttachmentPaths), len(manifest.ExecutionAttachmentPaths), len(manifest.PendingUploadSessionIDs))
-	return true, nil
+	return deletedIDs, nil
 }
 
 func (s *TaskService) RunTask(ctx context.Context, id string) error {
@@ -1078,35 +1180,20 @@ func (s *TaskService) RunTask(ctx context.Context, id string) error {
 		applog.Infof("[task-svc] RunTask not found id=%s", id)
 		return fmt.Errorf("task not found: %s", id)
 	}
+	if task.Hidden() {
+		return ErrTaskHidden
+	}
+	ctx, err = s.workerSvc.authorizeSubmission(ctx, *task)
+	if err != nil {
+		return err
+	}
+	// Use board activation for shared workers. It checks capacity atomically
+	// when setting pending and restores the previous lane on rejection.
+	if task.SharedWorker() {
+		return s.UpdateCategory(ctx, id, models.CategoryActive)
+	}
 	if _, guarded := persistence.ActiveLaneExpectedState(ctx, id); guarded {
-		if s.queuedTaskThreadFollowupHook != nil {
-			handled, hookErr := s.queuedTaskThreadFollowupHook(ctx, id)
-			if hookErr != nil {
-				return hookErr
-			}
-			if handled {
-				s.resumeGoalAfterFollowup(ctx, id)
-				return nil
-			}
-		}
-		if s.failedTaskThreadFollowupRetryHook != nil {
-			handled, hookErr := s.failedTaskThreadFollowupRetryHook(ctx, id)
-			if hookErr != nil {
-				return hookErr
-			}
-			if handled {
-				s.resumeGoalAfterFollowup(ctx, id)
-				return nil
-			}
-		}
-		if task.SwarmRole == models.SwarmRoleParent && s.swarmSvc != nil {
-			if startErr := s.swarmSvc.StartPlanner(ctx, id); startErr != nil {
-				return startErr
-			}
-			s.resumeGoalAfterFollowup(ctx, id)
-			return nil
-		}
-		return fmt.Errorf("%w: %s", persistence.ErrActiveLaneTaskChanged, id)
+		return s.routeActiveTask(ctx, task)
 	}
 	if s.queuedTaskThreadFollowupHook != nil {
 		handled, err := s.queuedTaskThreadFollowupHook(ctx, id)
@@ -1149,12 +1236,33 @@ func (s *TaskService) RunTask(ctx context.Context, id string) error {
 		}
 		return err
 	}
-	if task.Category != models.CategoryActive {
+	if task.Hidden() {
+		return ErrTaskHidden
+	}
+	ctx, err = s.workerSvc.authorizeSubmission(ctx, *task)
+	if err != nil {
+		return err
+	}
+	if task.Category != models.CategoryActive && task.Category != models.CategoryScheduled {
 		if err := s.repo.UpdateCategory(ctx, id, models.CategoryActive); err != nil {
 			applog.Infof("[task-svc] RunTask error updating category: %v", err)
 			return fmt.Errorf("update category: %w", err)
 		}
 		task.Category = models.CategoryActive
+	}
+
+	if task.Category == models.CategoryScheduled && !task.LegacySwarmParent() {
+		if s.workerSvc == nil {
+			return errors.New("worker service unavailable")
+		}
+		admission, err := s.repo.ReserveScheduledRun(ctx, id)
+		if err != nil || admission == nil {
+			return err
+		}
+		s.workerSvc.ClearCancellationRequested(id)
+		s.resumeGoalStoppedByUser(ctx, id, "user")
+		s.workerSvc.SubmitReserved(admission.Task, admission.ExecutionID)
+		return nil
 	}
 
 	updated, err := s.repo.SetPendingIfNotRunningOrQueued(ctx, id)
@@ -1200,6 +1308,12 @@ func (s *TaskService) ObserveTaskCancellation(ctx context.Context, id string) (*
 	if err != nil {
 		return nil, 0, err
 	}
+	if observed.Category == models.CategoryScheduled && observed.Status == models.StatusPending {
+		observed.WorkerCapacityQueued, err = s.scheduledRunPending(ctx, id)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	return observed, cutoff, nil
 }
 
@@ -1233,6 +1347,10 @@ func (s *TaskService) CancelTaskObservedWithPending(ctx context.Context, observe
 	if currentCutoff > cutoff || current.Status != observed.Status {
 		return ErrTaskCancellationSuperseded
 	}
+	// The first worker can promote the same running turn after Stop observed it.
+	if current.SwarmRole == models.SwarmRoleParent && current.SwarmStatus == models.DynamicSwarm && s.swarmSvc != nil {
+		return s.swarmSvc.cancelSwarmObservedLocked(ctx, observed, current, cancelPending)
+	}
 	if cancelPending != nil {
 		if s.workerSvc != nil {
 			s.workerSvc.MarkCancellationRequested(id)
@@ -1255,20 +1373,24 @@ func (s *TaskService) cancelTaskLocked(ctx context.Context, id string) error {
 		applog.Infof("[task-svc] CancelTask not found id=%s", id)
 		return fmt.Errorf("task not found: %s", id)
 	}
-	pendingAutomationDispatch := false
+	pendingDispatch := false
 	if task.Status == models.StatusPending && task.Category == models.CategoryScheduled {
-		pendingAutomationDispatch, err = s.repo.HasPendingAutomationDispatch(ctx, id)
+		pendingDispatch, err = s.scheduledRunPending(ctx, id)
 		if err != nil {
 			applog.Infof("[task-svc] CancelTask error checking Automation dispatch id=%s: %v", id, err)
 			return err
 		}
 	}
 	if task.Status != models.StatusRunning && task.Status != models.StatusQueued &&
-		!(task.Status == models.StatusPending && (task.Category == models.CategoryActive || pendingAutomationDispatch)) {
+		!(task.Status == models.StatusPending && (task.Category == models.CategoryActive || pendingDispatch)) {
 		applog.Infof("[task-svc] CancelTask task not cancellable id=%s status=%s category=%s", id, task.Status, task.Category)
 		return fmt.Errorf("task is not running, queued, or active pending")
 	}
 
+	return s.cancelToBacklogLocked(ctx, id)
+}
+
+func (s *TaskService) cancelToBacklogLocked(ctx context.Context, id string) error {
 	// Kill the running CLI process or cancel a queued follow-up waiting for a worker slot.
 	// This must happen BEFORE updating the DB status so the worker/handler sees
 	// context.Canceled and marks the execution as cancelled (not failed).
@@ -1312,14 +1434,6 @@ func (s *TaskService) MoveCompletedActiveToCompleted(ctx context.Context, projec
 	return count, nil
 }
 
-func (s *TaskService) DeleteAllCompleted(ctx context.Context, projectID string) (int, error) {
-	return s.deleteAllByCategory(ctx, projectID, models.CategoryCompleted)
-}
-
-func (s *TaskService) DeleteAllBacklog(ctx context.Context, projectID string) (int, error) {
-	return s.deleteAllByCategory(ctx, projectID, models.CategoryBacklog)
-}
-
 func (s *TaskService) DeleteAllChat(ctx context.Context, projectID string) (int, error) {
 	return s.deleteAllByCategory(ctx, projectID, models.CategoryChat)
 }
@@ -1331,15 +1445,26 @@ func (s *TaskService) deleteAllByCategory(ctx context.Context, projectID string,
 		return 0, fmt.Errorf("listing %s tasks: %w", category, err)
 	}
 
-	deleted := 0
 	var deletionErrors []error
+	removed := make(map[string]bool)
 	for _, task := range tasks {
-		wasDeleted, deleteErr := s.deleteTask(ctx, task.ID, task.ProjectID, category)
-		if wasDeleted {
-			deleted++
+		// Grouped children belong to their lead, even across board categories.
+		if task.ParentTaskID != nil && models.IsSwarmChildRole(task.SwarmRole) {
+			continue
+		}
+		ids, deleteErr := s.deleteTask(ctx, task.ID, task.ProjectID, category)
+		for _, id := range ids {
+			removed[id] = true
 		}
 		if deleteErr != nil {
 			deletionErrors = append(deletionErrors, fmt.Errorf("deleting task %s: %w", task.ID, deleteErr))
+		}
+	}
+	// Count cascaded deletions only within the original category, in either order.
+	deleted := 0
+	for _, task := range tasks {
+		if removed[task.ID] {
+			deleted++
 		}
 	}
 	if err := errors.Join(deletionErrors...); err != nil {
@@ -1518,7 +1643,7 @@ func (s *TaskService) ExecuteTasksByTags(ctx context.Context, tags []models.Task
 		// A completed swarm needs a new generation before any activation writes.
 		// Starting its existing planner would retain the applied-plan marker and
 		// allow completed children from the previous run to finish the parent.
-		if task.SwarmRole == models.SwarmRoleParent && task.Status == models.StatusCompleted {
+		if task.LegacySwarmParent() && task.Status == models.StatusCompleted {
 			if s.swarmSvc == nil {
 				applog.Infof("[task-svc] ExecuteTasksByTags cannot rerun swarm %s: swarm service unavailable", task.ID)
 				continue

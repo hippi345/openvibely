@@ -170,7 +170,7 @@ func TestBrowserFunctional_TaskDetailPropertyEditors(t *testing.T) {
 		assertTabGutters := func() {
 			for _, tab := range []string{"details", "schedules", "chaining", "attachments", "lifecycle", "details"} {
 				b.click("#inspector-tab-" + tab)
-				check := fmt.Sprintf(`(function(){var panel=document.getElementById('task-details-panel'),tab=document.getElementById('tab-%s'),content=tab.id==='tab-details'?tab.querySelector('[data-detail-property="priority"]').firstElementChild:tab.firstElementChild;return String(content.checkVisibility() && Math.abs(content.getBoundingClientRect().left-panel.getBoundingClientRect().left-25)<1)})()`, tab)
+				check := fmt.Sprintf(`(function(){var panel=document.getElementById('task-details-panel'),tab=document.getElementById('tab-%s'),content=tab.id==='tab-details'?tab.querySelector('[data-detail-property="priority"]').firstElementChild:tab.id==='tab-chaining'?tab.querySelector('[data-workspace-role="task-chain-panel"]'):tab.querySelector(':scope > :not([hidden])');return String(content.checkVisibility() && Math.abs(content.getBoundingClientRect().left-panel.getBoundingClientRect().left-25)<1)})()`, tab)
 				b.waitFor("aligned "+tab+" content", check, "true")
 				b.evaluate(`document.activeElement.blur(); window.dispatchEvent(new Event('blur')); 'blurred'`)
 				b.waitFor("aligned "+tab+" after blur", check, "true")
@@ -211,6 +211,8 @@ func TestBrowserFunctional_TaskDetailPropertyEditors(t *testing.T) {
 		b.waitFor("loading spinner centered", `String((() => { const spinner = document.querySelector('[data-tag-loading] .loading-spinner'); const bounds = spinner.getBoundingClientRect(), row = spinner.parentElement.getBoundingClientRect(); return spinner.checkVisibility() && Math.abs(bounds.left + bounds.width / 2 - row.left - row.width / 2) < 1; })())`, "true")
 		b.waitFor("partial Feature hidden during refresh", `String(document.querySelector('[data-options="tag"] [data-value="feature"]').checkVisibility())`, "false")
 		b.waitFor("pending refresh hides Add", addVisible, "false")
+		emptyVisible := `String(document.querySelector('#task-property-picker [data-picker-empty]').checkVisibility())`
+		b.waitFor("loading tags suppresses No matches", emptyVisible, "false")
 		b.call("Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "key": "Enter"}, nil)
 		b.waitFor("Enter during refresh leaves draft tag empty", `document.querySelector('[data-draft-property="tag"]').value`, "")
 		b.evaluate(`window.failTagRefresh(); window.fetch=window.originalTagFetch; 'failed'`)
@@ -252,6 +254,7 @@ func TestBrowserFunctional_TaskDetailPropertyEditors(t *testing.T) {
 		b.waitFor("existing None tag is highlighted", `document.querySelector('#task-property-picker [data-active]')?.dataset.value || ''`, "None")
 		setSearch(" Docs/Security ")
 		b.waitFor("new tag can be added after refresh", addVisible, "true")
+		b.waitFor("creation action suppresses No matches", emptyVisible, "false")
 		b.waitFor("no divider below lone Add action", `getComputedStyle(document.querySelector('#task-property-picker .ov-menu-create-row')).borderBottomWidth`, "0px")
 
 		b.call("Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "key": "Enter"}, nil)
@@ -276,7 +279,10 @@ func TestBrowserFunctional_TaskDetailPropertyEditors(t *testing.T) {
 		b.clickRightEdge(`[data-detail-property="priority"]`)
 		assertMenuConsumesOutsideClick(b, `!document.getElementById('task-property-picker').matches(':popover-open')`)
 		b.click(`[data-detail-property="priority"]`)
+		setSearch(".*")
+		b.waitFor("no literal priority match", emptyVisible, "true")
 		setSearch("urg")
+		b.waitFor("priority results replace empty message", emptyVisible, "false")
 		b.waitFor("priority search filters only priority options", `String(document.querySelector('[data-options="priority"] [data-value="2"]').hidden && !document.querySelector('[data-options="agent_id"] [data-value="model-1"]').hidden && document.querySelector('[data-custom-tag]').dataset.value !== 'urg')`, "true")
 		setSearch("")
 		b.click(`[data-options="priority"] [data-value="4"]`)
@@ -303,10 +309,22 @@ func TestBrowserFunctional_TaskDetailPropertyEditors(t *testing.T) {
 		b.click(`#task-property-picker [data-options="agent_id"] [data-value="model-2"]`)
 		b.click(`[data-detail-property="agent_id"]`)
 
-		b.evaluate(`(()=>{const group=document.querySelector('#task-property-picker [data-options="agent_id"]');for(let i=0;i<30;i++){const option=document.createElement('button');option.className='ov-menu-option w-full';option.dataset.value='scroll-test-'+i;option.dataset.scrollTest='';option.textContent='Extra model '+i;group.appendChild(option);}return 'ready';})()`)
+		b.evaluate(`(()=>{const group=document.querySelector('#task-property-picker [data-options="agent_id"]');for(let i=0;i<30;i++){const option=document.createElement('button');option.className='ov-menu-option w-full';option.dataset.value='scroll-test-'+i;option.textContent='Extra model '+i;group.appendChild(option);}return 'ready';})()`)
 		b.wheel("#task-property-picker .ov-menu-scroll", 180)
 		b.waitFor("model menu wheel scrolls", `String(document.querySelector('#task-property-picker .ov-menu-scroll').scrollTop>0)`, "true")
-		b.evaluate(`(()=>{const list=document.querySelector('#task-property-picker .ov-menu-scroll');list.scrollTop=0;const event=new WheelEvent('wheel',{deltaY:-100,bubbles:true,cancelable:true});list.dispatchEvent(event);if(!event.defaultPrevented||list.scrollTop!==0)throw Error('wheel escaped menu boundary');document.querySelectorAll('[data-scroll-test]').forEach(option=>option.remove());return 'clean';})()`)
+		setSearch("Extra model")
+		if refreshed := b.evaluate(`(() => {
+		 const picker=document.querySelector('#task-property-picker'), list=picker.querySelector('.ov-menu-scroll');
+		 const models=Array.from(list.querySelectorAll('[data-options="agent_id"] button'), option=>({id:option.dataset.value,name:option.textContent}));
+		 const focused=picker.querySelector('[data-value="scroll-test-6"]');
+		 focused.focus(); list.scrollTop=130;
+		 document.getElementById('task-detail-content')._taskDetailEditors.replaceModels(models);
+		 return String(!focused.isConnected && document.activeElement.dataset.value==='scroll-test-6' && list.scrollTop===130 &&
+		  picker.querySelector('input').value==='Extra model' && picker.querySelector('[data-value="model-2"][aria-pressed="true"]').hidden);
+		})()`); refreshed != "true" {
+			t.Fatal("model catalog refresh lost the query, scroll, focus or selection")
+		}
+		b.evaluate(`(()=>{const list=document.querySelector('#task-property-picker .ov-menu-scroll');list.scrollTop=0;const event=new WheelEvent('wheel',{deltaY:-100,bubbles:true,cancelable:true});list.dispatchEvent(event);if(!event.defaultPrevented||list.scrollTop!==0)throw Error('wheel escaped menu boundary');document.querySelectorAll('[data-value^="scroll-test-"]').forEach(option=>option.remove());return 'clean';})()`)
 
 		b.clickMenuBackdrop(`[data-detail-property="agent_id"]`)
 		b.waitFor("same row closes model picker", `String(document.getElementById('task-property-picker').matches(':popover-open'))`, "false")
@@ -661,6 +679,10 @@ func TestBrowserFunctional_NewTaskWorkspace(t *testing.T) {
 	var unexpected atomic.Int32
 	var sends atomic.Int32
 	server := taskCatalogServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tasks/git-targets" {
+			fmt.Fprint(w, `{"repositories":[{"url":"https://github.com/contributor/fork","name":"contributor/fork"},{"url":"https://github.com/maintainer/original","name":"maintainer/original","upstream":true,"default_branch":"trunk"}],"project_default":"https://github.com/contributor/fork","default_branch":"main"}`)
+			return
+		}
 		if r.URL.Path == "/api/tasks/git-branches" {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `["main","release"]`)
@@ -785,23 +807,51 @@ func TestBrowserFunctional_NewTaskWorkspace(t *testing.T) {
 			b.waitFor("composer and Git settings agree", `String(new FormData(document.querySelector('#task-thread-form')).get('git_auto_action')==='`+choice+`' && document.querySelector('[data-detail-property="git_auto_action"]').dataset.value==='`+choice+`' && [...document.querySelectorAll('[data-quick-git]')].every(el=>el.getAttribute('aria-pressed')===String(el.dataset.quickGit==='`+choice+`')))`, "true")
 		}
 		b.click(`[data-quick-git="create_pr"]`)
-		b.evaluate(`document.querySelector('[name="swarm_mode"]').click();document.querySelector('input[type=checkbox][name="swarm_merger_enabled"]').click();'unchecked'`)
-		b.waitFor("swarm without merger clears and disables automation", `String(new FormData(document.querySelector('#task-thread-form')).get('git_auto_action')==='off' && document.querySelector('[data-git-settings]').hidden && [...document.querySelectorAll('[data-quick-git],[data-detail-property="git_auto_action"]')].every(el=>el.disabled && el.dataset.ovTooltip==='Git automation requires the swarm Merger to be enabled.'))`, "true")
-		b.evaluate(`document.querySelector('input[type=checkbox][name="swarm_merger_enabled"]').click();'checked'`)
-		b.waitFor("restoring merger leaves automation off", `String([...document.querySelectorAll('[data-quick-git],[data-detail-property="git_auto_action"]')].every(el=>!el.disabled && !el.dataset.ovTooltip && el.getAttribute('aria-pressed')!=='true') && document.querySelector('[data-detail-property="git_auto_action"]').dataset.value==='off')`, "true")
-		b.evaluate(`document.querySelector('[name="swarm_mode"]').click();'regular'`)
-		b.click(`[data-quick-git="create_pr"]`)
-		for _, field := range []struct{ name, value string }{{"git_auto_trigger", "goal_achieved"}, {"merge_target_branch", "release"}} {
+		for _, mode := range []string{"dynamic", "off"} {
+			b.evaluate(`document.querySelector('[name="swarm_mode"]').click();'toggled'`)
+			b.waitFor("delegation "+mode+" preserves Create PR", `(() => {
+				const form = new FormData(document.querySelector('#task-thread-form'));
+				const action = document.querySelector('[data-detail-property="git_auto_action"]');
+				const createPR = document.querySelector('[data-quick-git="create_pr"]');
+				return String((form.get('swarm_mode') ?? 'off') === '`+mode+`' && form.get('git_auto_action') === 'create_pr'
+					&& !action.disabled && action.dataset.value === 'create_pr'
+					&& !createPR.disabled && createPR.getAttribute('aria-pressed') === 'true');
+			})()`, "true")
+		}
+		b.waitFor("inherited PR destination shows concrete names", `Array.from(document.querySelectorAll('[data-detail-property=auto_pr_target] [data-property-label],[data-detail-property=merge_target_branch] [data-property-label]'), b=>b.textContent).join(' ')`, "contributor/fork main")
+		b.evaluate(`const loadJSON=window.openVibelyJSON;
+			window.openVibelyJSON=(mode,...args)=>mode==='git_targets'
+				? new Promise(resolve=>window.releaseRepos=()=>resolve(Response.json({repositories:[]})))
+				: loadJSON(mode,...args);
+			document.querySelector('[data-detail-property="auto_pr_target"]').click();
+			window.openVibelyJSON=loadJSON; 'opened'`)
+		b.typeText("maintainer")
+		b.pressMenuKey("ArrowDown", 40)
+		b.waitFor("focus upstream before refresh", `String(document.activeElement.dataset.value)`, "upstream")
+		b.evaluate(`releaseRepos(); 'released'`)
+		b.waitFor("disabled upstream returns focus to filtered search", `String(document.activeElement.matches('.inspector-picker input') && document.activeElement.value==='maintainer')`, "true")
+		b.pressMenuKey("Escape", 27)
+		for _, field := range []struct{ name, value string }{{"git_auto_trigger", "goal_achieved"}, {"auto_pr_target", "upstream"}, {"merge_target_branch", "release"}} {
 			b.evaluate(`document.querySelector('[data-detail-property="` + field.name + `"]').click();'open'`)
 			option := `[data-options="` + field.name + `"] [data-value="` + field.value + `"]`
 			b.waitFor("Git option available", `String(!!document.querySelector('`+option+`')?.getClientRects().length)`, "true")
+			if field.name == "auto_pr_target" {
+				b.waitFor("upstream option uses the composer name", `document.querySelector('`+option+`').textContent`, "maintainer/original")
+			}
 			if field.name == "merge_target_branch" {
-				b.waitFor("only Default branch is highlighted", `Array.from(document.querySelectorAll('[data-options="merge_target_branch"] button[data-active]'), item => item.textContent).join(',')`, "Default branch")
+				b.waitFor("different fork and upstream defaults are visible", `String(document.querySelector('[data-pr-target-note]:not([hidden])')?.textContent.includes('trunk'))`, "true")
+				b.waitFor("only Default branch is highlighted", `Array.from(document.querySelectorAll('[data-options="merge_target_branch"] button[data-active]'), item => item.textContent).join(',')`, "Default branch · main")
 			}
 			b.evaluate(`document.querySelector('` + option + `').click();'choose'`)
-			b.waitFor("Git selection submitted", `new FormData(document.querySelector('#task-thread-form')).get('`+field.name+`')`, field.value)
+			want := field.value
+			if field.name == "auto_pr_target" {
+				want = "upstream:maintainer/original"
+			}
+			b.waitFor("Git selection submitted", `new FormData(document.querySelector('#task-thread-form')).get('`+field.name+`')`, want)
 		}
+		b.waitFor("explicit PR destination shows names", `Array.from(document.querySelectorAll('[data-detail-property=auto_pr_target] [data-property-label],[data-detail-property=merge_target_branch] [data-property-label]'), b=>b.textContent).join(' ')`, "maintainer/original release")
 		b.click(`[data-quick-git="create_pr"]`)
+		b.waitFor("Auto Off clears draft repository", `new FormData(document.querySelector('#task-thread-form')).get('auto_pr_target')`, "inherit")
 		b.waitFor("Auto Off clears draft target", `new FormData(document.querySelector('#task-thread-form')).get('merge_target_branch')`, "")
 		b.waitFor("restored draft shows the task badge", `document.querySelector('#task-thread-form .ov-mention-editor [data-task-mention="t1"]')?.textContent || ''`, "One")
 		b.waitFor("restored draft keeps the task reference", `document.getElementById('task-message-input').value`, "Review [One](ov://task/t1)")
@@ -1486,6 +1536,10 @@ func TestBrowserFunctional_TaskScheduleModal(t *testing.T) {
 			const a = button.getBoundingClientRect(), b = menu.getBoundingClientRect();
 			return String(b.width > 0 && Math.abs(a.left-b.left)<1 && Math.abs(a.right-b.right)<1);
 		})()`, "true")
+		b.typeText("missing-zone")
+		b.call("Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}, nil)
+		b.call("Input.dispatchKeyEvent", map[string]any{"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, nil)
+		b.waitFor("empty timezone search stays editable after Enter", `String(document.activeElement.matches('#task-schedule-saved .inspector-picker:popover-open input') && document.activeElement.value === 'missing-zone')`, "true")
 		b.call("Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "key": "Escape"}, nil)
 		b.waitFor("timezone menu closes", `String(!document.querySelector('#task-schedule-saved .inspector-picker:popover-open'))`, "true")
 		b.click(`[data-run-at-picker]`)
@@ -1560,7 +1614,8 @@ func TestBrowserFunctional_BreadcrumbStationaryPointerDistinguishesSelection(t *
 		_ = TaskDetailPage([]models.Project{{ID: task.ProjectID, Name: "Project"}}, task, nil, nil, nil, nil, nil, nil, "details", nil).Render(r.Context(), w)
 	}))
 	defer server.Close()
-	runComposerFocusCDP(t, chrome, server.URL+"/tasks/hover-task", "breadcrumb-pointer", func(b *composerFocusCDP) {
+	// Native colors and focus styling differ in incognito windows.
+	runDedicatedComposerFocusCDP(t, chrome, server.URL+"/tasks/hover-task", "breadcrumb-pointer", func(b *composerFocusCDP) {
 		b.call("Emulation.setDeviceMetricsOverride", map[string]any{"width": 1500, "height": 900, "deviceScaleFactor": 1, "mobile": false}, nil)
 		// Stylesheets and the sidebar move the breadcrumb until the page finishes loading.
 		b.waitFor("breadcrumb", `String(document.readyState==='complete' && !!document.querySelector('[data-breadcrumb-selector-button]'))`, "true")
@@ -1756,11 +1811,13 @@ func TestBrowserFunctional_ComposerActionTaskNavigation(t *testing.T) {
 			return icon?.getBoundingClientRect().width ? getComputedStyle(icon).visibility : 'missing';
 		})()`
 		b.waitFor("shimmer reserves space for hidden chevron", chevronVisibility, "hidden")
+		b.waitFor("Git menu waits for options", `String(!!action().nextElementSibling.matches(':disabled[aria-busy="true"]'))`, "true")
 		b.evaluate(`releaseSettings();'ok'`)
 		b.waitFor("first label ready", `String(action()?.textContent==='Create PR'&&!action().disabled)`, "true")
 		b.waitFor("loaded label shows chevron", chevronVisibility, "visible")
 		b.evaluate(`holdSettings();window.previousAction=action();htmx.trigger(document.querySelector('#composer-changes-action'),'composer-actions-refresh');'ok'`)
 		b.waitFor("same task keeps disabled label while refreshing", `String(action()!==previousAction && action()?.disabled && action().textContent==='Create PR' && action().getAttribute('aria-busy')==='true')`, "true")
+		b.waitFor("cached action keeps chevron while disabled", chevronVisibility, "visible")
 		b.evaluate(`releaseSettings();'ok'`)
 		b.waitFor("refreshed label enabled", `String(action()?.disabled===false)`, "true")
 		b.evaluate(`holdSettings();'ok'`)

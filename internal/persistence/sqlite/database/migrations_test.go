@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const latestMigrationVersion = 273
+const latestMigrationVersion = 280
 
 func openMigrationTestDB(tb testing.TB, dbPath string) *sql.DB {
 	tb.Helper()
@@ -39,7 +39,7 @@ func openMigrationTestDB(tb testing.TB, dbPath string) *sql.DB {
 
 func TestMigration177DropsLegacyMemoryScheduleThatBlocksProjectDeletion(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy-memory-schedule-177.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -124,7 +124,7 @@ func TestMigration153TelegramUsernameOnlyLookupIndexDownDropsOnlyNewIndex(t *tes
 
 func TestMigration143DropsPredictiveCollisionTables(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "drop-predictive-collisions-143.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -188,7 +188,7 @@ func TestMigration143DropsPredictiveCollisionTables(t *testing.T) {
 
 func TestMigration130IndexesTaskDeletionForeignKeys(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "task-deletion-indexes-130.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestMigration130IndexesTaskDeletionForeignKeys(t *testing.T) {
 
 func TestMigration130AllowsLegacyDatabaseWithoutArchitectTables(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy-task-deletion-indexes-130.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -301,7 +301,7 @@ func TestMigration130AllowsLegacyDatabaseWithoutArchitectTables(t *testing.T) {
 
 func TestMigration132IndexesLifecycleExecutionParentForeignKey(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "lifecycle-parent-index-132.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -328,7 +328,7 @@ const systemUpdateQueuedCountQuery = `SELECT
 
 func TestMigration170IndexesSystemUpdateQueuedThreadInputCount(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "thread-inputs-global-queued-count-170.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -414,7 +414,7 @@ const recoverableQueuedChatProjectIDsAfterQuery = `
 
 func TestMigration171IndexesRecoverableQueuedChatProjectPaging(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "thread-inputs-recover-chat-171.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -501,7 +501,7 @@ func TestMigration171IndexesRecoverableQueuedChatProjectPaging(t *testing.T) {
 
 func TestMigration159IndexesTaskLifecycleActivityOrdering(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "lifecycle-task-started-index-159.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -555,7 +555,7 @@ func TestMigration159IndexesTaskLifecycleActivityOrdering(t *testing.T) {
 
 func TestMigration135IndexesProjectScopedAlertOrdering(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "alerts-project-created-index-135.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -804,7 +804,7 @@ func BenchmarkMigration170SystemUpdateQueuedCount(b *testing.B) {
 
 func TestMigration122DeletesFailedPublicationCreatedSchedulesBeforeDroppingJournal(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automation-publication-schedules-122.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -878,7 +878,7 @@ func TestMigration122DeletesFailedPublicationCreatedSchedulesBeforeDroppingJourn
 
 func TestMigration124_BackfillsOnlyFeatureOwnedAutomationIssueTasks(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automation-issue-origin-124.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -945,7 +945,7 @@ func TestMigration124_BackfillsOnlyFeatureOwnedAutomationIssueTasks(t *testing.T
 
 func TestMigration127FailsClosedForExistingGitHubIssueClaims(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automation-github-issue-dedup-127.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -995,7 +995,7 @@ func TestMigration127FailsClosedForExistingGitHubIssueClaims(t *testing.T) {
 
 func TestMigration128LeavesHistoricalGitHubIssueProjectionSourceUnknown(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automation-github-issue-projection-source-128.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -1026,7 +1026,7 @@ func TestMigration128LeavesHistoricalGitHubIssueProjectionSourceUnknown(t *testi
 
 func TestMigration125_RemovesLegacyDraftGraphsAndUnsavedAutomationShells(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automation-current-graph-125.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -1145,7 +1145,7 @@ func TestMigration125_RemovesLegacyDraftGraphsAndUnsavedAutomationShells(t *test
 
 func TestMigration112_BackfillsOperationalAlertsWithoutInferringProject(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "alerts-112.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -1174,8 +1174,6 @@ func TestMigration112_BackfillsOperationalAlertsWithoutInferringProject(t *testi
 	}
 }
 
-// TestMigrations_PreserveForeignKeyData verifies that all migrations preserve
-// foreign key referenced data when recreating tables.
 func TestMigration100_RepairsSkippedChannelTargetsWhenOldLocalDiscordUsed099(t *testing.T) {
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "old-discord-099.db")
@@ -1617,7 +1615,6 @@ func TestMigration174UsesOrderedTaskDiscoveryAccessPath(t *testing.T) {
 	}
 
 	for _, category := range []string{"active", "backlog", "scheduled", "completed"} {
-		category := category
 		t.Run("category_"+category, func(t *testing.T) {
 			query := `
 				SELECT id, title, category, status, priority, updated_at, parent_task_id, swarm_role
@@ -1629,7 +1626,6 @@ func TestMigration174UsesOrderedTaskDiscoveryAccessPath(t *testing.T) {
 		})
 	}
 	for _, status := range []string{"pending", "queued", "running", "completed", "failed", "cancelled", "blocked"} {
-		status := status
 		t.Run("status_"+status, func(t *testing.T) {
 			query := `
 				SELECT id, title, category, status, priority, updated_at, parent_task_id, swarm_role
@@ -1668,7 +1664,7 @@ func TestMigration174UsesOrderedTaskDiscoveryAccessPath(t *testing.T) {
 
 func TestMigration195_ChannelTargetListOrderIndex(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "channel-target-list-order-195.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -1735,7 +1731,7 @@ func TestMigration195_ChannelTargetListOrderIndex(t *testing.T) {
 
 func TestMigration196AddsProviderSessionStateWithoutChangingCompactionState(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "provider-session-state-196.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -1773,7 +1769,7 @@ func TestMigration196AddsProviderSessionStateWithoutChangingCompactionState(t *t
 
 func TestMigration197AddsDurableProviderSteeringLedger(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "provider-steering-197.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -1805,7 +1801,7 @@ func TestMigration197AddsDurableProviderSteeringLedger(t *testing.T) {
 
 func TestMigration202QuarantinesUnresolvedProviderSteering(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "recover-provider-steering-202.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 200, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -1871,7 +1867,7 @@ func TestMigration202QuarantinesUnresolvedProviderSteering(t *testing.T) {
 
 func TestMigration203ForwardQuarantinesProviderSteering(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "forward-quarantine-provider-steering-203.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 200, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -2113,13 +2109,11 @@ func TestMigration100_ChannelTargetsAllowMultipleUnnamedTargets(t *testing.T) {
 }
 
 func TestMigrations_PreserveForeignKeyData(t *testing.T) {
-	// Create a temporary database
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "test.db")
 
 	db := openMigrationTestDB(t, dbPath)
 
-	// Run all migrations
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatalf("failed to set dialect: %v", err)
@@ -2128,28 +2122,22 @@ func TestMigrations_PreserveForeignKeyData(t *testing.T) {
 		t.Fatalf("failed to run migrations: %v", err)
 	}
 
-	// Create test data
-	// Create a project
 	if _, err := db.Exec(`INSERT INTO projects (id, name, description, repo_path) VALUES ('test-project', 'Test Project', 'Test', '/tmp')`); err != nil {
 		t.Fatalf("failed to insert project: %v", err)
 	}
 
-	// Create a task
 	if _, err := db.Exec(`INSERT INTO tasks (id, project_id, title, category, status) VALUES ('test-task', 'test-project', 'Test Task', 'scheduled', 'pending')`); err != nil {
 		t.Fatalf("failed to insert task: %v", err)
 	}
 
-	// Create a schedule
 	if _, err := db.Exec(`INSERT INTO schedules (id, task_id, run_at, repeat_type) VALUES ('test-schedule', 'test-task', datetime('now'), 'daily')`); err != nil {
 		t.Fatalf("failed to insert schedule: %v", err)
 	}
 
-	// Create an execution
 	if _, err := db.Exec(`INSERT INTO executions (id, task_id, status, started_at) VALUES ('test-exec', 'test-task', 'completed', datetime('now'))`); err != nil {
 		t.Fatalf("failed to insert execution: %v", err)
 	}
 
-	// Verify the data exists
 	var count int
 	if err := db.QueryRow("SELECT COUNT(*) FROM schedules WHERE task_id = 'test-task'").Scan(&count); err != nil {
 		t.Fatalf("failed to count schedules: %v", err)
@@ -2176,7 +2164,6 @@ func TestMigrations_PreserveForeignKeyData(t *testing.T) {
 		t.Fatal("tasks table schema is empty")
 	}
 
-	// Verify foreign keys are enabled
 	var fkEnabled int
 	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&fkEnabled); err != nil {
 		t.Fatalf("failed to check foreign keys: %v", err)
@@ -2243,18 +2230,15 @@ func TestMigrations_TaskConstraints(t *testing.T) {
 		t.Fatalf("failed to run migrations: %v", err)
 	}
 
-	// Create a project first
 	if _, err := db.Exec(`INSERT INTO projects (id, name) VALUES ('test-proj', 'Test')`); err != nil {
 		t.Fatalf("failed to insert project: %v", err)
 	}
 
-	// Test category CHECK constraint
 	_, err := db.Exec(`INSERT INTO tasks (id, project_id, title, category) VALUES ('t1', 'test-proj', 'Test 1', 'invalid-category')`)
 	if err == nil {
 		t.Fatal("expected error for invalid category, got nil")
 	}
 
-	// Test status CHECK constraint
 	_, err = db.Exec(`INSERT INTO tasks (id, project_id, title, status) VALUES ('t2', 'test-proj', 'Test 2', 'invalid-status')`)
 	if err == nil {
 		t.Fatal("expected error for invalid status, got nil")
@@ -2266,12 +2250,10 @@ func TestMigrations_TaskConstraints(t *testing.T) {
 		t.Fatalf("expected custom tag insert to succeed: %v", err)
 	}
 
-	// Valid inserts should succeed
 	if _, err := db.Exec(`INSERT INTO tasks (id, project_id, title, category, status, tag) VALUES ('t4', 'test-proj', 'Test 4', 'active', 'pending', 'feature')`); err != nil {
 		t.Fatalf("expected valid insert to succeed: %v", err)
 	}
 
-	t.Logf("✅ All CHECK constraints working correctly")
 }
 
 func TestMigrations_GitHubRepoURLAndTaskPullRequests(t *testing.T) {
@@ -2655,10 +2637,6 @@ func TestMigration071_RebuildsAgentConfigsWithReferences(t *testing.T) {
 	dbPath := filepath.Join(tmpDir, "test.db")
 
 	db := openMigrationTestDB(t, dbPath)
-
-	if _, err := db.Exec("PRAGMA foreign_keys=ON"); err != nil {
-		t.Fatalf("failed to enable foreign keys: %v", err)
-	}
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -3493,7 +3471,7 @@ func TestMigration110_GitHubAuthorizationAndProjectInbox(t *testing.T) {
 
 func TestMigration113AutomationDefinitionsUpAndDown(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automations-113.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3526,7 +3504,7 @@ func TestMigration113AutomationDefinitionsUpAndDown(t *testing.T) {
 
 func TestMigration121And122LeaveOnlyAtomicAutomationSaveSchema(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automations-atomic-save.db")
-	db := openMigrationTestDB(t, dbPath)
+	db := openMigrationFixture(t, 100, dbPath)
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
@@ -3592,9 +3570,6 @@ func TestMigration121And122LeaveOnlyAtomicAutomationSaveSchema(t *testing.T) {
 func TestMigration115AutomationPublicationUpAndDown(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automations-115.db")
 	db := openMigrationTestDB(t, dbPath)
-	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
-		t.Fatal(err)
-	}
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3659,9 +3634,6 @@ func TestMigration115AutomationPublicationUpAndDown(t *testing.T) {
 func TestMigration114AutomationRuntimeUpAndDown(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "automations-114.db")
 	db := openMigrationTestDB(t, dbPath)
-	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
-		t.Fatal(err)
-	}
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3712,7 +3684,7 @@ func TestMigration114AutomationRuntimeUpAndDown(t *testing.T) {
 }
 
 func TestMigration129PreservesExistingScheduleContextSemantics(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "schedule-context-129.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "schedule-context-129.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3747,7 +3719,7 @@ func TestMigration129PreservesExistingScheduleContextSemantics(t *testing.T) {
 }
 
 func TestMigration134ArtifactMailboxOwnershipSurvivesGraphReplacementWithoutBackfill(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "automation-artifact-mailbox-134.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "automation-artifact-mailbox-134.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3800,7 +3772,7 @@ func TestMigration134ArtifactMailboxOwnershipSurvivesGraphReplacementWithoutBack
 }
 
 func TestMigration145RetiresGitHubIssueMailboxOwnershipOnly(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "retire-github-mailbox-ownership-145.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "retire-github-mailbox-ownership-145.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3838,7 +3810,7 @@ func TestMigration145RetiresGitHubIssueMailboxOwnershipOnly(t *testing.T) {
 }
 
 func TestMigration147SkipsStaleGitHubIssueTaskProvenanceResources(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "github-issue-task-provenance-stale-resource-147.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "github-issue-task-provenance-stale-resource-147.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3886,7 +3858,7 @@ func TestMigration147SkipsStaleGitHubIssueTaskProvenanceResources(t *testing.T) 
 }
 
 func TestMigration146SimplifiesNativeAlertMailboxOwnership(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "simplify-native-alert-mailbox-ownership-146.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "simplify-native-alert-mailbox-ownership-146.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3930,7 +3902,7 @@ func TestMigration146SimplifiesNativeAlertMailboxOwnership(t *testing.T) {
 }
 
 func TestMigration133UsesAutomationLifecycleForScheduleEnablement(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "automation-schedule-lifecycle-133.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "automation-schedule-lifecycle-133.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -3977,7 +3949,7 @@ func TestMigration133UsesAutomationLifecycleForScheduleEnablement(t *testing.T) 
 }
 
 func TestMigration164DeletesOrphanedSchedules(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "orphaned-schedules-164.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "orphaned-schedules-164.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4065,7 +4037,7 @@ func TestMigration192AddsCoveringAnalyticsExecutionIndex(t *testing.T) {
 }
 
 func TestMigration165DeletesTerminalizedAutomationPositions(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "terminalized-positions-165.db"))
+	db := openMigrationFixture(t, 100, filepath.Join(t.TempDir(), "terminalized-positions-165.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4116,7 +4088,7 @@ func TestMigration165DeletesTerminalizedAutomationPositions(t *testing.T) {
 }
 
 func TestMigration210CalendarRoundTrip(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "calendar.db"))
+	db := openMigrationFixture(t, 200, filepath.Join(t.TempDir(), "calendar.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4151,7 +4123,7 @@ func TestMigration210CalendarRoundTrip(t *testing.T) {
 }
 
 func TestMigration212GeneratedFilesAfterHistoryMetadataUpdate(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "generated-files.db"))
+	db := openMigrationFixture(t, 200, filepath.Join(t.TempDir(), "generated-files.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4183,7 +4155,7 @@ func TestMigration212GeneratedFilesAfterHistoryMetadataUpdate(t *testing.T) {
 func TestMigration212PreservesExistingGeneratedFiles(t *testing.T) {
 	for _, existingIndex := range []bool{false, true} {
 		t.Run(fmt.Sprintf("existing_index_%t", existingIndex), func(t *testing.T) {
-			db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "existing-generated-files.db"))
+			db := openMigrationFixture(t, 200, filepath.Join(t.TempDir(), "existing-generated-files.db"))
 			goose.SetBaseFS(migrations.FS)
 			if err := goose.SetDialect("sqlite3"); err != nil {
 				t.Fatal(err)
@@ -4242,7 +4214,7 @@ func TestMigration212PreservesExistingGeneratedFiles(t *testing.T) {
 }
 
 func TestMigration226CustomPagesFromMain(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "custom-pages.db"))
+	db := openMigrationFixture(t, 200, filepath.Join(t.TempDir(), "custom-pages.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4334,7 +4306,7 @@ func TestMigration226CustomPagesFromMain(t *testing.T) {
 }
 
 func TestComputerMigrationsUpgradeFromMain232(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "computer-upgrade.db"))
+	db := openMigrationFixture(t, 200, filepath.Join(t.TempDir(), "computer-upgrade.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4371,7 +4343,7 @@ INSERT INTO tasks(id,project_id,title,tag) VALUES('t','p','Existing task','custo
 }
 
 func TestComputerTaskOptInUpgradeFrom233(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "task-opt-in.db"))
+	db := openMigrationFixture(t, 200, filepath.Join(t.TempDir(), "task-opt-in.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4406,7 +4378,7 @@ INSERT INTO task_computer_sessions(project_id,task_id) VALUES('p','t');`); err !
 }
 
 func TestMigration244PreservesManagedOAuth(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "managed-oauth.db"))
+	db := openMigrationFixture(t, 200, filepath.Join(t.TempDir(), "managed-oauth.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)
@@ -4455,7 +4427,7 @@ func TestMigration244PreservesManagedOAuth(t *testing.T) {
 }
 
 func TestMigration261WebhookPrimaryAgent(t *testing.T) {
-	db := openMigrationTestDB(t, filepath.Join(t.TempDir(), "webhook.db"))
+	db := openMigrationFixture(t, 250, filepath.Join(t.TempDir(), "webhook.db"))
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		t.Fatal(err)

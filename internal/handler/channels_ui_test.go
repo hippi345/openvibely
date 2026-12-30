@@ -50,7 +50,7 @@ func TestChannelsPageIgnoresRetiredXCredentials(t *testing.T) {
 			t.Fatalf("retired X endpoint registered: %s", route.Path)
 		}
 	}
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	secrets := map[string]string{
 		"x_consumer_key":        "browser-x-consumer-key",
 		"x_consumer_secret":     "browser-x-consumer-secret",
@@ -316,7 +316,7 @@ func TestChannelsPageTelegramRichMessagesToggleDefaultsCheckedAndHonorsSavedFals
 		t.Fatal("expected rich messages toggle checked by default when setting is missing")
 	}
 
-	if err := h.settingsRepo.Set(context.Background(), service.TelegramSettingRichMessagesV2, "false"); err != nil {
+	if err := h.settingsRepo.Set(targetOwnerContext(t), service.TelegramSettingRichMessagesV2, "false"); err != nil {
 		t.Fatalf("failed to seed rich messages setting: %v", err)
 	}
 	req = httptest.NewRequest(http.MethodGet, "/channels?project_id=default", nil)
@@ -500,6 +500,8 @@ func TestChannelsPageOutboundTargetsRenderAsPermanentTopEditCard(t *testing.T) {
 	policyForm := url.Values{}
 	policyForm.Set("project_id", "default")
 	policyForm.Set("enabled", "true")
+	mailbox := assignedTargetMailbox(t, h, db, "default")
+	policyForm["target_connection_id"] = []string{mailbox, mailbox}
 	policyForm.Add("target_row_id", seedTarget.ID)
 	policyForm.Add("target_platform", "email")
 	policyForm.Add("target_name", "client")
@@ -559,15 +561,15 @@ func TestChannelsPageUsesCompactAgentPickerProjection(t *testing.T) {
 	h.SetAgentRepo(agentRepo)
 
 	alpha := &models.Agent{Name: "Alpha Picker", Enabled: true, SelectableAsPrimary: true, SystemPrompt: strings.Repeat("large hidden prompt ", 1024), ToolConfig: models.AgentToolConfig{ScopedFiles: []models.ScopedFilesConfig{{Directory: "src", Permissions: []string{"read"}}}}}
-	if err := agentRepo.Create(context.Background(), alpha); err != nil {
+	if err := agentRepo.Create(targetOwnerContext(t), alpha); err != nil {
 		t.Fatalf("create alpha agent: %v", err)
 	}
 	zulu := &models.Agent{Name: "Zulu Picker", Enabled: true, SelectableAsPrimary: true, SystemPrompt: strings.Repeat("large hidden prompt ", 1024)}
-	if err := agentRepo.Create(context.Background(), zulu); err != nil {
+	if err := agentRepo.Create(targetOwnerContext(t), zulu); err != nil {
 		t.Fatalf("create zulu agent: %v", err)
 	}
 	archived := &models.Agent{Name: "Archived Picker", GeneratedStatus: models.AgentStatusArchived}
-	if err := agentRepo.Create(context.Background(), archived); err != nil {
+	if err := agentRepo.Create(targetOwnerContext(t), archived); err != nil {
 		t.Fatalf("create archived agent: %v", err)
 	}
 
@@ -636,11 +638,15 @@ func TestChannelsPageBatchesSettingsReadsAndPreservesRenderedValues(t *testing.T
 	}
 
 	body := rec.Body.String()
+	for _, secret := range []string{"batch-private-key", "batch-pat", "email-secret"} {
+		if strings.Contains(body, secret) {
+			t.Fatal("Channels returned saved credentials")
+		}
+	}
 	for _, snippet := range []string{
 		`name="github_app_id" class="input input-bordered" value="98765"`,
 		`name="github_app_slug" class="input input-bordered" value="batch-app"`,
-		`batch-private-key`,
-		`value="batch-pat"`,
+
 		`name="github_api_endpoint"`,
 		`value="https://ghe.example/api/v3"`,
 		`name="slack_client_id" class="input input-bordered" value="slack-client-id"`,
@@ -648,11 +654,6 @@ func TestChannelsPageBatchesSettingsReadsAndPreservesRenderedValues(t *testing.T
 		`value="slack-app-token"`,
 		`value="slack-bot-override"`,
 		`value="discord-bot-token"`,
-		`name="email_address" class="input input-bordered" value="bot@example.com"`,
-		`value="email-secret"`,
-		`name="email_imap_host" class="input input-bordered" value="imap.example.com"`,
-		`name="email_smtp_host" class="input input-bordered" value="smtp.example.com"`,
-		`name="email_poll_interval_seconds" class="input input-bordered" value="45"`,
 		"Explicit targets allowed",
 	} {
 		if !strings.Contains(body, snippet) {
@@ -666,15 +667,10 @@ func TestChannelsPageBatchesSettingsReadsAndPreservesRenderedValues(t *testing.T
 		"Send task responses to Telegram",
 		"Send task completion/failure notifications for Slack-created tasks",
 		"Send task completion/failure notifications for Discord-created tasks",
-		"Send task completion/failure replies by email",
-		"Mark existing unread messages seen on start",
 	} {
 		if tag := inputTagBeforeText(body, label); strings.Contains(tag, "checked") {
 			t.Fatalf("expected checkbox before %q to render unchecked from saved false setting, got %s", label, tag)
 		}
-	}
-	if tag := inputTagByName(body, "email_skip_attachments"); !strings.Contains(tag, "checked") {
-		t.Fatalf("expected email_skip_attachments to render checked, got %s", tag)
 	}
 	for _, option := range []struct {
 		value string
@@ -682,19 +678,10 @@ func TestChannelsPageBatchesSettingsReadsAndPreservesRenderedValues(t *testing.T
 	}{
 		{service.GitHubAuthModeApp, "GitHub App"},
 		{service.SlackBotTokenSourceManual, "Manual Override Token"},
-		{service.EmailProviderFastmail, "Fastmail"},
 	} {
 		tag := optionTagByValue(body, option.value)
 		if !strings.Contains(tag, "selected") || !strings.Contains(tag, option.label) {
 			t.Fatalf("expected option %q to render selected with label %q, got %s", option.value, option.label, tag)
-		}
-	}
-	for _, snippet := range []string{
-		`name="email_imap_port" class="input input-bordered" value="1993"`,
-		`name="email_smtp_port" class="input input-bordered" value="2587"`,
-	} {
-		if !strings.Contains(body, snippet) {
-			t.Fatalf("Channels response missing normalized setting snippet %q", snippet)
 		}
 	}
 }
@@ -709,28 +696,15 @@ func TestChannelsPageDefaultsStillRenderWhenSettingsAreMissing(t *testing.T) {
 	if tag := inputTagByID(body, "channel_telegram_rich_messages_v2"); !strings.Contains(tag, "checked") {
 		t.Fatalf("expected Telegram rich messages default checked, got %s", tag)
 	}
-	if tag := inputTagBeforeText(body, "Mark existing unread messages seen on start"); !strings.Contains(tag, "checked") {
-		t.Fatalf("expected mark-existing-seen default checked, got %s", tag)
-	}
 	for _, option := range []struct {
 		value string
 		label string
 	}{
 		{service.SlackBotTokenSourceOAuth, "OAuth Callback Token"},
-		{service.EmailProviderCustom, "Custom"},
 	} {
 		tag := optionTagByValue(body, option.value)
 		if !strings.Contains(tag, "selected") || !strings.Contains(tag, option.label) {
 			t.Fatalf("expected default option %q to render selected with label %q, got %s", option.value, option.label, tag)
-		}
-	}
-	for _, snippet := range []string{
-		`name="email_imap_port" class="input input-bordered" value="993"`,
-		`name="email_smtp_port" class="input input-bordered" value="587"`,
-		`name="email_poll_interval_seconds" class="input input-bordered" value="15"`,
-	} {
-		if !strings.Contains(body, snippet) {
-			t.Fatalf("Channels response missing default setting snippet %q", snippet)
 		}
 	}
 	if strings.Contains(body, "Explicit targets allowed") {
@@ -787,7 +761,7 @@ func BenchmarkHandlerChannelsSettingsBatchedContention(b *testing.B) {
 
 func seedRepresentativeChannelsSettings(t testing.TB, settingsRepo persistence.SettingsStore, projectID, otherProjectID string) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := targetOwnerContext(t)
 	settings := map[string]string{
 		service.TelegramSettingBotToken:                                       "telegram-batch-token",
 		service.TelegramSettingSendResponses:                                  "false",
@@ -830,7 +804,7 @@ func seedRepresentativeChannelsSettings(t testing.TB, settingsRepo persistence.S
 
 func TestChannelsPageExplicitTargetsSettingMatchesFullPageAndHTMX(t *testing.T) {
 	tc := NewStoreTestContext(t)
-	if err := tc.settingsRepo.Set(context.Background(), service.SendMessageAllowExplicitTargetsSetting+":default", "true"); err != nil {
+	if err := tc.settingsRepo.Set(targetOwnerContext(t), service.SendMessageAllowExplicitTargetsSetting+":default", "true"); err != nil {
 		t.Fatalf("failed to seed explicit target policy: %v", err)
 	}
 
@@ -939,7 +913,7 @@ func TestChannelsPageConnectedCardsHideTokenSpecificTextAndActions(t *testing.T)
 		},
 	})
 
-	if err := h.settingsRepo.Set(context.Background(), "telegram_bot_token", "test-token"); err != nil {
+	if err := h.settingsRepo.Set(targetOwnerContext(t), "telegram_bot_token", "test-token"); err != nil {
 		t.Fatalf("failed to seed telegram token: %v", err)
 	}
 
@@ -1013,12 +987,12 @@ func TestChannelsPageStatusBadgesRenderAtBottomOfDetailsSection(t *testing.T) {
 		},
 	})
 
-	if err := h.settingsRepo.Set(context.Background(), "telegram_bot_token", "test-token"); err != nil {
+	if err := h.settingsRepo.Set(targetOwnerContext(t), "telegram_bot_token", "test-token"); err != nil {
 		t.Fatalf("failed to seed telegram token: %v", err)
 	}
 
 	if h.slackAuthRepo != nil {
-		if err := h.slackAuthRepo.Create(context.Background(), &models.SlackAuthorizedUser{
+		if err := h.slackAuthRepo.Create(targetOwnerContext(t), &models.SlackAuthorizedUser{
 			ProjectID:   "default",
 			SlackUserID: "U123",
 			DisplayName: "Slack User",
@@ -1030,7 +1004,7 @@ func TestChannelsPageStatusBadgesRenderAtBottomOfDetailsSection(t *testing.T) {
 	if h.telegramAuthRepo == nil {
 		h.SetTelegramAuthRepo(db.TelegramAuth)
 	}
-	if err := h.telegramAuthRepo.Create(context.Background(), &models.TelegramAuthorizedUser{
+	if err := h.telegramAuthRepo.Create(targetOwnerContext(t), &models.TelegramAuthorizedUser{
 		ProjectID:        "default",
 		TelegramUserID:   1001,
 		TelegramUsername: "tguser",
@@ -1042,7 +1016,7 @@ func TestChannelsPageStatusBadgesRenderAtBottomOfDetailsSection(t *testing.T) {
 	if h.discordAuthRepo == nil {
 		h.SetDiscordAuthRepo(db.DiscordAuth)
 	}
-	if err := h.discordAuthRepo.Create(context.Background(), &models.DiscordAuthorizedUser{
+	if err := h.discordAuthRepo.Create(targetOwnerContext(t), &models.DiscordAuthorizedUser{
 		ProjectID:     "default",
 		DiscordUserID: "1002",
 		DisplayName:   "Discord User",
@@ -1149,7 +1123,7 @@ func TestChannelsPageTelegramMenuShowsDeleteAndNoChannelMenuUsesRemove(t *testin
 			return service.DiscordConnectionStatus{Configured: true, Connected: true, Running: true}, nil
 		},
 	})
-	if err := h.settingsRepo.Set(context.Background(), "telegram_bot_token", "test-token"); err != nil {
+	if err := h.settingsRepo.Set(targetOwnerContext(t), "telegram_bot_token", "test-token"); err != nil {
 		t.Fatalf("failed to seed telegram token: %v", err)
 	}
 
@@ -1167,10 +1141,15 @@ func TestChannelsPageTelegramMenuShowsDeleteAndNoChannelMenuUsesRemove(t *testin
 		if card == "" {
 			t.Fatalf("expected %s card to render", channelType)
 		}
-		if !strings.Contains(card, "Delete") {
+		_, content, found := strings.Cut(card, "data-menu-content")
+		menu, _, closed := strings.Cut(content, "</ul>")
+		if !found || !closed {
+			t.Fatalf("expected %s card menu to render", channelType)
+		}
+		if !strings.Contains(menu, ">Delete</button>") {
 			t.Fatalf("expected %s card menu to contain Delete action", channelType)
 		}
-		if strings.Contains(card, "Remove") {
+		if strings.Contains(menu, ">Remove</button>") {
 			t.Fatalf("did not expect %s card menu to contain Remove action", channelType)
 		}
 	}
@@ -1199,11 +1178,11 @@ func TestChannelsPageDeleteActionsUseConfirmationDialog(t *testing.T) {
 			return service.DiscordConnectionStatus{Configured: true, Connected: true, Running: true}, nil
 		},
 	})
-	if err := h.settingsRepo.Set(context.Background(), "telegram_bot_token", "test-token"); err != nil {
+	if err := h.settingsRepo.Set(targetOwnerContext(t), "telegram_bot_token", "test-token"); err != nil {
 		t.Fatalf("failed to seed telegram token: %v", err)
 	}
 	webhook := &models.WebhookEndpoint{ProjectID: "default", Name: "Deploy Alerts", Enabled: true, DefaultPriority: 2}
-	if err := webhookRepo.Create(context.Background(), webhook); err != nil {
+	if err := webhookRepo.Create(targetOwnerContext(t), webhook); err != nil {
 		t.Fatalf("failed to seed webhook: %v", err)
 	}
 
@@ -1330,7 +1309,6 @@ func TestChannelsPagePasswordToggleButtonStaysFixedOnActive(t *testing.T) {
 		`resetSecretInputVisibility('slack_app_token')`,
 		`resetSecretInputVisibility('slack_bot_token')`,
 		`resetSecretInputVisibility('discord_bot_token')`,
-		`resetSecretInputVisibility('email_password')`,
 		`resetSecretInputVisibility('webhook_secret_display')`,
 	} {
 		if !strings.Contains(body, want) {

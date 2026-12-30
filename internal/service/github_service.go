@@ -21,9 +21,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/openvibely/openvibely/internal/applog"
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/httpclient"
 	"github.com/openvibely/openvibely/internal/httpretry"
 	"github.com/openvibely/openvibely/internal/persistence"
@@ -58,6 +60,7 @@ const (
 var errGitHubRedirectNotAllowed = errors.New("github redirects are not allowed")
 
 type GitHubConnectionStatus struct {
+	PersonalStatus string
 	Configured     bool
 	Connected      bool
 	AuthMode       string
@@ -68,14 +71,20 @@ type GitHubConnectionStatus struct {
 	AppConfigured  bool
 }
 
+// Automation configuration depends on credential presence, independent of live API health.
+func (s GitHubConnectionStatus) authConfigured() bool {
+	return s.Configured && (s.Connected || s.AuthMode == GitHubAuthModePAT && s.HasPAT)
+}
+
 type GitHubRepoRef struct {
-	ProjectID  string `json:"-"`
-	Owner      string
-	Name       string
-	FullName   string
-	CloneURL   string
-	HTMLURL    string
-	APIBaseURL string
+	ConnectionID string `json:"-"`
+	ProjectID    string `json:"-"`
+	Owner        string
+	Name         string
+	FullName     string
+	CloneURL     string
+	HTMLURL      string
+	APIBaseURL   string
 }
 
 type GitHubPullRequest struct {
@@ -236,6 +245,8 @@ type githubAppConfig struct {
 }
 
 type GitHubService struct {
+	healthMu                sync.Mutex
+	personalHealth          map[personalGitHubOwner]personalGitHubHealth
 	channelRouter           *ChannelMessageRouter
 	gitRuntime              *gitidentity.Runtime
 	gitRunIdentities        persistence.RunIdentityStore
@@ -369,30 +380,31 @@ func (s *GitHubService) GetConnectionStatus(ctx context.Context) (GitHubConnecti
 	if err != nil {
 		return GitHubConnectionStatus{}, err
 	}
-	var pat string
+	status := GitHubConnectionStatus{AuthMode: mode, AppConfigured: appCfg.isConfigured()}
 	if mode == GitHubAuthModePAT {
-		pat, err = s.getPAT(ctx)
-		if err != nil {
-			return GitHubConnectionStatus{}, err
-		}
-	}
-
-	status := GitHubConnectionStatus{
-		AuthMode:      mode,
-		HasPAT:        strings.TrimSpace(pat) != "",
-		AppConfigured: appCfg.isConfigured(),
-	}
-	if mode == GitHubAuthModePAT {
-		status.Configured = status.HasPAT
-		status.Connected = status.HasPAT
 		if s.personalConnections != nil {
 			c, err := s.PersonalConnection(ctx)
 			if err != nil {
 				return status, err
 			}
-			status.AccountLogin = c.Login
-			status.AccountType = "User"
-		} else if s.settingsRepo != nil {
+			status.PersonalStatus = s.personalStatus(ctx, c)
+			status.Connected = status.PersonalStatus == ""
+			if c != nil {
+				status.HasPAT = c.PAT != ""
+				status.Configured = status.HasPAT
+				status.AccountLogin = c.Login
+				status.AccountType = "User"
+			}
+			return status, nil
+		}
+		pat, err := s.getPAT(ctx)
+		if err != nil {
+			return status, err
+		}
+		status.HasPAT = strings.TrimSpace(pat) != ""
+		status.Configured = status.HasPAT
+		status.Connected = status.HasPAT
+		if s.settingsRepo != nil {
 			patLogin, _ := s.settingsRepo.Get(ctx, GitHubSettingPATUserLogin)
 			status.AccountLogin = strings.TrimSpace(patLogin)
 			if status.AccountLogin != "" {
@@ -406,7 +418,7 @@ func (s *GitHubService) GetConnectionStatus(ctx context.Context) (GitHubConnecti
 		return status, nil
 	}
 
-	installationID, err := s.settingsRepo.Get(ctx, githubSettingInstallationID)
+	installationID, err := s.installationID(ctx)
 	if err != nil {
 		return status, err
 	}
@@ -540,6 +552,10 @@ func (s *GitHubService) lockProjectClone(ctx context.Context, projectID string) 
 }
 
 func (s *GitHubService) CloneProjectRepo(ctx context.Context, projectID, repoURL string) (string, string, error) {
+	ctx, selectErr := s.projectCredential(ctx, projectID)
+	if selectErr != nil {
+		return "", "", selectErr
+	}
 	return s.CloneProjectRepoWithEndpoint(ctx, projectID, repoURL, s.GlobalAPIEndpoint(ctx))
 }
 
@@ -578,6 +594,10 @@ func (s *GitHubService) CloneProjectRepoWithEndpoint(ctx context.Context, projec
 // RecoverProjectRepo restores only a missing managed checkout. Unlike URL-change
 // recloning, it never replaces an existing file, directory, or symlink.
 func (s *GitHubService) RecoverProjectRepo(ctx context.Context, projectID, currentRepoPath, repoURL string) error {
+	ctx, selectErr := s.projectCredential(ctx, projectID)
+	if selectErr != nil {
+		return selectErr
+	}
 	unlock, err := s.lockProjectClone(ctx, projectID)
 	if err != nil {
 		return err
@@ -624,6 +644,10 @@ func (s *GitHubService) RecoverProjectRepo(ctx context.Context, projectID, curre
 // RecloneProjectRepoAndSave keeps sync out until the replacement and its
 // project settings agree. A failed save restores the previous checkout.
 func (s *GitHubService) RecloneProjectRepoAndSave(ctx context.Context, projectID, currentRepoPath, repoURL string, save func(string, string) error) error {
+	ctx, selectErr := s.projectCredential(ctx, projectID)
+	if selectErr != nil {
+		return selectErr
+	}
 	apiEndpoint := s.GlobalAPIEndpoint(ctx)
 	unlock, err := s.lockProjectClone(ctx, projectID)
 	if err != nil {
@@ -793,7 +817,7 @@ func (s *GitHubService) DefaultBranch(ctx context.Context, repo *GitHubRepoRef) 
 		return "", fmt.Errorf("repository reference is required")
 	}
 	var response string
-	if managed, err := s.managedOperation(ctx, repo, "read", "DefaultBranch", []any{}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "DefaultBranch", []any{}, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -861,7 +885,7 @@ func (s *GitHubService) ReplaceBranchHead(ctx context.Context, repo *GitHubRepoR
 	}
 
 	var response string
-	if managed, err := s.managedOperation(ctx, repo, "replace_branch", "ReplaceBranchHead", req, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "replace_branch", "ReplaceBranchHead", req, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -877,7 +901,7 @@ func (s *GitHubService) ReplaceBranchHead(ctx context.Context, repo *GitHubRepoR
 	}
 	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedHead)
 	refspec := fmt.Sprintf("HEAD:refs/heads/%s", branch)
-	if _, err := s.runGit(ctx, dir, gitHubTokenEnvForURL(token, remoteURL), "push", lease, remoteURL, refspec); err != nil {
+	if _, err := s.runGitWithToken(ctx, dir, token, remoteURL, "push", lease, remoteURL, refspec); err != nil {
 		return "", fmt.Errorf("lease-guarded branch replacement failed; remote head may have changed: %w", err)
 	}
 	return headSHA, nil
@@ -958,7 +982,7 @@ func (s *GitHubService) publishBranchSnapshot(ctx context.Context, repo *GitHubR
 	}
 
 	var response *GitHubPublishBranchResult
-	if managed, err := s.managedOperation(ctx, repo, "publish_pr", "PublishBranch", publishReq, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "publish_branch", "PublishBranch", publishReq, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -1155,7 +1179,7 @@ func (s *GitHubService) githubCommitStats(ctx context.Context, token string, rep
 	changedFiles := make([]string, 0, len(payload.Files))
 	seen := map[string]bool{}
 	for _, file := range payload.Files {
-		path := strings.TrimSpace(file.Filename)
+		path := file.Filename
 		if path == "" || seen[path] {
 			continue
 		}
@@ -1436,12 +1460,36 @@ func (s *GitHubService) githubTreePathEntry(ctx context.Context, token string, r
 	return githubTreeEntry{}, false, nil
 }
 
+// Keep inline text small enough to avoid turning a batch of files into an
+// unbounded tree request. These are local budgets, not GitHub API limits.
+const (
+	githubTreeInlineFileBytes = 64 << 10
+	githubTreeInlineBudget    = 2 << 20
+)
+
+// GitHub accepts either content or sha for a blob. JSON strings cannot
+// round-trip arbitrary bytes, so binary and special files keep using blobs.
+func inlineTreeContent(change githubBranchChange, remaining int) (string, int) {
+	if (change.Mode != "100644" && change.Mode != "100755") ||
+		len(change.Content) > githubTreeInlineFileBytes || len(change.Content) > remaining ||
+		!utf8.Valid(change.Content) || bytes.IndexByte(change.Content, 0) >= 0 {
+		return "", 0
+	}
+	text := string(change.Content)
+	encoded, _ := json.Marshal(text)
+	if len(encoded) > remaining {
+		return "", 0
+	}
+	return text, len(encoded)
+}
+
 func (s *GitHubService) createGitHubTree(ctx context.Context, token string, repo *GitHubRepoRef, baseTreeSHA string, changes []githubBranchChange) (string, error) {
 	// Preserve deterministic original ordering of the tree entries. Each blob
 	// SHA is written back into the entry at its original index, so parallel
 	// uploads never reorder the tree or misattribute a SHA to the wrong path.
 	tree := make([]map[string]any, len(changes))
 	blobIndexes := make([]int, 0, len(changes))
+	remaining := githubTreeInlineBudget
 	for i, change := range changes {
 		entryType := "blob"
 		if change.Delete {
@@ -1450,33 +1498,63 @@ func (s *GitHubService) createGitHubTree(ctx context.Context, token string, repo
 		entry := map[string]any{"path": change.Path, "mode": change.Mode, "type": entryType}
 		if change.Delete {
 			entry["sha"] = nil
+		} else if text, cost := inlineTreeContent(change, remaining); cost > 0 {
+			entry["content"] = text
+			remaining -= cost
 		} else {
 			blobIndexes = append(blobIndexes, i)
 		}
 		tree[i] = entry
 	}
 
-	// Deletion-only changes never start blob workers.
-	if len(blobIndexes) > 0 {
-		group, groupCtx := errgroup.WithContext(ctx)
-		group.SetLimit(githubTreeBlobUploadConcurrency)
-		for _, idx := range blobIndexes {
-			idx := idx
-			change := changes[idx]
-			group.Go(func() error {
-				blobSHA, err := s.createGitHubBlob(groupCtx, token, repo, change.Content)
-				if err != nil {
-					return fmt.Errorf("creating blob for %s: %w", change.Path, err)
-				}
-				tree[idx]["sha"] = blobSHA
-				return nil
-			})
+	upload := func(indexes []int) error {
+		// Deletion-only changes never start blob workers.
+		if len(indexes) > 0 {
+			group, groupCtx := errgroup.WithContext(ctx)
+			group.SetLimit(githubTreeBlobUploadConcurrency)
+			for _, idx := range indexes {
+				idx := idx
+				change := changes[idx]
+				group.Go(func() error {
+					blobSHA, err := s.createGitHubBlob(groupCtx, token, repo, change.Content)
+					if err != nil {
+						return fmt.Errorf("creating blob for %s: %w", change.Path, err)
+					}
+					tree[idx]["sha"] = blobSHA
+					return nil
+				})
+			}
+			if err := group.Wait(); err != nil {
+				return publishStepError("upload file contents for branch", "", err)
+			}
 		}
-		if err := group.Wait(); err != nil {
-			return "", publishStepError("upload file contents for branch", "", err)
+
+		return nil
+	}
+	if err := upload(blobIndexes); err != nil {
+		return "", err
+	}
+	sha, err := s.postGitHubTree(ctx, token, repo, baseTreeSHA, tree)
+	// A proxy or enterprise instance may enforce a smaller request limit.
+	// Only retry an explicit 413, never a dropped connection or ambiguous write.
+	var response *httpretry.ResponseError
+	if remaining == githubTreeInlineBudget || !errors.As(err, &response) || response.StatusCode != http.StatusRequestEntityTooLarge {
+		return sha, err
+	}
+	blobIndexes = blobIndexes[:0]
+	for i, entry := range tree {
+		if _, ok := entry["content"]; ok {
+			delete(entry, "content")
+			blobIndexes = append(blobIndexes, i)
 		}
 	}
+	if err := upload(blobIndexes); err != nil {
+		return "", err
+	}
+	return s.postGitHubTree(ctx, token, repo, baseTreeSHA, tree)
+}
 
+func (s *GitHubService) postGitHubTree(ctx context.Context, token string, repo *GitHubRepoRef, baseTreeSHA string, tree []map[string]any) (string, error) {
 	payload := map[string]any{"base_tree": baseTreeSHA, "tree": tree}
 	body, _ := json.Marshal(payload)
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/git/trees", githubAPIBaseURLForRepo(repo, s.apiBaseURL), url.PathEscape(repo.Owner), url.PathEscape(repo.Name))
@@ -1939,7 +2017,7 @@ func (s *GitHubService) GetPullRequest(ctx context.Context, repo *GitHubRepoRef,
 	}
 
 	var response *GitHubPullRequest
-	if managed, err := s.managedOperation(ctx, repo, "read", "GetPullRequest", []any{number}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "GetPullRequest", []any{number}, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -1988,7 +2066,7 @@ func (s *GitHubService) UpdatePullRequestBody(ctx context.Context, repo *GitHubR
 		return fmt.Errorf("pull request body is required")
 	}
 
-	if managed, err := s.managedOperation(ctx, repo, "publish_pr", "UpdatePullRequestBody", []any{number, body}, nil); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "publish_pr", "UpdatePullRequestBody", []any{number, body}, nil); managed {
 		return err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2005,7 +2083,7 @@ func (s *GitHubService) UpdatePullRequestBody(ctx context.Context, repo *GitHubR
 
 func (s *GitHubService) FindPullRequestByBranch(ctx context.Context, repo *GitHubRepoRef, branch string) (*GitHubPullRequest, error) {
 	var response *GitHubPullRequest
-	if managed, err := s.managedOperation(ctx, repo, "read", "FindPullRequestByBranch", []any{branch}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "FindPullRequestByBranch", []any{branch}, &response); managed {
 		return response, err
 	}
 
@@ -2014,7 +2092,7 @@ func (s *GitHubService) FindPullRequestByBranch(ctx context.Context, repo *GitHu
 
 func (s *GitHubService) FindPullRequestForTarget(ctx context.Context, repo *GitHubRepoRef, head, headRepo, base string) (*GitHubPullRequest, error) {
 	var response *GitHubPullRequest
-	if managed, err := s.managedOperation(ctx, repo, "read", "FindPullRequestForTarget", []any{head, headRepo, base}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "FindPullRequestForTarget", []any{head, headRepo, base}, &response); managed {
 		return response, err
 	}
 
@@ -2098,7 +2176,7 @@ func (s *GitHubService) CreatePullRequest(ctx context.Context, repo *GitHubRepoR
 	}
 
 	var response *GitHubPullRequest
-	if managed, err := s.managedOperation(ctx, repo, "publish_pr", "CreatePullRequest", createReq, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "publish_pr", "CreatePullRequest", createReq, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2160,7 +2238,7 @@ func (s *GitHubService) EnsureIssueLabels(ctx context.Context, repo *GitHubRepoR
 	if len(labels) == 0 {
 		return nil
 	}
-	if managed, err := s.managedOperation(ctx, repo, "labels", "EnsureIssueLabels", labels, nil); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "labels", "EnsureIssueLabels", labels, nil); managed {
 		return err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2220,7 +2298,7 @@ func (s *GitHubService) CreateIssue(ctx context.Context, repo *GitHubRepoRef, cr
 	createReq.Labels = labels
 	createReq.Assignees = cleanGitHubStringList(createReq.Assignees)
 	var response *GitHubIssue
-	if managed, err := s.managedOperation(ctx, repo, "create_issue", "CreateIssue", createReq, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "create_issue", "CreateIssue", createReq, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2269,7 +2347,7 @@ func (s *GitHubService) GetIssue(ctx context.Context, repo *GitHubRepoRef, issue
 	}
 
 	var response *GitHubIssue
-	if managed, err := s.managedOperation(ctx, repo, "read", "GetIssue", []any{issueNumber}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "GetIssue", []any{issueNumber}, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2303,7 +2381,7 @@ func (s *GitHubService) CommentOnIssue(ctx context.Context, repo *GitHubRepoRef,
 		return fmt.Errorf("comment body is required")
 	}
 
-	if managed, err := s.managedOperation(ctx, repo, "comment", "CommentOnIssue", []any{issueNumber, bodyText}, nil); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "comment", "CommentOnIssue", []any{issueNumber, bodyText}, nil); managed {
 		return err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2327,7 +2405,7 @@ func (s *GitHubService) ListPullRequestFeedback(ctx context.Context, repo *GitHu
 		return nil, fmt.Errorf("pull request number is required")
 	}
 	var response []GitHubPullRequestFeedback
-	if managed, err := s.managedOperation(ctx, repo, "forward_feedback", "ListPullRequestFeedback", prNumber, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "forward_feedback", "ListPullRequestFeedback", prNumber, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2437,7 +2515,7 @@ func (s *GitHubService) AddLabelsToIssue(ctx context.Context, repo *GitHubRepoRe
 		return fmt.Errorf("at least one label is required")
 	}
 
-	if managed, err := s.managedOperation(ctx, repo, "labels", "AddLabelsToIssue", []any{issueNumber, cleaned}, nil); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "labels", "AddLabelsToIssue", []any{issueNumber, cleaned}, nil); managed {
 		return err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2461,7 +2539,7 @@ func (s *GitHubService) CloseIssue(ctx context.Context, repo *GitHubRepoRef, iss
 		return fmt.Errorf("issue number is required")
 	}
 
-	if managed, err := s.managedOperation(ctx, repo, "close", "CloseIssue", issueNumber, nil); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "close", "CloseIssue", issueNumber, nil); managed {
 		return err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -2483,7 +2561,7 @@ func (s *GitHubService) GetAuthenticatedUser(ctx context.Context) (*GitHubAuthen
 
 func (s *GitHubService) GetAuthenticatedUserForRepo(ctx context.Context, repo *GitHubRepoRef) (*GitHubAuthenticatedUser, error) {
 	var response *GitHubAuthenticatedUser
-	if managed, err := s.managedOperation(ctx, repo, "read", "GetAuthenticatedUserForRepo", []any{}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "GetAuthenticatedUserForRepo", []any{}, &response); managed {
 		return response, err
 	}
 
@@ -2507,7 +2585,7 @@ func (s *GitHubService) getAuthenticatedUser(ctx context.Context, repo *GitHubRe
 		if s.settingsRepo == nil {
 			return nil, fmt.Errorf("settings repository not configured")
 		}
-		useGlobalAppLoginCache := repo == nil || strings.TrimSpace(repo.APIBaseURL) == ""
+		useGlobalAppLoginCache := selectedGitHub(ctx) == nil && ctx.Value(githubBoundKey{}) == nil && (repo == nil || strings.TrimSpace(repo.APIBaseURL) == "")
 		login := ""
 		if useGlobalAppLoginCache {
 			login, err = s.settingsRepo.Get(ctx, githubSettingAccountLogin)
@@ -2517,7 +2595,7 @@ func (s *GitHubService) getAuthenticatedUser(ctx context.Context, repo *GitHubRe
 			login = strings.TrimSpace(login)
 		}
 		if login == "" {
-			installationID, err := s.settingsRepo.Get(ctx, githubSettingInstallationID)
+			installationID, err := s.installationID(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -2622,7 +2700,7 @@ func (s *GitHubService) getPATAuthenticatedUserForRepo(ctx context.Context, repo
 
 func (s *GitHubService) ListAssignedIssues(ctx context.Context, repo *GitHubRepoRef, assignee string) ([]GitHubIssue, error) {
 	var response []GitHubIssue
-	if managed, err := s.managedOperation(ctx, repo, "read", "ListAssignedIssues", []any{assignee}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "ListAssignedIssues", []any{assignee}, &response); managed {
 		return response, err
 	}
 
@@ -2646,7 +2724,7 @@ func (s *GitHubService) ListAuthenticatedAssignedIssues(ctx context.Context, rep
 		First  *GitHubAuthenticatedUser
 		Second []GitHubIssue
 	}
-	if managed, err := s.managedOperation(ctx, repo, "read", "ListAuthenticatedAssignedIssues", []any{}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "ListAuthenticatedAssignedIssues", []any{}, &response); managed {
 		return response.First, response.Second, err
 	}
 
@@ -2666,7 +2744,7 @@ func (s *GitHubService) ListAuthenticatedCreatedIssues(ctx context.Context, repo
 		First  *GitHubAuthenticatedUser
 		Second []GitHubIssue
 	}
-	if managed, err := s.managedOperation(ctx, repo, "read", "ListAuthenticatedCreatedIssues", []any{}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "ListAuthenticatedCreatedIssues", []any{}, &response); managed {
 		return response.First, response.Second, err
 	}
 
@@ -2756,7 +2834,7 @@ func (s *GitHubService) listIssuesWithToken(ctx context.Context, repo *GitHubRep
 
 func (s *GitHubService) FindPullRequestForIssue(ctx context.Context, repo *GitHubRepoRef, issueNumber int) (*GitHubPullRequest, error) {
 	var response *GitHubPullRequest
-	if managed, err := s.managedOperation(ctx, repo, "read", "FindPullRequestForIssue", []any{issueNumber}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "FindPullRequestForIssue", []any{issueNumber}, &response); managed {
 		return response, err
 	}
 
@@ -2793,7 +2871,7 @@ func (s *GitHubService) FindPullRequestForIssue(ctx context.Context, repo *GitHu
 
 func (s *GitHubService) ListAssignedIssuesWithPullRequests(ctx context.Context, repo *GitHubRepoRef, assignee string) ([]GitHubIssueWithPullRequest, error) {
 	var response []GitHubIssueWithPullRequest
-	if managed, err := s.managedOperation(ctx, repo, "read", "ListAssignedIssuesWithPullRequests", []any{assignee}, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "read", "ListAssignedIssuesWithPullRequests", []any{assignee}, &response); managed {
 		return response, err
 	}
 
@@ -3232,6 +3310,20 @@ func (s *GitHubService) createOperationAccessToken(ctx context.Context, apiBaseU
 // createOperationAccessTokenWithMode also returns the resolved auth mode so callers
 // can branch on App vs PAT without repeating the mode lookup.
 func (s *GitHubService) createOperationAccessTokenWithMode(ctx context.Context, apiBaseURL string) (string, string, error) {
+	if err := checkTaskGitGrant(ctx); err != nil {
+		return "", "", err
+	}
+	if n := selectedGitHub(ctx); n != nil && n.API != apiBaseURL {
+		return "", "", channel.ErrUnavailable
+	}
+	if bound, ok := ctx.Value(githubBoundKey{}).(githubBound); ok {
+		if bound.api != apiBaseURL {
+			return "", "", channel.ErrUnavailable
+		}
+		if bound.installation == "" {
+			return bound.token, GitHubAuthModePAT, nil
+		}
+	}
 	appCfg, err := s.getAppConfig(ctx)
 	if err != nil {
 		return "", "", err
@@ -3271,7 +3363,7 @@ func (s *GitHubService) createInstallationAccessToken(ctx context.Context, apiBa
 	if s.settingsRepo == nil {
 		return "", fmt.Errorf("settings repository not configured")
 	}
-	installationID, err := s.settingsRepo.Get(ctx, githubSettingInstallationID)
+	installationID, err := s.installationID(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -3306,12 +3398,18 @@ func (s *GitHubService) createInstallationAccessToken(ctx context.Context, apiBa
 }
 
 func (s *GitHubService) cloneProjectRepo(ctx context.Context, tokenCloneURL, localCloneURL, destPath, apiBaseURL string) error {
+	if n := selectedGitHub(ctx); n != nil {
+		repo, err := ParseGitHubRepoURL(tokenCloneURL)
+		if err != nil || n.configure(&repo) != nil {
+			return channel.ErrUnavailable
+		}
+	}
 	token, tokenErr := s.createOperationAccessToken(ctx, apiBaseURL)
 	if tokenErr == nil {
 		return s.cloneWithToken(ctx, tokenCloneURL, destPath, token)
 	}
 
-	if gitidentity.Configured(s.GitContext(ctx)) {
+	if selectedGitHub(ctx) != nil || gitidentity.Configured(s.GitContext(ctx)) {
 		return fmt.Errorf("configure your GitHub connection before cloning: %w", tokenErr)
 	}
 	if err := s.cloneWithLocalGit(ctx, localCloneURL, destPath); err != nil {
@@ -3323,9 +3421,21 @@ func (s *GitHubService) cloneProjectRepo(ctx context.Context, tokenCloneURL, loc
 	return nil
 }
 
+func (s *GitHubService) runGitWithToken(ctx context.Context, dir, token, remote string, args ...string) ([]byte, error) {
+	if b, ok := ctx.Value(githubBoundKey{}).(githubBound); ok && !strings.EqualFold(remote, "https://"+b.action.Target+".git") {
+		return nil, channel.ErrUnavailable
+	}
+	if err := s.checkBoundRequest(ctx, nil); err != nil {
+		return nil, err
+	}
+	if err := checkTaskGitGrant(ctx); err != nil {
+		return nil, err
+	}
+	return s.runGit(ctx, dir, gitHubTokenEnvForURL(token, remote), args...)
+}
+
 func (s *GitHubService) cloneWithToken(ctx context.Context, cloneURL, destPath, token string) error {
-	extraEnv := gitHubTokenEnvForURL(token, cloneURL)
-	if _, err := s.runGit(ctx, "", extraEnv, "clone", cloneURL, destPath); err != nil {
+	if _, err := s.runGitWithToken(ctx, "", token, cloneURL, "clone", cloneURL, destPath); err != nil {
 		return fmt.Errorf("cloning repository: %w", err)
 	}
 	return nil
@@ -3604,6 +3714,7 @@ func (s *GitHubService) doGitHubJSONResponse(req *http.Request, target any) (htt
 	if req == nil {
 		return nil, fmt.Errorf("github API request is required")
 	}
+	health := s.personalRequestHealth(req)
 	policy := s.retryPolicy
 	policy.AllowReplay = githubRequestReplayable(req)
 	configuredOnRetry := policy.OnRetry
@@ -3622,6 +3733,12 @@ func (s *GitHubService) doGitHubJSONResponse(req *http.Request, target any) (htt
 		defer req.Body.Close()
 	}
 	result, err := httpretry.DoStream(req.Context(), policy, func(attemptCtx context.Context) (githubJSONResponse, bool, error) {
+		if err := checkTaskGitGrant(attemptCtx); err != nil {
+			return githubJSONResponse{}, false, err
+		}
+		if err := s.checkBoundRequest(attemptCtx, req.URL); err != nil {
+			return githubJSONResponse{}, false, err
+		}
 		attempt := req.Clone(attemptCtx)
 		if req.Body != nil {
 			if req.GetBody == nil {
@@ -3635,14 +3752,26 @@ func (s *GitHubService) doGitHubJSONResponse(req *http.Request, target any) (htt
 		}
 		resp, requestErr := s.httpClient.Do(attempt)
 		if requestErr != nil {
+			if attemptCtx.Err() == nil {
+				s.recordPersonalHealth(health, "Reconnecting")
+			}
 			if errors.Is(requestErr, errGitHubRedirectNotAllowed) {
 				return githubJSONResponse{}, false, errGitHubRedirectNotAllowed
 			}
 			return githubJSONResponse{}, false, requestErr
 		}
 		defer resp.Body.Close()
+		switch {
+		case resp.StatusCode == http.StatusUnauthorized:
+			s.recordPersonalHealth(health, "Authentication failed")
+		case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout:
+			s.recordPersonalHealth(health, "Reconnecting")
+		}
 		body, readErr := io.ReadAll(resp.Body)
 		if readErr != nil {
+			if attemptCtx.Err() == nil && resp.StatusCode != http.StatusUnauthorized {
+				s.recordPersonalHealth(health, "Reconnecting")
+			}
 			return githubJSONResponse{}, false, httpretry.NewStreamError(readErr)
 		}
 		result := githubJSONResponse{body: body, headers: resp.Header.Clone()}
@@ -3658,12 +3787,12 @@ func (s *GitHubService) doGitHubJSONResponse(req *http.Request, target any) (htt
 	if err != nil {
 		return nil, err
 	}
-	if target == nil {
-		return result.headers, nil
+	if target != nil {
+		if err := json.Unmarshal(result.body, target); err != nil {
+			return nil, err
+		}
 	}
-	if err := json.Unmarshal(result.body, target); err != nil {
-		return nil, err
-	}
+	s.recordPersonalHealth(health, "")
 	return result.headers, nil
 }
 
@@ -3795,6 +3924,12 @@ func (cfg githubAppConfig) isConfigured() bool {
 }
 
 func (s *GitHubService) getAppConfig(ctx context.Context) (githubAppConfig, error) {
+	if n := selectedGitHub(ctx); n != nil {
+		if n.Installation == "" {
+			return githubAppConfig{ProjectRepoRoot: s.projectRepoRoot}, nil
+		}
+		return githubAppConfig{AppID: n.AppID, AppSlug: n.AppSlug, AppPrivateKey: n.Secret, ProjectRepoRoot: s.projectRepoRoot}, nil
+	}
 	cfg := githubAppConfig{
 		AppID:           strings.TrimSpace(s.appID),
 		AppSlug:         strings.TrimSpace(s.appSlug),
@@ -3841,6 +3976,15 @@ func NormalizeGitHubAuthMode(raw string) string {
 }
 
 func (s *GitHubService) resolveAuthMode(ctx context.Context, appCfg githubAppConfig) (string, error) {
+	if n := selectedGitHub(ctx); n != nil {
+		return n.fields().Mode, nil
+	}
+	if bound, ok := ctx.Value(githubBoundKey{}).(githubBound); ok {
+		if bound.installation != "" {
+			return GitHubAuthModeApp, nil
+		}
+		return GitHubAuthModePAT, nil
+	}
 	if s.personalConnections != nil {
 		if s.settingsRepo != nil {
 			mode, err := s.settingsRepo.Get(ctx, GitHubSettingAuthMode)
@@ -3899,6 +4043,9 @@ func (s *GitHubService) getPAT(ctx context.Context) (string, error) {
 // GlobalAPIEndpoint returns the GitHub API endpoint saved in the global settings.
 // An empty string means public GitHub (https://api.github.com is the implicit default).
 func (s *GitHubService) GlobalAPIEndpoint(ctx context.Context) string {
+	if n := selectedGitHub(ctx); n != nil {
+		return n.API
+	}
 	if s.personalConnections != nil {
 		appCfg, configErr := s.getAppConfig(ctx)
 		mode, modeErr := s.resolveAuthMode(ctx, appCfg)

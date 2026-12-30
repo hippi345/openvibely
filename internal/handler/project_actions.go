@@ -50,7 +50,15 @@ var actDeleteProject = defineAction("project.delete", func(h *Handler, ctx conte
 	return cleanupWarning, nil
 })
 
+// Project settings only needs the picker fields. Credentials and account
+// configuration stay on the host. IDs round-trip through projectEditArgs.Values.
+type projectGitHubOption struct {
+	ID, Name                   string
+	Enabled, Selected, Private bool
+}
+
 type projectInfrastructure struct {
+	GitHub           []projectGitHubOption `remote:"raw"`
 	CanManage        bool
 	GlobalMaxWorkers int
 	ComputerEnabled  bool
@@ -61,6 +69,11 @@ var actProjectInfrastructure = defineAction("project.infrastructure", func(h *Ha
 	return a.ProjectID, authz.Manage, nil
 }, func(h *Handler, ctx context.Context, a projectPathArgs) (projectInfrastructure, error) {
 	var settings projectInfrastructure
+	for _, c := range h.personalGitHub.GitHubChannels(h.projectRuntimePrincipalContext(ctx), a.ProjectID) {
+		if c.Enabled || c.Selected {
+			settings.GitHub = append(settings.GitHub, projectGitHubOption{ID: c.ID, Name: c.Name, Enabled: c.Enabled, Selected: c.Selected, Private: c.Private})
+		}
+	}
 	if err := h.requireServerAdmin(ctx); err != nil {
 		if errors.Is(err, authz.ErrDenied) {
 			return settings, nil
@@ -98,6 +111,75 @@ type projectUpdateResult struct {
 	Message              string
 	CloneError           bool
 	ComputerUpdateFailed bool
+}
+
+// Pin the parent reported by GitHub. Unrelated edits preserve that URL even
+// when GitHub is offline. Publication checks the relationship again.
+func (h *Handler) projectAutoPRTarget(ctx context.Context, p *models.Project, choice string, changingRepo bool) (string, error) {
+	switch choice {
+	case "":
+		return p.AutoPRTargetURL, nil
+	case "project":
+		return "", nil
+	case "upstream":
+		if p.AutoPRTargetURL != "" {
+			return p.AutoPRTargetURL, nil
+		}
+	default:
+		if !strings.HasPrefix(choice, "upstream:") {
+			return "", errors.New("Invalid Auto-PR repository.")
+		}
+	}
+	if changingRepo {
+		return "", errors.New("Save the repository change before selecting its upstream parent.")
+	}
+	return h.upstreamPRTarget(ctx, p, choice)
+}
+
+func (h *Handler) resolveAutoPRTarget(ctx context.Context, projectID, choice string, saved *string) (*string, error) {
+	switch choice {
+	case "": // Older editors omit this field.
+		return saved, nil
+	case "inherit":
+		return nil, nil
+	case "project":
+		target := ""
+		return &target, nil
+	case "upstream":
+		if saved != nil && *saved != "" {
+			return saved, nil
+		}
+	default:
+		if !strings.HasPrefix(choice, "upstream:") {
+			return nil, statusErr(http.StatusBadRequest, "Invalid Auto-PR repository.")
+		}
+	}
+	project, err := h.projectSvc.GetByID(ctx, projectID)
+	if err != nil || project == nil {
+		return nil, statusErr(http.StatusBadRequest, "Could not load the project.")
+	}
+	target, err := h.upstreamPRTarget(ctx, project, choice)
+	if err != nil {
+		return nil, statusErr(http.StatusBadRequest, err.Error())
+	}
+	return &target, nil
+}
+
+// A replacement names the parent shown in the picker. Only GitHub supplies the URL.
+func (h *Handler) upstreamPRTarget(ctx context.Context, p *models.Project, selected string) (string, error) {
+	choices, _, err := h.changesRepositories(ctx, p)
+	if err != nil {
+		return "", errors.New("Could not verify the upstream repository. Check your GitHub connection and access to the fork and its parent.")
+	}
+	for _, choice := range choices {
+		if choice.Upstream {
+			if selected != "upstream" && !strings.EqualFold(selected, "upstream:"+choice.Name) {
+				return "", errors.New("The upstream parent changed. Reopen the repository picker and select it again.")
+			}
+			return choice.URL, nil
+		}
+	}
+	return "", errors.New("GitHub did not report an upstream parent for this repository.")
 }
 
 var actUpdateProject = defineAction("project.update", func(h *Handler, ctx context.Context, a projectEditArgs) (string, authz.Permission, error) {
@@ -149,10 +231,37 @@ var actUpdateProject = defineAction("project.update", func(h *Handler, ctx conte
 		}
 	}
 
-	// A destructive policy must never carry over to a different checkout.
 	changingRepo := recloneGitHubRepo || (settings.RepoSource != "github" && !settings.PreserveLegacyLocalProject && (settings.RepoPath != currentRepoPath || p.RepoURL != ""))
+	id, submitted := a.Values["github_connection_id"]
+	original := a.Values["github_original_id"]
+	// An absent picker or “Keep current configuration” preserves the original
+	// selection. A new checkout must still validate it, including None.
+	if !submitted || settings.RepoSource == "github" && id == "" {
+		id = original
+	}
+	if changingRepo || id != original {
+		actor := h.projectRuntimePrincipalContext(ctx)
+		if settings.RepoSource == "local" {
+			path := settings.RepoPath
+			if settings.PreserveLegacyLocalProject {
+				path = currentRepoPath
+			}
+			ctx, err = h.personalGitHub.SelectLocalGitHubChannel(actor, projectID, path, id, original)
+		} else {
+			ctx, err = h.personalGitHub.SelectGitHubChannel(actor, projectID, settings.RepoURL, id, original)
+		}
+		if err != nil {
+			return projectUpdateResult{Code: http.StatusBadRequest, Message: err.Error()}, nil
+		}
+	}
+	// Repository policies and publication destinations belong to this checkout.
 	if changingRepo {
 		p.RepositorySync = models.RepositorySync{}
+		p.AutoPRTargetURL = ""
+	}
+	p.AutoPRTargetURL, err = h.projectAutoPRTarget(ctx, p, a.value("auto_pr_target"), changingRepo)
+	if err != nil {
+		return projectUpdateResult{Code: http.StatusBadRequest, Message: err.Error()}, nil
 	}
 	if a.Sync != nil {
 		if changingRepo {

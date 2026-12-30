@@ -4,16 +4,30 @@
     'use strict';
     // Capture bare launch routes before the sidebar adds project_id. Explicit
     // Tasks links must retain their requested project, search and filters.
-    const bareTasksLaunch = !location.search && (location.pathname === '/tasks' || location.pathname === '/');
-    const desktopLaunch = location.pathname === '/tasks/new' && !location.search &&
+    const launch = new URLSearchParams(location.search);
+    launch.delete('ov_org');
+    const resumingOrganization = ['/tasks', '/organization'].includes(location.pathname) && launch.toString() === 'resume=organization';
+    if (resumingOrganization) history.replaceState(history.state, '', location.pathname);
+    const bareTasksLaunch = (resumingOrganization || !launch.size) && (location.pathname === '/tasks' || location.pathname === '/');
+    const desktopLaunch = location.pathname === '/tasks/new' && !launch.size &&
         !document.referrer && document.documentElement.dataset.openvibelyRuntime === 'desktop';
     window.openVibelyInstallWorkspaceTabs = function (options) {
         const list = options.list, select = options.select;
         const projectPages = new Map();
         let suppressClick = false;
         let historyRequest = null;
-        document.addEventListener('htmx:historyCacheMiss', event => { historyRequest = event.detail.xhr; });
         let parkedTabs = null;
+        let boardRollback = null;
+        function canRestoreBoard(board) {
+            return board?.href === location.href && hostElement?.parentElement?.id === 'main-content';
+        }
+        // HTMX can handle Back before our popstate listener. Don't replace the parked board.
+        function onHistoryLoad(event) {
+            if (canRestoreBoard(boardRollback)) event.preventDefault();
+            else if (event.type === 'htmx:historyCacheMiss') historyRequest = event.detail.xhr;
+        }
+        document.addEventListener('htmx:historyCacheMiss', onHistoryLoad);
+        document.addEventListener('htmx:historyCacheHit', onHistoryLoad);
         let sidebarID = null;
         let pendingSidebarProject = null;
         function retainPanes(state = model.snapshot()) {
@@ -21,10 +35,11 @@
         }
         let model, host = null, hostElement = null, rendering = false, restoring = false, mounting = false, structure = "";
         // Old browser history entries can still reference the source server.
+        const workspaceKey = window.openVibelyWorkspacePrefix || '';
         const moves = new Map();
-        try { for (const [id, target] of JSON.parse(sessionStorage.getItem('workspace-task-moves') || '[]')) moves.set(id, target); } catch (_) {}
+        try { for (const [id, target] of JSON.parse(sessionStorage.getItem(workspaceKey + 'workspace-task-moves') || '[]')) moves.set(id, target); } catch (_) {}
         const deletedTasks = new Set();
-        try { for (const id of JSON.parse(sessionStorage.getItem('workspace-deleted-tasks') || '[]')) if (typeof id === 'string') deletedTasks.add(id); } catch (_) {}
+        try { for (const id of JSON.parse(sessionStorage.getItem(workspaceKey + 'workspace-deleted-tasks') || '[]')) if (typeof id === 'string') deletedTasks.add(id); } catch (_) {}
         function withoutDeleted(state) {
             if (!window.openVibelyWorkspaceTabs.validate(state)) return state;
             const clean = window.openVibelyWorkspaceTabs.create(state);
@@ -35,10 +50,32 @@
             for (const tab of clean.snapshot().tabs) for (const ref of tab.tasks || []) if (deletedTasks.has(ref.task_id)) clean.close(tab.id, ref.task_id);
             return clean.snapshot();
         }
+        function availableTabs(saved, available) {
+            if (!available) return saved;
+            const clean = window.openVibelyWorkspaceTabs.create(saved);
+            for (const tab of saved.tabs) for (const ref of tab.tasks || []) {
+                if (!available(ref.project_id)) clean.close(tab.id, ref.task_id);
+            }
+            const remaining = clean.snapshot();
+            const removed = remaining.tabs.filter(tab => tab.kind === 'project' && !available(tab.project_id));
+            // Open a fallback before closing the last project so valid tasks survive.
+            const lostSelection = removed.some(tab => tab.id === remaining.selected);
+            if (lostSelection || !remaining.tabs.some(tab => tab.kind === 'project' && available(tab.project_id))) {
+                clean.openProject(options.project());
+                if (!lostSelection) clean.select(remaining.selected);
+            }
+            for (const tab of removed) clean.close(tab.id);
+            const state = clean.snapshot();
+            return JSON.stringify(state) === JSON.stringify(saved) ? saved : state;
+        }
         function initial() {
             let saved = window.openVibelyRecoveredProjectPreferences?.workspace_tabs;
             if (!saved) { try { saved = JSON.parse(document.documentElement.dataset.workspaceTabs || 'null'); } catch (_) {} }
-            if (window.openVibelyWorkspaceTabs.validate(saved)) return saved;
+            if (window.openVibelyWorkspaceTabs.validate(saved)) {
+                const state = availableTabs(saved, options.available);
+                if (state !== saved) persist(state);
+                return state;
+            }
             const ids = options.projects();
             if (!ids.length) ids.push(options.project());
             return {version: 1, selected: 'project:' + options.project(), tabs: ids.map(id => ({id: 'project:' + id, kind: 'project', project_id: id}))};
@@ -49,21 +86,47 @@
             queueMicrotask(() => window.openVibelySyncProjectLiveTabs?.());
         }
         function selected() { const state = model.snapshot(); return state.tabs.find(tab => tab.id === state.selected); }
-        function tabStructure(tabs) {
-            return JSON.stringify(tabs.map(tab => [tab.id, tab.kind, tab.project_id, tab.tasks?.map(ref => ref.task_id)]));
+        // A saved task belongs to a concrete project, even when its project tab
+        // groups several machines. Keep offline references in the model so that
+        // reordering, saving and reconnecting preserve their slots and partners.
+        function taskRefs() { return model.snapshot().tabs.flatMap(tab => tab.tasks || []); }
+        function missingProjects(catalog, refs) {
+            const available = new Set(Array.from(catalog, option => option.value));
+            const missing = new Set();
+            for (const {project_id} of refs) {
+                if (/^r-[0-9a-f]{16}-/.test(project_id) && !available.has(project_id)) missing.add(project_id);
+            }
+            return missing;
+        }
+        // As with project tabs, only hide offline tasks once the user leaves
+        // the tab. A selected split keeps both editors, regardless of focus.
+        function visibleTab(tab, activeID) {
+            if (!tab?.tasks || !offline.size || tab.id === (activeID ?? selected().id)) return tab;
+            const tasks = tab.tasks.filter(ref => !offline.has(ref.project_id));
+            if (tasks.length === tab.tasks.length) return tab;
+            if (!tasks.length) return null;
+            return {...tab, kind:'task', tasks, focused_task_id:tasks[0].task_id};
+        }
+        function liveProjects() {
+            return new Set(taskRefs().map(ref => ref.project_id).filter(id => !offline.has(id)));
+        }
+        function tabStructure(state) {
+            const tabs = state.tabs.map(tab => [tab.id, tab.kind, tab.project_id, tab.tasks?.map(ref => ref.task_id)]);
+            return JSON.stringify([offline.size ? state.selected : null, tabs]);
         }
         function changed(state) {
             if (parkedTabs) retainPanes(state);
             persist(state);
             queueMicrotask(() => window.dispatchEvent(new Event('openvibely-task-tab-selection')));
-            const nextStructure = tabStructure(state.tabs);
+            const nextStructure = tabStructure(state);
             if (nextStructure !== structure) { structure = nextStructure; if (!rendering) decorate(); }
             else sync();
         }
         const seed = withoutDeleted(initial());
         if (!seed.tabs.some(tab => tab.id === seed.selected)) seed.selected = seed.tabs[0].id;
         model = window.openVibelyWorkspaceTabs.create(seed, changed);
-        structure = tabStructure(seed.tabs);
+        let offline = missingProjects(select.options, taskRefs());
+        structure = tabStructure(seed);
         function label(ref) { return ref.title || 'Task'; }
         function decorate() {
             if (rendering || options.deferRender?.()) return;
@@ -72,8 +135,9 @@
             const anchor = options.add?.parentNode === list ? options.add : null;
             list.querySelectorAll('[data-workspace-wrapper]').forEach(node => node.remove());
             const state = model.snapshot();
-            for (const entry of state.tabs) {
-                if (entry.kind === 'project') continue;
+            for (const tab of state.tabs) {
+                const entry = visibleTab(tab, state.selected);
+                if (!entry || entry.kind === 'project') continue;
                 const wrapper = document.createElement('div');
                 wrapper.className = 'desktop-project-tab'; wrapper.dataset.workspaceWrapper = entry.id;
                 const button = document.createElement('button');
@@ -128,7 +192,7 @@
         }
         const paneViews = new Map();
         const viewNames = new Set(['chat', 'changes', 'details', 'schedules', 'chaining', 'attachments', 'lifecycle', 'computer']);
-        function viewKey(ref) { return 'task-pane-view-' + ref.project_id + ':' + ref.task_id; }
+        function viewKey(ref) { return workspaceKey + 'task-pane-view-' + ref.project_id + ':' + ref.task_id; }
         function viewsFor(entry, fromURL) {
             let requested = {};
             if (fromURL) { try { requested = JSON.parse(new URLSearchParams(location.search).get('pane_views') || '{}') || {}; } catch (_) {} }
@@ -220,6 +284,9 @@
             if (sidebar) {
                 const url = new URL(sidebar.href, location.href);
                 if (!url.searchParams.has('project_id')) url.searchParams.set('project_id', select.value);
+                if (window.openVibelySharedProjects?.[url.searchParams.get('project_id')]) {
+                    url.searchParams.set('task_project', sidebar.tasks[0].project_id);
+                }
                 const previousProject = new URLSearchParams(location.search).get('project_id');
                 const state = {htmx:false, sidebarTask:{...sidebar.tasks[0], view:views[sidebarID]}};
                 if (push && url.href !== location.href) {
@@ -255,7 +322,29 @@
             window.openVibelyProjectTabsSync?.(false, true);
             window.syncSidebarActiveNavigation?.();
         }
-        window.addEventListener('openvibely-project-catalog-updated', () => {
+        function updateTaskVisibility(catalog) {
+            const previous = offline;
+            const refs = taskRefs();
+            offline = missingProjects(catalog, refs);
+            const changed = id => previous.has(id) !== offline.has(id);
+            if (![...previous, ...offline].some(changed)) return;
+            for (const id of offline) {
+                if (previous.has(id)) continue;
+                validatingProjects.get(id)?.abort();
+            }
+            for (const ref of refs) {
+                if (previous.has(ref.project_id) && !offline.has(ref.project_id)) host?.reconnectTask(ref.task_id);
+            }
+            // New subscriptions check for missed deletions on open. The active
+            // project keeps its subscription while offline, so check it here.
+            window.openVibelySyncProjectLiveTabs?.();
+            const active = window._sidebarSSE?.command?.project_id;
+            if (previous.has(active) && !offline.has(active)) revalidateProject(active);
+            decorate();
+        }
+        window.addEventListener('openvibely-project-catalog-updated', event => {
+            // The selector may retain a stale current option. Use the returned catalog.
+            if (event.detail?.options) updateTaskVisibility(event.detail.options);
             // Let the catalog finish updating shared project groups first.
             queueMicrotask(() => {
                 if (!pendingSidebarProject || !sidebarID || window.openVibelyNavigationSelectionURL?.()) return;
@@ -292,7 +381,7 @@
             const origin = host.origin(focused.task_id);
             if (origin?.has('from')) historyState.taskOrigin = {id: focused.task_id, params: origin.toString()};
             else delete historyState.taskOrigin;
-            if (push && !restoring && location.pathname + location.search !== url.pathname + url.search) history.pushState(historyState, '', url);
+            if (push && !restoring && location.href !== (window.openVibelyWorkspaceURL?.(url) || url.href)) history.pushState(historyState, '', url);
             else history.replaceState(historyState, '', url);
             if (scope !== select.value) {
                 window.openVibelyRestoreWorkspaceProject();
@@ -302,6 +391,11 @@
             return true;
         }
         function activate(id, taskID, push = true, linkView = null, origin = null) {
+            if (offline.size) {
+                const tab = visibleTab(model.snapshot().tabs.find(tab => tab.id === id));
+                if (!tab || (taskID && !tab.tasks?.some(ref => ref.task_id === taskID))) return false;
+                taskID ||= tab.focused_task_id;
+            }
             if (!model.select(id, taskID)) return false;
             // Settings keeps the pane host connected inside a hidden workspace.
             if (hostElement?.isConnected) window.workspaceNavigation?.reveal?.(hostElement);
@@ -327,9 +421,21 @@
             }
             return false;
         }
+        function visibleNeighbor(state) {
+            // Check visibility before closing. Selecting a retained offline project
+            // would make it appear available again.
+            const projects = new Set(options.shown());
+            const tabs = state.tabs.filter(tab => tab.kind !== 'project' || projects.has(tab.project_id))
+                .map(tab => visibleTab(tab, state.selected)).filter(Boolean);
+            const index = tabs.findIndex(tab => tab.id === state.selected);
+            return tabs[index + 1] || tabs[index - 1];
+        }
         function closeTask(id, taskID) {
-            const wasSelected = selected().id === id;
-            if (!model.close(id, taskID)) return;
+            const state = model.snapshot();
+            const wasSelected = state.selected === id;
+            const neighbor = wasSelected && visibleNeighbor(state);
+            if (!model.close(id, taskID, neighbor)) return;
+            if (wasSelected && !neighbor && selected().id !== id) model.openProject('__all_projects__');
             if (!wasSelected || window.openVibelyNavigationSelectionURL?.()) {
                 retainPanes();
                 if (wasSelected) pendingRefreshHost = hostElement;
@@ -337,12 +443,24 @@
             }
             showAfterTabChange(!deletedTasks.has(taskID));
         }
+        function availableProject() {
+            const current = options.project();
+            const shown = options.shown();
+            return shown.includes(current) ? current : shown[0] || '__all_projects__';
+        }
+        function returnToAvailableProject() {
+            const project = availableProject();
+            model.openProject(project);
+            const path = '/tasks?project_id=' + encodeURIComponent(window.openVibelyProjectPage(project));
+            if (!window.workspaceNavigation?.updateRetainedURL?.(hostElement, path)) returnToPage(path);
+        }
         function showAfterTabChange(explicitClose = false) {
             if (show(false, {followTask: explicitClose})) return;
             sidebarID = null;
             retainPanes();
             const projectID = options.project();
             const next = selected().project_id;
+            if (!options.shown().includes(next)) return returnToAvailableProject();
             if (next !== projectID) {
                 // Deletions and failed navigation return to the browsing project
                 // only while its tab is still open.
@@ -374,7 +492,7 @@
             document.dispatchEvent(new CustomEvent('workspace-task-removed', {detail: {task_id: taskID, tab_id: tabID}}));
         }
         function staleDragRef(ref) {
-            return deletedTasks.has(ref.task_id) || moves.has(ref.task_id);
+            return offline.has(ref.project_id) || deletedTasks.has(ref.task_id) || moves.has(ref.task_id);
         }
         function deleteTask(data) {
             const owner = model.owner(data.task_id);
@@ -385,7 +503,7 @@
             }
             deletedTasks.add(data.task_id);
             invalidateDrag(data.task_id, owner?.id);
-            try { sessionStorage.setItem('workspace-deleted-tasks', JSON.stringify([...deletedTasks])); } catch (_) {}
+            try { sessionStorage.setItem(workspaceKey + 'workspace-deleted-tasks', JSON.stringify([...deletedTasks])); } catch (_) {}
             if (!owner) {
                 const fromSchedule = host?.origin(data.task_id)?.get('from') === 'schedule';
                 host?.discard(data.task_id);
@@ -405,7 +523,8 @@
         }
         const validatingProjects = new Map();
         async function revalidateProject(projectID) {
-            const refs = model.snapshot().tabs.flatMap(tab => tab.tasks || []).filter(ref => ref.project_id === projectID);
+            if (offline.has(projectID)) return;
+            const refs = taskRefs().filter(ref => ref.project_id === projectID);
             validatingProjects.get(projectID)?.abort();
             if (!refs.length) return;
             const request = new AbortController();
@@ -457,8 +576,7 @@
             // Notification overflow keeps the socket open, so subscription onopen
             // does not run. Reconcile saved tabs for every owner, including hidden tabs.
             if (!event.detail?.reconciliation) return;
-            const projects = new Set(model.snapshot().tabs.flatMap(tab => (tab.tasks || []).map(ref => ref.project_id)));
-            for (const projectID of projects) revalidateProject(projectID);
+            for (const projectID of liveProjects()) revalidateProject(projectID);
         });
         function currentConversation() {
             const controller = window.openVibelyTaskWorkspaces.current();
@@ -542,9 +660,11 @@
             return true;
         }
         function taskLinkID(url) {
-            if (url.origin !== location.origin || url.hash) return false;
+            if (url.origin !== location.origin || url.hash || url.pathname === '/tasks/archive') return false;
             const match = /^\/tasks\/([\w-]+)$/.exec(url.pathname);
-            const allowed = ['project_id', 'from', 'tab'];
+            const orgs = url.searchParams.getAll('ov_org');
+            if (orgs.length && (orgs.length !== 1 || orgs[0] !== document.documentElement.dataset.preferenceOrgId)) return false;
+            const allowed = ['project_id', 'from', 'tab', 'ov_org', 'task_project'];
             if (url.searchParams.get('from') === 'automation') allowed.push('automation_id', 'automation_name');
             if (!match || [...url.searchParams.keys()].some(key => !allowed.includes(key))) return false;
             // Kanban child-task Logs links use the legacy name for Chat.
@@ -552,12 +672,18 @@
             if (url.searchParams.has('tab') && !viewNames.has(url.searchParams.get('tab'))) return false;
             return match[1];
         }
-        function openTaskLink(href) {
+        function openTaskLink(href, link = null) {
             const url = new URL(href, location.href);
             const id = taskLinkID(url);
             if (!id) return false;
             const ref = host?.reference(id) || model.owner(id)?.tasks.find(task => task.task_id === id);
-            const project = ref?.project_id || document.querySelector('[data-task-list-row="' + CSS.escape(id) + '"]')?.dataset.taskOwnerProject;
+            // Swarm workers are grouped under their lead and have no sidebar row.
+            const live = window.openVibelyTasks;
+            const project = ref?.project_id || document.querySelector('[data-task-list-row="' + CSS.escape(id) + '"]')?.dataset.taskOwnerProject ||
+                (live?.scope === select.value && live.tasks.get(id)?.project_id) ||
+                // A retained Workflow can be clickable before the live list switches projects.
+                // Swarm relationships stay within the owning project of this pane.
+                link?.closest('[data-swarm-workflow]')?.closest('[data-task-workspace-root]')?.dataset.projectId;
             if (!project) return false;
             const scope = url.searchParams.get('project_id');
             // Mentions name the task's own project even when the sidebar shows a shared project or All Projects.
@@ -566,7 +692,7 @@
             url.searchParams.set('project_id', window.openVibelyProjectInScope(project, select.value) ? select.value : project);
             return confirmNavigation(() => selectSidebar(id, project, url.href, true));
         }
-        function selectSidebar(id, project, href, push, historyView = null) {
+        function selectSidebar(id, project, href, push, historyView = null, {onLoadFailure, onLoadEnd} = {}) {
             const params = new URL(href, location.href).searchParams;
             const linkView = params.get('tab') || historyView;
             const owner = model.owner(id);
@@ -575,10 +701,7 @@
             if (hostElement?.isConnected) window.workspaceNavigation?.reveal?.(hostElement);
             if (selected().kind !== 'project' || selected().project_id !== options.project()) model.openProject(options.project());
             const ref = {task_id:id, project_id:project};
-            const shown = show(push, {linkView, origin:params, sidebar:{id:'sidebar:'+id, tasks:[ref], href}});
-            const input = hostElement?.querySelector('[data-task-pane-slot]:not([hidden]) [name=message]');
-            input?.focus({preventScroll:true});
-            return shown;
+            return show(push, {linkView, origin:params, sidebar:{id:'sidebar:'+id, tasks:[ref], href, onLoadFailure, onLoadEnd}});
         }
         // Pinned and ordinary rows select the same pane. Only explicit tabs own strip entries.
         document.addEventListener('task-pointer-dragend', () => { suppressClick = true; setTimeout(() => { suppressClick = false; }, 0); });
@@ -589,7 +712,7 @@
                 if (!confirmNavigation(() => openSidebar(row))) return;
             } else {
                 const link = event.target.closest('a[hx-get^="/tasks/"][hx-target="#main-content"]:not([target]):not([download])');
-                if (!link || link.getAttribute('hx-get') !== link.getAttribute('href') || !openTaskLink(link.href)) return;
+                if (!link || link.getAttribute('hx-get') !== link.getAttribute('href') || !openTaskLink(link.href, link)) return;
                 // The intercepted click never reaches the menu's normal dismissal handler.
                 const menu = window.kanbanDropdownForTarget?.(link);
                 if (menu) window.closeKanbanMenu(menu, false);
@@ -613,7 +736,8 @@
         }
         function refreshTitles(getTitle, source) {
             const titles = new Map(), changedTabs = new Map();
-            for (const tab of model.snapshot().tabs) for (const ref of tab.tasks || []) {
+            const state = model.snapshot();
+            for (const tab of state.tabs) for (const ref of tab.tasks || []) {
                 const title = getTitle(ref);
                 if (typeof title !== 'string' || !title || ref.title === title) continue;
                 ref.title = title;
@@ -625,7 +749,7 @@
             if (!source) host?.applyTitles(titles);
             // Keep focus and pointer reordering intact while updating a whole batch.
             for (const button of list.querySelectorAll('[data-workspace-tab]')) {
-                const tab = changedTabs.get(button.dataset.workspaceTab);
+                const tab = visibleTab(changedTabs.get(button.dataset.workspaceTab), state.selected);
                 if (!tab) continue;
                 button.setAttribute('aria-label', tab.tasks.map(label).join(' / '));
                 tab.tasks.forEach((ref, index) => {
@@ -711,10 +835,45 @@
         function restoreSidebarPage(path, push) {
             const url = new URL(path, location.href);
             const id = taskLinkID(url);
-            const ref = id && host?.reference(id);
-            if (!ref || url.searchParams.get('project_id') !== select.value ||
-                !window.openVibelyProjectInScope(ref.project_id, select.value)) return false;
-            return selectSidebar(id, ref.project_id, url.href, push);
+            const scope = url.searchParams.get('project_id');
+            if (!id || !scope || scope !== select.value) return false;
+            const ref = host?.reference(id);
+            if (ref && window.openVibelyProjectInScope(ref.project_id, scope)) {
+                return selectSidebar(id, ref.project_id, url.href, push);
+            }
+            if (ref || !/^(?:r-[0-9a-f]{16}-)?[0-9a-f]{32}$/.test(id)) return false;
+            let project = scope;
+            if (window.openVibelyIsAggregateProject(scope)) {
+                // Older locations lack an owner. Only infer it for a unique copy on the task's machine.
+                const machine = value => value.match(/^r-[0-9a-f]{16}-/)?.[0] || '';
+                const copies = window.openVibelySharedProjects?.[scope]?.filter(copy => machine(copy) === machine(id));
+                if (!copies?.length) return false;
+                project = url.searchParams.get('task_project') || (copies.length === 1 ? copies[0] : null);
+                if (!copies.includes(project)) return false;
+            }
+            const switchingProject = push && new URLSearchParams(location.search).get('project_id') !== scope;
+            // Keep the outgoing board only until the cold task request settles.
+            const main = document.getElementById('main-content');
+            const board = switchingProject && !model.owner(id) && main.querySelector('#kanban-board')
+                ? {href:location.href, page:window.parkThreadContent(main)} : null;
+            const shown = selectSidebar(id, project, url.href, push, null, {
+                onLoadFailure(status) {
+                    if (sidebarID !== id || select.value !== scope || window.openVibelyNavigationSelectionURL?.()) return;
+                    if (status === 404 || status === 410) {
+                        returnToPage((project === scope ? '/chat' : '/tasks') + '?project_id=' + encodeURIComponent(scope));
+                    } else if (switchingProject && history.state?.sidebarTask?.task_id === id) {
+                        // Back restores the retained editor or the board in the previous project.
+                        boardRollback = board;
+                        history.back();
+                        window.showToast?.('Could not switch projects. Try again.', 'failed');
+                    }
+                },
+                onLoadEnd() {
+                    if (board && boardRollback !== board) board.page.dispose();
+                }
+            });
+            if (!shown) board?.page.restore();
+            return shown;
         }
         function returnToPage(path) {
             if (restoreSidebarPage(path, false)) return;
@@ -724,6 +883,20 @@
             const url = new URL(location.href);
             const params = url.searchParams;
             const project = params.get('project_id');
+            if (boardRollback) {
+                const board = boardRollback;
+                boardRollback = null;
+                if (canRestoreBoard(board)) {
+                    event.stopImmediatePropagation();
+                    const main = hostElement.parentElement;
+                    window.parkWorkspaceTabs(main, window.parkThreadContent);
+                    board.page.restore();
+                    window.openVibelyRestoreWorkspaceProject();
+                    window.htmx.trigger(main, 'htmx:historyRestore', {path:location.pathname + location.search});
+                    return;
+                }
+                board.page.dispose();
+            }
             let ref = event.state?.sidebarTask;
             // HTMX can replace the outgoing sidebar state with {htmx:true} on project switches.
             if (!ref && event.state?.htmx && project) {
@@ -796,7 +969,7 @@
             menu.querySelectorAll(':scope > [data-tab-group]').forEach(item => item.remove());
             const {tabTask, tabProject, tabTitle} = marker.dataset;
             const task = {task_id: tabTask, project_id: tabProject, title: tabTitle};
-            const entry = model.owner(tabTask);
+            const entry = visibleTab(model.owner(tabTask));
             if (!list.offsetWidth || !tabProject || staleDragRef(task) || entry?.kind === 'task') return;
             const target = currentConversation();
             const canSplit = !entry && target && target.task_id !== tabTask && !staleDragRef(target) && model.owner(target.task_id)?.kind !== 'split';
@@ -813,7 +986,7 @@
             };
         }
         function openMenu(button,x,y) {
-            const entry=model.snapshot().tabs.find(tab=>tab.id===button.dataset.workspaceTab);
+            const entry = visibleTab(model.snapshot().tabs.find(tab => tab.id === button.dataset.workspaceTab));
             if (!entry) return;
             menuController.close(false); menuSource=button;menu.replaceChildren();
             function action(text, run) {
@@ -833,7 +1006,7 @@
                 action('Swap sides', () => changeSplit(entry, model.swap));
                 action('Separate tabs', () => changeSplit(entry, model.separate));
             }
-            action('Close tab',()=>closeTask(entry.id));
+            action('Close tab', () => closeTask(entry.id, entry.kind === 'task' ? entry.tasks[0].task_id : undefined));
             menuController.open({x,y});
         }
         menu.addEventListener('keydown',event=>{if (!['ArrowDown','ArrowUp'].includes(event.key)) return;event.preventDefault();const items=Array.from(menu.querySelectorAll('button'));items[(items.indexOf(document.activeElement)+(event.key==='ArrowDown'?1:items.length-1))%items.length].focus();});
@@ -854,7 +1027,7 @@
             for (const [id, prior] of moves) if (prior.task_id === taskID) moves.set(id, target);
             moves.set(taskID, target);
             invalidateDrag(taskID, tabID);
-            try { sessionStorage.setItem('workspace-task-moves', JSON.stringify([...moves])); } catch (_) {}
+            try { sessionStorage.setItem(workspaceKey + 'workspace-task-moves', JSON.stringify([...moves])); } catch (_) {}
         }
         window.addEventListener('live-task-state', event => {
             const {tasks, snapshot} = event.detail;
@@ -869,6 +1042,7 @@
             for (const [id, previous] of [...moves]) {
                 const task = tasks[id];
                 if (task?.project_id && !tasks[previous.task_id] && !model.owner(previous.task_id)) {
+                    transferStoredDraft(previous.task_id, id);
                     rememberMove(previous.task_id, id, task.project_id);
                 }
             }
@@ -879,11 +1053,24 @@
             if (pickers.some(node => node.dataset.taskId === taskID)) return;
             const destination = pickers.find(node => node.dataset.taskId === targetID)?.closest('form');
             const input = destination?.querySelector('[name="message"]');
-            const drafts = window._taskThreadDrafts;
+            const drafts = window._taskThreadDrafts ||= {};
             const from = 'task-thread-draft-' + taskID, to = 'task-thread-draft-' + targetID;
-            if (drafts?.[from] && !(input?.value || drafts[to])) {
+            const draftPrefix = workspaceKey + 'openvibely-';
+            // A move notification can arrive after a reload, before either editor mounts.
+            for (const key of [from, to]) {
+                if (drafts[key] !== undefined) continue;
+                try {
+                    const saved = sessionStorage.getItem(draftPrefix + key);
+                    if (saved !== null) drafts[key] = saved;
+                } catch (_) {}
+            }
+            if (drafts[from] && !(input?.value || drafts[to])) {
                 drafts[to] = drafts[from];
                 delete drafts[from];
+                try {
+                    sessionStorage.setItem(draftPrefix + to, drafts[to]);
+                    sessionStorage.removeItem(draftPrefix + from);
+                } catch (_) {}
                 if (input) {
                     input.value = drafts[to];
                     input.dispatchEvent(new Event('input', {bubbles: true}));
@@ -895,15 +1082,15 @@
             const pastes = window._ovPasteDrafts ||= {};
             function read(key) {
                 if (pastes[key]) return pastes[key];
-                try { return JSON.parse(sessionStorage.getItem(key) || '[]'); } catch (_) { return []; }
+                try { return JSON.parse(sessionStorage.getItem(workspaceKey + key) || '[]'); } catch (_) { return []; }
             }
             const items = read(oldKey), existing = read(newKey);
             if (!Array.isArray(items) || !items.length || !Array.isArray(existing) || existing.length) return;
             pastes[newKey] = items;
-            delete pastes[oldKey];
             try {
-                sessionStorage.setItem(newKey, JSON.stringify(items));
-                sessionStorage.removeItem(oldKey);
+                sessionStorage.setItem(workspaceKey + newKey, JSON.stringify(items));
+                sessionStorage.removeItem(workspaceKey + oldKey);
+                delete pastes[oldKey];
             } catch (_) { /* In-memory drafts still work when session storage is unavailable. */ }
             destination?._refreshPastedTextDraft?.();
         }
@@ -952,7 +1139,7 @@
             return true;
         }
         const api = {
-            confirmAutomationDiscard, prepareTaskMenu,
+            confirmAutomationDiscard, prepareTaskMenu, liveProjects,
             activateTab(tab) {
                 const {workspaceTab, projectTab} = tab.dataset;
                 const selectTab = () => workspaceTab ? activate(workspaceTab) : options.switchProject(projectTab);
@@ -979,8 +1166,17 @@
                 return true;
             },
             decorate, sync, activate, projectSelected, projectReturnPath, currentConversation, drop, previewDrop, clearDropPreview, openMenu, deleteTask, revalidateProject,
+            get selectedProject() { return selected().project_id; },
+            get sidebarTaskID() { return sidebarID; },
             snapshot: () => model.snapshot(),
             task: id => model.snapshot().tabs.find(tab => tab.id === id && tab.kind === 'task')?.tasks[0],
+            reconcileAvailability(available) {
+                const saved = model.snapshot();
+                const state = availableTabs(saved, available);
+                if (state === saved) return;
+                model = window.openVibelyWorkspaceTabs.create(state, changed);
+                changed(state);
+            },
             reconcileProjects(ids) {
                 const state = model.snapshot();
                 const old = new Map(state.tabs.filter(tab => tab.kind === 'project').map(tab => [tab.project_id, tab]));
@@ -1003,8 +1199,8 @@
                     // Back/Forward can also cause a reload after a page-cache restore.
                     const navigation = performance.getEntriesByType('navigation')[0];
                     const launchPage = desktopLaunch || bareTasksLaunch;
-                    if (launchPage && (!navigation || navigation.type === 'navigate') && selected().kind !== 'project') show(false);
-                    else model.openProject(options.project());
+                    if (launchPage && (!navigation || navigation.type === 'navigate') && show(false)) return;
+                    model.openProject(options.project());
                     return;
                 }
                 restoreDestination(new URLSearchParams(location.search));

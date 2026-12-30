@@ -376,7 +376,7 @@ func (s *LLMService) TaskActionRuntimeTools(ctx context.Context, task models.Tas
 			return baseExecutor(ctx, name, input)
 		}
 	}
-	return runtime
+	return s.WithSwarmTools(runtime, task, executionIDs...)
 }
 
 func (s *LLMService) AutomationGitHubRuntimeTools(ctx context.Context, task models.Task, defs []llmcontracts.RuntimeToolDefinition) *llmcontracts.RuntimeTools {
@@ -527,7 +527,6 @@ func (s *LLMService) taskControlRuntimeTools(task models.Task) *llmcontracts.Run
 		AttachmentRepo:     s.attachmentRepo,
 		UploadsDir:         taskUploadsDir,
 		TaskSvc:            s.taskSvc,
-		SwarmSvc:           nil,
 		TaskRepo:           s.taskRepo,
 		ExecRepo:           s.execRepo,
 		ThreadInputRepo:    s.threadInputRepo,
@@ -1095,7 +1094,7 @@ func (s *LLMService) executeTaskWithChatContext(ctx context.Context, task models
 	var err error
 
 	// Resolve Auto for this execution only. A later run can choose another model.
-	if task.AgentID == nil && task.ModelSelection == models.TaskModelAuto && task.SwarmRole == "" {
+	if task.AgentID == nil && task.ModelSelection == models.TaskModelAuto && task.UsesStandardTaskModel() {
 		id, err := AutoModelID(ctx, s.llmConfigRepo, task.Prompt, false)
 		if err != nil {
 			return nil, llmcontracts.ChatContext{}, err
@@ -1223,7 +1222,9 @@ func applyPlannerFollowupEffort(task models.Task, agent *models.LLMConfig, model
 }
 
 func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task, agent models.LLMConfig) (*models.Execution, llmcontracts.ChatContext, error) {
-	ctx = s.gitContext(ctx)
+	if s.gitCredentials != nil {
+		ctx = s.gitCredentials.ProjectGitContext(ctx, task.ProjectID)
+	}
 	ctx = agenttools.WithProcessLifetime(ctx)
 	modelDefaultTier := agent.ServiceTier
 	modelDefaultEffort := agent.ReasoningEffort
@@ -1235,7 +1236,7 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 	applyPlannerFollowupEffort(task, &agent, modelDefaultEffort)
 	applyPlannerFollowupServiceTier(task, &agent, modelDefaultTier)
 	applog.Infof("[agent-svc] ExecuteTaskWithAgent task=%s agent=%s model=%s", task.ID, agent.Name, agent.Model)
-	finalizeCtx := context.Background()
+	finalizeCtx := context.WithoutCancel(ctx)
 
 	var agentDef *models.Agent
 	if task.AgentDefinitionID != nil && s.agentRepo != nil {
@@ -1472,6 +1473,8 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 			exec.ErrorMessage = errMsg
 			s.promoteQueuedTaskThreadAfterCompletion(task.ID)
 			return exec, llmcontracts.ChatContext{}, fmt.Errorf("worktree setup failed: %w", wtErr)
+		} else if task.SharedWorker() {
+			workDir = wtPath
 		} else if wtPath != "" {
 			workDir = wtPath
 			managedWorktree = true
@@ -1679,16 +1682,58 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 	}
 	start := time.Now()
 	render := s.taskMentionRenderer(callCtx, task.ProjectID)
-	result, err := s.callLLMDetailed(callCtx, render(task.Prompt), attachments, agent, exec.ID, workDir, projectInstructions, agentDef)
+	if taskActionTools != nil && (task.SharedWorker() || taskActionTools.HasDefinition("create_task")) {
+		projectInstructions += SwarmInstructions(task)
+	}
+	prompt := render(task.Prompt)
+	callCtx, err = s.WithTaskMailbox(callCtx, task.ID)
+	var result llmcontracts.AgentResult
+	if err == nil {
+		result, err = s.callLLMDetailed(callCtx, prompt, attachments, agent, exec.ID, workDir, projectInstructions, agentDef)
+		if err == nil && callCtx.Err() == nil {
+			err = AcknowledgeTaskMail(callCtx)
+		}
+	}
 	if unsubscribeSteeringWakeup != nil {
 		unsubscribeSteeringWakeup()
+	}
+	// An admitted provider call can return after revocation. Close that call
+	// before any steering, worktree, credential or notification side effects.
+	if worker, ok := ctx.Value(runGuardKey{}).(*WorkerService); ok && ctx.Err() == nil {
+		if accessErr := worker.checkRunPermission(ctx, task); accessErr != nil {
+			if stopDiffBroadcast != nil {
+				close(stopDiffBroadcast)
+			}
+			if closer, ok := worker.runIdentities.(interface {
+				FinishRevoked(context.Context, string, string, bool, string) error
+			}); ok {
+				cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+				defer stop()
+				// Only confirmed revocation preserves the provider's outcome.
+				// A failed lookup cannot establish successful completion.
+				denied := persistence.IsAccessDenied(accessErr)
+				success := err == nil && denied
+				var message string
+				if !denied {
+					_, message = persistence.AccessErrorOutcome(accessErr)
+				}
+				if closeErr := closer.FinishRevoked(cleanup, task.ID, exec.ID, success, message); closeErr != nil {
+					return exec, result.ChatContext, errors.Join(accessErr, closeErr)
+				}
+				if !denied {
+					s.publishExecutionTerminal(exec.ID, models.ExecFailed, message)
+					s.promoteQueuedTaskThreadAfterCompletion(task.ID)
+				}
+			}
+			return exec, result.ChatContext, accessErr
+		}
 	}
 	output := result.Output
 	textOnlyOutput := result.TextOnlyOutput
 	tokensUsed := result.Usage.TotalTokens
 	durationMs := time.Since(start).Milliseconds()
 	taskCancelled := func() bool {
-		current, getErr := s.taskRepo.GetByID(context.Background(), task.ID)
+		current, getErr := s.taskRepo.GetByID(finalizeCtx, task.ID)
 		if getErr != nil {
 			applog.Infof("[agent-svc] ExecuteTaskWithAgent error checking cancelled task state: %v", getErr)
 			return false
@@ -1696,13 +1741,13 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 		return current != nil && current.Status == models.StatusCancelled
 	}
 	completeCancelled := func() (*models.Execution, llmcontracts.ChatContext, error) {
-		bgCtx := context.Background()
+		bgCtx := finalizeCtx
 		reason := "task cancelled by user"
 		if s.threadInputRepo != nil {
-			if markErr := s.threadInputRepo.MarkProviderSteeringAmbiguous(bgCtx, taskAmbiguousSteeringIDs(err)); markErr != nil {
+			if markErr := s.threadInputRepo.MarkProviderSteeringAmbiguous(bgCtx, exec.ID, taskAmbiguousSteeringIDs(err)); markErr != nil {
 				applog.Infof("[agent-svc] ExecuteTaskWithAgent exec=%s error preserving ambiguous OpenAI steering: %v", exec.ID, markErr)
 			}
-			if clearErr := s.threadInputRepo.ClearProviderSteering(bgCtx, taskFailedSteeringIDs(err)); clearErr != nil {
+			if clearErr := s.threadInputRepo.ClearProviderSteering(bgCtx, exec.ID, taskFailedSteeringIDs(err)); clearErr != nil {
 				applog.Infof("[agent-svc] ExecuteTaskWithAgent exec=%s error clearing failed OpenAI steering: %v", exec.ID, clearErr)
 			}
 		}
@@ -1740,15 +1785,15 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 		// Distinguish between user cancellation and actual failures.
 		// When a task is cancelled, the context is cancelled which stops the provider call.
 		// Use background context for DB updates since the task context may be cancelled.
-		bgCtx := context.Background()
+		bgCtx := finalizeCtx
 		if ctx.Err() == context.Canceled {
 			return completeCancelled()
 		}
 		if s.threadInputRepo != nil {
-			if markErr := s.threadInputRepo.MarkProviderSteeringAmbiguous(bgCtx, taskAmbiguousSteeringIDs(err)); markErr != nil {
+			if markErr := s.threadInputRepo.MarkProviderSteeringAmbiguous(bgCtx, exec.ID, taskAmbiguousSteeringIDs(err)); markErr != nil {
 				applog.Infof("[agent-svc] ExecuteTaskWithAgent exec=%s error preserving ambiguous OpenAI steering: %v", exec.ID, markErr)
 			}
-			if clearErr := s.threadInputRepo.ClearProviderSteering(bgCtx, taskFailedSteeringIDs(err)); clearErr != nil {
+			if clearErr := s.threadInputRepo.ClearProviderSteering(bgCtx, exec.ID, taskFailedSteeringIDs(err)); clearErr != nil {
 				applog.Infof("[agent-svc] ExecuteTaskWithAgent exec=%s error clearing failed OpenAI steering: %v", exec.ID, clearErr)
 			}
 		}
@@ -1855,6 +1900,25 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 		statusCheckOutput = output
 	}
 	reason, failed := llmoutput.ExtractMarker(statusCheckOutput, "[STATUS: FAILED |")
+	var releaseGit func()
+	if !failed && !task.SharedWorker() && s.taskRepo != nil {
+		current, e := s.taskRepo.GetByID(finalizeCtx, task.ID)
+		if e == nil && current != nil && current.SwarmStatus == models.DynamicSwarm {
+			task.SwarmRole, task.SwarmStatus = current.SwarmRole, current.SwarmStatus
+			releaseGit, e = s.LockSharedFinalization(ctx, &task)
+			if errors.Is(e, context.Canceled) {
+				return completeCancelled()
+			}
+			if e == nil {
+				releaseGit = sync.OnceFunc(releaseGit)
+				defer releaseGit()
+			}
+		}
+		if e != nil {
+			failed = true
+			reason = e.Error()
+		}
+	}
 	var finalizedTaskOutput WorktreeTaskOutputFinalizationResult
 	if !failed {
 		// Capture git diff of changes made during execution. Only a worktree
@@ -1925,6 +1989,9 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 		}
 		exec.Status = models.ExecFailed
 		exec.ErrorMessage = reason
+		if releaseGit != nil {
+			releaseGit()
+		}
 		s.notifyBackgroundCompletion(finalizeCtx, task, exec)
 		s.promoteQueuedTaskThreadAfterCompletion(task.ID)
 		return exec, result.ChatContext, nil
@@ -1965,6 +2032,9 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 			s.worktreeSvc.ReconcilePendingGit(finalizeCtx, task.ID)
 		}
 	}
+	if releaseGit != nil {
+		releaseGit()
+	}
 	if completedExecution {
 		s.publishExecutionTerminal(exec.ID, models.ExecCompleted, "")
 	}
@@ -1979,25 +2049,13 @@ func (s *LLMService) executeTaskWithAgent(ctx context.Context, task models.Task,
 		}
 	}
 
-	// Automatically move completed tasks from active category to completed category
-	if task.Category == models.CategoryActive {
-		if categoryErr := s.taskRepo.UpdateCategory(finalizeCtx, task.ID, models.CategoryCompleted); categoryErr != nil {
-			applog.Infof("[agent-svc] ExecuteTaskWithAgent error moving task to completed category: %v", categoryErr)
-		} else {
-			applog.Infof("[agent-svc] ExecuteTaskWithAgent moved task=%s to completed category", task.ID)
-		}
-	}
-	// Automatically move completed scheduled tasks with RepeatOnce to completed category
-	if task.Category == models.CategoryScheduled {
-		schedules, err := s.scheduleRepo.ListByTask(finalizeCtx, task.ID)
-		if err != nil {
-			applog.Infof("[agent-svc] ExecuteTaskWithAgent error getting schedules for task %s: %v", task.ID, err)
-		} else if len(schedules) > 0 && schedules[0].RepeatType == models.RepeatOnce {
-			if categoryErr := s.taskRepo.UpdateCategory(finalizeCtx, task.ID, models.CategoryCompleted); categoryErr != nil {
-				applog.Infof("[agent-svc] ExecuteTaskWithAgent error moving RepeatOnce task to completed category: %v", categoryErr)
-			} else {
-				applog.Infof("[agent-svc] ExecuteTaskWithAgent moved RepeatOnce task=%s to completed category", task.ID)
-			}
+	// The last schedule may have been removed during this run. Check the
+	// current lane and status inside the category write, not the start snapshot.
+	if statusErr == nil && (task.Category == models.CategoryActive || task.Category == models.CategoryScheduled) {
+		expected := models.Task{ID: task.ID, Category: models.CategoryActive, Status: models.StatusCompleted}
+		moveCtx := persistence.WithTaskVisibilitySelection(finalizeCtx, &expected)
+		if err := s.taskRepo.UpdateCategory(moveCtx, task.ID, models.CategoryCompleted); err != nil && !errors.Is(err, persistence.ErrTaskEditConflict) {
+			applog.Infof("[agent-svc] ExecuteTaskWithAgent error moving task to completed category: %v", err)
 		}
 	}
 	exec.Status = models.ExecCompleted
@@ -2148,7 +2206,7 @@ func (s *LLMService) hydrateTaskSteeringAttachments(inputs []models.ThreadInput,
 			if err != nil {
 				return nil, fmt.Errorf("reading steering attachment %s: %w", entry.Name(), err)
 			}
-			attachments = append(attachments, models.Attachment{FileName: entry.Name(), FilePath: path, ReferencePath: filepath.Join(uploadsRoot, "chat", execID, entry.Name()), MediaType: taskSteeringImageMediaType(entry.Name()), FileSize: info.Size()})
+			attachments = append(attachments, models.Attachment{FileName: entry.Name(), FilePath: path, ReferencePath: filepath.Join(SteeringAttachmentDirectory(uploadsRoot, execID, sessionID), entry.Name()), MediaType: taskSteeringImageMediaType(entry.Name()), FileSize: info.Size()})
 
 		}
 	}
@@ -2493,7 +2551,7 @@ func (s *LLMService) callAgentDirectWithDefinitionMode(ctx context.Context, mess
 	}
 	projectID := directUsageProjectFromContext(ctx)
 	if projectID == "" {
-		projectID = s.projectIDForWorkDir(context.Background(), workDir)
+		projectID = s.projectIDForWorkDir(ctx, workDir)
 	}
 	RecordUsageFromResult(context.Background(), s.usageRepo, UsageCapture{ProjectID: projectID, Operation: string(llmcontracts.OperationDirect), Status: status, ErrorMessage: errMsg, LatencyMs: durationMs, OccurredAt: time.Now().UTC()}, agent, res)
 	if err != nil {

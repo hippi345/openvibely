@@ -15,16 +15,6 @@ type XAuthRepo struct {
 	channels *ChannelStore
 }
 
-// XBindLocalSenders repairs legacy authorizations only on login-disabled startup.
-// Each receiving account still needs its own verified inbound sender.
-func (s *ChannelStore) XBindLocalSenders(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE x_authorized_users SET application_user_id=?1, verified_by=?1
- WHERE application_user_id='' AND verified_by='' AND project_id IN (
- SELECT p.project_id FROM project_organizations p JOIN org_memberships m ON m.org_id=p.org_id
- JOIN users u ON u.id=m.user_id WHERE p.org_id=?2 AND u.id=?1 AND u.disabled=0 AND m.role IN ('owner','admin'))`, models.BootstrapUserID, models.DefaultOrgID)
-	return err
-}
-
 func (r *XAuthRepo) ListByProject(ctx context.Context, projectID string) ([]models.XAuthorizedUser, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT id, project_id, x_user_id, username, added_at, application_user_id, verified_by FROM x_authorized_users WHERE `+analyticsProjectPredicate(ctx, "project_id", projectID)+` ORDER BY username, x_user_id`, strings.TrimSpace(projectID))
 	if err != nil {
@@ -55,73 +45,81 @@ func (r *XAuthRepo) Create(ctx context.Context, u *models.XAuthorizedUser) error
 	if u == nil || strings.TrimSpace(u.ProjectID) == "" || strings.TrimSpace(u.XUserID) == "" {
 		return fmt.Errorf("project and X user ID are required")
 	}
-	u.ID = persistence.NewID()
 	return withImmediateTx(ctx, r.db, func(tx sqlExecutor) error {
-		actor, identified := models.PrincipalFromContext(ctx)
-		if identified {
-			if _, err := orgActor(ctx, tx, actor.UserID); err != nil {
-				return err
-			}
+		return createXAuthor(ctx, tx, u)
+	})
+}
+
+func createXAuthor(ctx context.Context, tx sqlExecutor, u *models.XAuthorizedUser) error {
+	u.ID = persistence.NewID()
+	actor, identified := models.PrincipalFromContext(ctx)
+	if identified {
+		if _, err := orgActor(ctx, tx, actor.UserID); err != nil {
+			return err
 		}
-		if u.ApplicationUserID != "" {
-			if !identified {
-				return persistence.ErrOrgDenied
-			}
-			role, err := projectRole(ctx, tx, u.ApplicationUserID, u.ProjectID)
-			if err != nil {
-				return err
-			}
-			if role != "editor" && role != "maintainer" && role != "owner" {
-				return persistence.ErrProjectDenied
-			}
-			u.VerifiedBy = actor.UserID
-		} else {
-			u.VerifiedBy = ""
+	}
+	if u.ApplicationUserID != "" {
+		if !identified {
+			return persistence.ErrOrgDenied
 		}
-		err := tx.QueryRowContext(ctx, `INSERT INTO x_authorized_users(id,project_id,x_user_id,username,application_user_id,verified_by) VALUES(?,?,?,?,?,?) RETURNING added_at`, u.ID, strings.TrimSpace(u.ProjectID), strings.TrimSpace(u.XUserID), strings.TrimPrefix(strings.TrimSpace(u.Username), "@"), u.ApplicationUserID, u.VerifiedBy).Scan(&u.AddedAt)
+		role, err := projectRole(ctx, tx, u.ApplicationUserID, u.ProjectID)
 		if err != nil {
 			return err
 		}
-		if identified {
-			action := "x.sender_bound"
-			if u.ApplicationUserID == "" {
-				action = "x.sender_allowed"
-			}
-			return projectAudit(ctx, tx, u.ProjectID, actor.UserID, action, u.ID, "{}")
+		if role != "editor" && role != "maintainer" && role != "owner" {
+			return persistence.ErrProjectDenied
 		}
-		return nil
-	})
+		u.VerifiedBy = actor.UserID
+	} else {
+		u.VerifiedBy = ""
+	}
+	err := tx.QueryRowContext(ctx, `INSERT INTO x_authorized_users(id,project_id,x_user_id,username,application_user_id,verified_by) VALUES(?,?,?,?,?,?) RETURNING added_at`, u.ID, strings.TrimSpace(u.ProjectID), strings.TrimSpace(u.XUserID), strings.TrimPrefix(strings.TrimSpace(u.Username), "@"), u.ApplicationUserID, u.VerifiedBy).Scan(&u.AddedAt)
+	if err != nil {
+		return err
+	}
+	if identified {
+		action := "x.sender_bound"
+		if u.ApplicationUserID == "" {
+			action = "x.sender_allowed"
+		}
+		return projectAudit(ctx, tx, u.ProjectID, actor.UserID, action, u.ID, "{}")
+	}
+	return nil
 }
 
 func (r *XAuthRepo) Delete(ctx context.Context, projectID, id string) error {
 	return r.channels.withReviewTx(ctx, func(tx sqlExecutor, files *staleFiles) error {
-		actor, identified := models.PrincipalFromContext(ctx)
-		if identified {
-			if _, err := orgActor(ctx, tx, actor.UserID); err != nil {
-				return err
-			}
-		}
-		var sender string
-		err := tx.QueryRowContext(ctx, `DELETE FROM x_authorized_users WHERE id=? AND project_id=? RETURNING x_user_id`, strings.TrimSpace(id), strings.TrimSpace(projectID)).Scan(&sender)
-		if err == sql.ErrNoRows {
-			return persistence.ErrNotFound
-		}
-		if err != nil {
+		return deleteXAuthor(ctx, tx, files, projectID, id)
+	})
+}
+
+func deleteXAuthor(ctx context.Context, tx sqlExecutor, files *staleFiles, projectID, id string) error {
+	actor, identified := models.PrincipalFromContext(ctx)
+	if identified {
+		if _, err := orgActor(ctx, tx, actor.UserID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM channel_verified_members
+	}
+	var sender string
+	err := tx.QueryRowContext(ctx, `DELETE FROM x_authorized_users WHERE id=? AND project_id=? RETURNING x_user_id`, strings.TrimSpace(id), strings.TrimSpace(projectID)).Scan(&sender)
+	if err == sql.ErrNoRows {
+		return persistence.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_verified_members
 			WHERE project_id=? AND field='inbound.sender' AND native_id=?
 			AND connection_id IN (SELECT id FROM channel_connections WHERE provider='x')`, strings.TrimSpace(projectID), sender); err != nil {
-			return err
-		}
-		if err := files.recheckX(ctx, tx, strings.TrimSpace(projectID), "", 0, 0); err != nil {
-			return err
-		}
-		if identified {
-			return projectAudit(ctx, tx, projectID, actor.UserID, "x.sender_removed", id, "{}")
-		}
-		return nil
-	})
+		return err
+	}
+	if err := files.recheckX(ctx, tx, strings.TrimSpace(projectID), "", 0, 0); err != nil {
+		return err
+	}
+	if identified {
+		return projectAudit(ctx, tx, projectID, actor.UserID, "x.sender_removed", id, "{}")
+	}
+	return nil
 }
 
 func (r *XAuthRepo) CountByProject(ctx context.Context, projectID string) (int, error) {

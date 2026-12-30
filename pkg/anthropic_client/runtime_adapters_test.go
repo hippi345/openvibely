@@ -5,7 +5,6 @@ import (
 	"io"
 
 	llmcontracts "github.com/openvibely/openvibely/internal/llm/contracts"
-
 	"github.com/openvibely/openvibely/internal/models"
 )
 

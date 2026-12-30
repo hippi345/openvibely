@@ -2,11 +2,25 @@ package service
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/service/authz"
 )
+
+// CloseExecutionOnAccessError is restricted to local admission cleanup. The
+// unverified request cannot authorize a general task update or completion hook.
+func CloseExecutionOnAccessError(actor context.Context, tasks persistence.TaskStore, task, execution string, expected models.ExecutionStatus, cause error) (bool, error) {
+	store, ok := tasks.(persistence.ExecutionAdmissionFinalizer)
+	if !ok {
+		return false, errors.New("task store does not support admission cleanup")
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(actor), 30*time.Second)
+	defer cancel()
+	return store.CloseExecutionOnAccessError(ctx, task, execution, expected, cause)
+}
 
 // SetRunAuthorization enables durable identity checks on production workers.
 // Tests and embedded users without an authorization store retain legacy behavior.
@@ -36,6 +50,10 @@ func (w *WorkerService) userRunPrincipalContext(ctx context.Context, task models
 	if userID == "" {
 		return ctx, authz.ErrDenied
 	}
+	ctx, err := resourceActor(ctx, w.runIdentities, "task", task.ID, task.ProjectID, userID)
+	if err != nil {
+		return ctx, err
+	}
 	user, err := w.runOrganizations.UserByID(ctx, userID)
 	if err != nil {
 		return ctx, err
@@ -50,9 +68,6 @@ func (w *WorkerService) userRunPrincipalContext(ctx context.Context, task models
 type runExecutionKey struct{}
 
 func (w *WorkerService) checkRunPermission(ctx context.Context, task models.Task) error {
-	if w.runOrganizations != nil && !w.runAuthOff && authz.UnmappedChannelOrigin(task.CreatedVia) {
-		return authz.ErrDenied
-	}
 	if w.runOrganizations != nil && !w.runAuthOff && authz.VerifiedChannelOrigin(task.CreatedVia) {
 		if w.runIdentities == nil {
 			return authz.ErrDenied
@@ -77,6 +92,29 @@ func (w *WorkerService) checkRunPermission(ctx context.Context, task models.Task
 	return (&authz.Authorizer{Store: w.runAccess}).Require(ctx, task.ProjectID, permission)
 }
 
+func (w *WorkerService) submissionContext(ctx context.Context) (context.Context, error) {
+	if _, ok := models.PrincipalFromContext(ctx); !ok {
+		if !w.runAuthOff {
+			return ctx, authz.ErrDenied
+		}
+		ctx = models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID})
+	}
+	return ctx, nil
+}
+
+// authorizeSubmission checks the requesting principal before a manual run
+// changes task state, and again when the worker accepts the request.
+func (w *WorkerService) authorizeSubmission(ctx context.Context, task models.Task) (context.Context, error) {
+	if w == nil || w.runIdentities == nil {
+		return ctx, nil
+	}
+	ctx, err := w.submissionContext(ctx)
+	if err != nil {
+		return ctx, err
+	}
+	return ctx, w.checkRunPermission(ctx, task)
+}
+
 // SubmitAs saves the requesting principal before admitting ordinary queued work.
 // Queue recovery uses Submit and resolves this saved identity again at startup.
 func (w *WorkerService) SubmitAs(ctx context.Context, task models.Task) error {
@@ -87,15 +125,8 @@ func (w *WorkerService) SubmitAs(ctx context.Context, task models.Task) error {
 		w.Submit(task)
 		return nil
 	}
-	if _, ok := models.PrincipalFromContext(ctx); !ok {
-		if !w.runAuthOff {
-			return authz.ErrDenied
-		}
-		ctx = models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID})
-	}
-	// Check the full run policy before changing the durable identity or queue.
-	// BindTask's editor check alone does not authorize merge/webhook work.
-	if err := w.checkRunPermission(ctx, task); err != nil {
+	ctx, err := w.authorizeSubmission(ctx, task)
+	if err != nil {
 		return err
 	}
 	// Serialize binding with admission so a duplicate cannot replace the queued
@@ -124,6 +155,15 @@ func (w *WorkerService) SubmitAs(ctx context.Context, task models.Task) error {
 func (w *WorkerService) schedulePrincipalContext(ctx context.Context, task models.Task, scheduleID string) (context.Context, error) {
 	if w.runIdentities == nil {
 		return ctx, nil
+	}
+	if resolver, ok := w.runIdentities.(runScopeStore); ok {
+		saved, _, err := resolver.RunScope(ctx, "schedule_task", scheduleID)
+		if err != nil {
+			return ctx, err
+		}
+		if saved != task.ID {
+			return ctx, authz.ErrDenied
+		}
 	}
 	userID, err := w.runIdentities.ScheduleUser(ctx, scheduleID)
 	if err != nil {
@@ -155,7 +195,7 @@ func (w *WorkerService) automationPrincipalContext(ctx context.Context, envelope
 	// Capacity waits can outlive the original dispatch check. Reload the durable
 	// envelope so revoked invocation bindings cannot use a cached admission.
 	if executionID == "" && w.runIdentities != nil && w.automationRepo != nil {
-		fresh, err := w.automationRepo.GetDispatchEnvelope(ctx, envelope.DispatchID)
+		fresh, err := w.automationRepo.GetDispatchEnvelope(persistence.WithServerMaintenance(ctx), envelope.DispatchID)
 		if err != nil {
 			return ctx, err
 		}
@@ -179,3 +219,6 @@ func (w *WorkerService) reviewerRecoveryContext(ctx context.Context) context.Con
 	}
 	return ctx
 }
+
+// The guard belongs to a worker admission and never travels over RPC.
+type runGuardKey struct{}

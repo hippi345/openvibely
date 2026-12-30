@@ -6,6 +6,25 @@ import (
 	"github.com/openvibely/openvibely/internal/models"
 )
 
+// ExecutionAdmissionFinalizer is local to the server dispatching the run.
+// It is deliberately excluded from the RPC task store.
+type ExecutionAdmissionFinalizer interface {
+	CloseExecutionOnAccessError(ctx context.Context, taskID, executionID string, expected models.ExecutionStatus, cause error) (bool, error)
+}
+
+// IsAccessDenied distinguishes confirmed denials from failures to verify access.
+func IsAccessDenied(err error) bool {
+	return errors.Is(err, ErrProjectDenied) || errors.Is(err, ErrOrgDenied)
+}
+
+// AccessErrorOutcome keeps the stored result and the live terminal event in sync.
+func AccessErrorOutcome(cause error) (models.ExecutionStatus, string) {
+	if IsAccessDenied(cause) {
+		return models.ExecCancelled, "Execution authorization denied"
+	}
+	return models.ExecFailed, "Could not verify execution permissions"
+}
+
 // Explicit deletion may discard only the transfer observed by the caller.
 // An empty transfer ID means the task was not moving when selected.
 type taskDeletionKey struct{}
@@ -50,6 +69,7 @@ type ActiveTaskAdmission struct {
 	AgentID           *string
 	AgentDefinitionID *string
 	ParentTaskID      *string
+	SwarmStatus       string
 	SwarmRole         models.SwarmRole
 }
 
@@ -81,6 +101,7 @@ type ProjectedTaskCategoryChange struct {
 // TaskReference is the compact task projection used by machine-facing reference
 // lookup. It deliberately omits detail-only task payloads.
 type TaskReference struct {
+	RestoredActive           bool
 	ID                       string
 	ProjectID                string
 	Title                    string
@@ -183,4 +204,16 @@ type TaskWithSchedule struct {
 	Task                   models.Task
 	Schedule               *models.Schedule
 	AutomationScheduleName string
+}
+
+type visibilitySelectionKey struct{}
+
+// WithTaskVisibilitySelection fences a change against the caller's observed state.
+func WithTaskVisibilitySelection(ctx context.Context, task *models.Task) context.Context {
+	return context.WithValue(ctx, visibilitySelectionKey{}, *task)
+}
+
+func TaskVisibilitySelection(ctx context.Context) (models.Task, bool) {
+	task, ok := ctx.Value(visibilitySelectionKey{}).(models.Task)
+	return task, ok
 }

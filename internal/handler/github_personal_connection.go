@@ -39,6 +39,9 @@ func (h *Handler) savePersonalGitHubOnOwner(ctx context.Context, form ownerForm)
 	pat := strings.TrimSpace(form.FormValue("github_pat"))
 	login := existing.Login
 	if pat == "" {
+		if existing.PAT != "" && strings.TrimRight(strings.TrimSpace(form.FormValue("github_api_endpoint")), "/") != strings.TrimRight(existing.APIEndpoint, "/") {
+			return echo.NewHTTPError(400, "Enter the token when changing GitHub server")
+		}
 		pat = existing.PAT
 	} else if pat != existing.PAT {
 		login = ""
@@ -72,6 +75,12 @@ func (h *Handler) lookupPersonalGitHub(c echo.Context) error {
 	}
 	token := strings.TrimSpace(c.FormValue("github_pat"))
 	if token == "" {
+		if c.FormValue("github_named") == "1" {
+			return echo.NewHTTPError(400, "Enter a token to look up a GitHub identity")
+		}
+		if existing.PAT != "" && strings.TrimRight(strings.TrimSpace(c.FormValue("github_api_endpoint")), "/") != strings.TrimRight(existing.APIEndpoint, "/") {
+			return echo.NewHTTPError(400, "Enter the token when changing GitHub server")
+		}
 		token = existing.PAT
 	}
 	identity, err := h.personalGitHub.LookupPersonalGitHubIdentity(ctx, token, c.FormValue("github_api_endpoint"))

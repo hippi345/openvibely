@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+
+	llmcontracts "github.com/openvibely/openvibely/internal/llm/contracts"
 )
 
 func sse(w http.ResponseWriter, chunks ...string) {
@@ -57,9 +60,18 @@ func TestSendAPIKeyToolLoop(t *testing.T) {
 	client.SetBaseURL(server.URL)
 	var streamed strings.Builder
 	var saved [][]Content
+	var deliveredMail bool
 	resp, err := client.Send(context.Background(), "read hello", &Options{
 		Model: "gemini-3.8-flash", System: "be brief", WorkDir: dir, OnText: func(s string) { streamed.WriteString(s) },
-		OnReplayChanged: func(_ context.Context, items []Content, _ int) error { saved = append(saved, items); return nil },
+		Mailbox: llmcontracts.MailboxInput{Initial: []llmcontracts.AgentMessage{{Text: "worker mail"}}, AfterResponse: func(context.Context) ([]llmcontracts.AgentMessage, error) {
+			if deliveredMail {
+				return nil, nil
+			}
+			deliveredMail = true
+			return []llmcontracts.AgentMessage{{Text: "worker update"}}, nil
+		}},
+		OnToolBoundarySteering: func(context.Context) (string, error) { return "correction", nil },
+		OnReplayChanged:        func(_ context.Context, items []Content, _ int) error { saved = append(saved, items); return nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +87,18 @@ func TestSendAPIKeyToolLoop(t *testing.T) {
 	}
 	if len(bodies) != 2 {
 		t.Fatalf("requests=%d", len(bodies))
+	}
+	for i, pair := range [][2]string{{"read hello", "worker mail"}, {"correction", "worker update"}} {
+		contents := bodies[i]["contents"].([]any)
+		parts := contents[len(contents)-1].(map[string]any)["parts"].([]any)
+		if len(parts) < 2 {
+			t.Fatalf("missing separate mailbox part: %v", contents)
+		}
+		for j, part := range parts[len(parts)-2:] {
+			if part.(map[string]any)["text"] != pair[j] {
+				t.Fatalf("wrong input order %v", contents)
+			}
+		}
 	}
 	first := bodies[0]
 	if first["systemInstruction"] == nil || first["tools"] == nil {
@@ -303,5 +327,33 @@ func TestRefreshRejectsUnsupportedDevelopmentCredential(t *testing.T) {
 		if _, err := RefreshTokenContext(context.Background(), credential); !errors.Is(err, ErrOAuthReauthenticationRequired) {
 			t.Fatalf("expected reconnect error, got %v", err)
 		}
+	}
+}
+
+func TestGeminiMailboxAtFinish(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Count(string(body), "restored mail") != 1 {
+			t.Errorf("expected one restored mail: %s", body)
+		}
+		if strings.Count(string(body), "worker report") != int(calls.Add(1))-1 {
+			t.Errorf("unexpected request %s", body)
+		}
+		sse(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"Done."}]},"finishReason":"STOP"}]}`)
+	}))
+	defer server.Close()
+	client := NewWithAPIKey("key")
+	client.SetBaseURL(server.URL)
+	client.SetHistory([]Content{TextContent("user", "restored mail")})
+	box := llmcontracts.MailboxInput{Initial: []llmcontracts.AgentMessage{{Text: "restored mail"}}, AfterResponse: func(context.Context) ([]llmcontracts.AgentMessage, error) {
+		if calls.Load() == 1 {
+			return []llmcontracts.AgentMessage{{Text: "worker report"}}, nil
+		}
+		return nil, nil
+	}}
+	resp, err := client.Send(t.Context(), "start", &Options{Model: "gemini-3.8-flash", Mailbox: box, MaxTurns: 3})
+	if err != nil || calls.Load() != 2 || resp.Text != "Done." {
+		t.Fatalf("calls=%d err=%v", calls.Load(), err)
 	}
 }

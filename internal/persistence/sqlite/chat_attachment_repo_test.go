@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/testutil"
 )
 
@@ -15,9 +16,8 @@ func TestChatAttachmentRepo_ListByExecutionIDs(t *testing.T) {
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
 	attachRepo := NewChatAttachmentRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
-	// Create a task and two executions
 	task := &models.Task{ProjectID: "default", Title: "Attach Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "test"}
 	taskRepo.Create(ctx, task)
 
@@ -45,17 +45,14 @@ func TestChatAttachmentRepo_ListByExecutionIDs(t *testing.T) {
 		t.Fatalf("Create att3: %v", err)
 	}
 
-	// Batch query all three execution IDs
 	result, err := attachRepo.ListByExecutionIDs(ctx, []string{exec1.ID, exec2.ID, exec3.ID})
 	if err != nil {
 		t.Fatalf("ListByExecutionIDs: %v", err)
 	}
 
-	// exec1 should have 2 attachments
 	if len(result[exec1.ID]) != 2 {
 		t.Errorf("expected 2 attachments for exec1, got %d", len(result[exec1.ID]))
 	}
-	// exec2 should have 1 attachment
 	if len(result[exec2.ID]) != 1 {
 		t.Errorf("expected 1 attachment for exec2, got %d", len(result[exec2.ID]))
 	}
@@ -64,7 +61,6 @@ func TestChatAttachmentRepo_ListByExecutionIDs(t *testing.T) {
 		t.Errorf("expected 0 attachments for exec3, got %d", len(result[exec3.ID]))
 	}
 
-	// Verify attachment data
 	if result[exec1.ID][0].FileName != "file1.png" {
 		t.Errorf("expected file1.png, got %s", result[exec1.ID][0].FileName)
 	}
@@ -92,7 +88,7 @@ func TestChatAttachmentRepo_CleanupOrphanedFiles_NoUploadsDir(t *testing.T) {
 	repo := NewChatAttachmentRepo(db)
 
 	uploadsDir := filepath.Join(t.TempDir(), "missing-uploads")
-	count, err := repo.CleanupOrphanedFiles(context.Background(), uploadsDir)
+	count, err := repo.CleanupOrphanedFiles(persistence.WithServerMaintenance(t.Context()), uploadsDir)
 	if err != nil {
 		t.Fatalf("CleanupOrphanedFiles() should not error on nonexistent dir: %v", err)
 	}
@@ -108,7 +104,7 @@ func TestChatAttachmentRepo_CleanupOrphanedFiles_RelativeRootPreservesTrackedFil
 	taskRepo := NewTaskRepo(db, nil)
 	execRepo := NewExecutionRepo(db)
 	agentRepo := NewLLMConfigRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	task := &models.Task{
 		ProjectID: "default",

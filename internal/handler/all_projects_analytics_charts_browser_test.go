@@ -29,7 +29,7 @@ func TestAllProjectsEveryAnalyticsChartInChrome(t *testing.T) {
 	h, app, _, stores := setupTestHandlerWithStores(t)
 	h.usageAnalyticsSvc = service.NewUsageAnalyticsService(stores.Usage, stores.LLMConfigs)
 	h.SetAutomationServices(service.NewAutomationGraphService(stores.Automations), nil)
-	ctx := t.Context()
+	ctx := testOrgContext(t)
 	// Keep every run in one daily bucket, even when the suite starts near
 	// midnight. The assertions sum per-bucket percentages, which are not
 	// additive across days. Yesterday at local noon is also inside the 7d range.
@@ -60,7 +60,8 @@ func TestAllProjectsEveryAnalyticsChartInChrome(t *testing.T) {
 					require.NoError(t, stores.SkillAnalytics.RecordEvent(ctx, &models.SkillAnalyticsEvent{ProjectID: project.ID, TaskID: task.ID, ExecutionID: run.ID, ThreadID: run.ID, AgentID: agent.ID, SkillScope: models.SkillScopeGlobal, SkillHandle: "audit", EventType: event, CreatedAt: started}))
 				}
 			}
-			schedule := &models.Schedule{TaskID: task.ID, RunAt: time.Now().Add(time.Hour), RepeatType: models.RepeatOnce, RepeatInterval: 1}
+			trigger := createTask(t, h, project.ID, task.Title+" trigger", func(task *models.Task) { task.Category = models.CategoryScheduled })
+			schedule := &models.Schedule{TaskID: trigger.ID, RunAt: time.Now().Add(time.Hour), RepeatType: models.RepeatOnce, RepeatInterval: 1}
 			require.NoError(t, stores.Schedules.Create(ctx, schedule))
 			definition, _, err := stores.Automations.PublishRegistered(ctx, models.AutomationRegisteredPublication{ProjectID: project.ID, StableKey: task.ID, Name: name + " automation", AutomationType: "scheduled", AdapterKey: "custom", CreatedVia: "test", Resources: []models.AutomationResourceBinding{{NodeKey: "trigger", ResourceType: "schedule", ResourceID: schedule.ID, Relation: "owned"}}, Nodes: []models.AutomationNodeSpec{{Key: "trigger", Name: "Trigger", Type: models.AutomationNodeTrigger, Role: "trigger"}}})
 			require.NoError(t, err)

@@ -2,8 +2,10 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 
 func TestChannelLeaseAndQueuedOrigin(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	p := createThreadInputProject(t, ctx, db)
 	task := createThreadInputTask(t, ctx, db, p.ID)
 	require.NoError(t, NewTaskRepo(db, nil).UpdateStatus(ctx, task.ID, models.StatusCompleted))
@@ -162,7 +164,7 @@ func TestChannelSenderSelectionIgnoresDisabledAccounts(t *testing.T) {
 
 func TestChannelQueuedChatPreservesTaskOrigin(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := t.Context()
+	ctx := persistence.WithServerMaintenance(t.Context())
 	project := createThreadInputProject(t, ctx, db)
 	agent := createThreadInputLLMConfig(t, ctx, db)
 	store := NewChannelStore(db)
@@ -305,4 +307,115 @@ func TestChannelDeliveryClaimOwnership(t *testing.T) {
 		require.NoError(t, db.QueryRow(`SELECT state FROM channel_deliveries WHERE id=?`, id).Scan(&state))
 		require.Equal(t, want, state)
 	}
+}
+
+func TestChannelInventoryScope(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	store := NewChannelStore(db)
+	_, err := db.Exec(`INSERT INTO organizations VALUES('second','Second');
+ INSERT INTO users(id,username) VALUES('bob','bob');
+ INSERT INTO org_memberships VALUES('second','bob','owner'),('second','local-owner','member');
+ INSERT INTO channel_connections(id,org_id,provider,owner_kind,owner_id,scope,account,display_name,credential_ref,enabled) VALUES
+ ('a','default','x','organization','default','app','a','A','ref-a',1),
+ ('b','second','x','organization','second','app','b','B','ref-b',1),
+ ('private','second','x','user','bob','app','c','C','ref-c',1);
+ INSERT INTO channel_runtime(connection_id,checkpoint) VALUES ('a','1'),('b','2'),('private','3')`)
+	require.NoError(t, err)
+	check := func(ctx context.Context, want ...string) {
+		t.Helper()
+		rows, err := store.Desired(ctx)
+		require.NoError(t, err)
+		var ids []string
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		require.Equal(t, want, ids)
+		for id, cursor := range map[string]string{"a": "1", "b": "2", "private": "3"} {
+			got, _, err := store.Checkpoint(ctx, id)
+			if slices.Contains(want, id) {
+				require.NoError(t, err)
+				require.Equal(t, cursor, got)
+			} else {
+				require.ErrorIs(t, err, sql.ErrNoRows)
+			}
+		}
+	}
+	ctx := t.Context()
+	server := persistence.WithServerMaintenance(ctx)
+	check(ctx)
+	check(server, "a", "b", "private")
+	check(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), "a")
+	check(persistence.WithMaintenanceOrg(server, "second"), "b", "private")
+	member := models.WithPrincipal(server, models.Principal{UserID: models.BootstrapUserID, OrgID: "second"})
+	check(member, "b")
+	check(models.WithPrincipal(ctx, models.Principal{UserID: "bob", OrgID: "second"}), "b", "private")
+	_, err = db.Exec(`DELETE FROM org_memberships WHERE org_id='second' AND user_id='local-owner'`)
+	require.NoError(t, err)
+	check(member)
+}
+
+func TestNativeUnassignedPreservesLegacyRouting(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	ctx := persistence.WithServerMaintenance(context.Background())
+	p := createThreadInputProject(t, ctx, db)
+	ctx = models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
+	s := NewChannelStore(db)
+	for _, provider := range []string{"email", "github"} {
+		t.Run(provider, func(t *testing.T) {
+			c := channel.Connection{ID: provider + "-one", Provider: provider, Scope: "example.com", Account: "bot@example.com", OwnerKind: "organization", OwnerID: models.DefaultOrgID, Enabled: true, CredentialRef: "native:fixture"}
+			resolve := func() (channel.Origin, error) {
+				if provider == "github" {
+					o, _, err := s.ResolveGitHub(ctx, p.ID, c.Scope, "")
+					return o, err
+				}
+				return s.Resolve(ctx, p.ID, provider, "")
+			}
+			save := func(a channel.Assignment) error { return s.SaveNative(ctx, p.ID, c, a, []byte("fixture"), false) }
+			for range 2 {
+				require.NoError(t, save(channel.Assignment{}))
+				c.Revision++
+				o, err := resolve()
+				require.NoError(t, err)
+				require.Empty(t, o.ConnectionID)
+			}
+			require.NoError(t, save(channel.Assignment{Active: true}))
+			c.Revision++
+			o, err := resolve()
+			require.NoError(t, err)
+			require.Equal(t, c.ID, o.ConnectionID)
+			require.ErrorIs(t, save(channel.Assignment{}), channel.ErrConflict)
+			require.NoError(t, save(channel.Assignment{Revision: 1}))
+			_, err = resolve()
+			require.ErrorIs(t, err, channel.ErrUnavailable)
+		})
+	}
+}
+
+func TestNativeGitHubPersonalReplacesAppDefault(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	ctx := persistence.WithServerMaintenance(t.Context())
+	p := createThreadInputProject(t, ctx, db)
+	ctx = models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
+	s := NewChannelStore(db)
+	app := channel.Connection{ID: "app", Provider: "github", Scope: "github.com", Account: "installation", OwnerKind: "organization", OwnerID: models.DefaultOrgID, Enabled: true, CredentialRef: "native:app"}
+	personal := channel.Connection{ID: "personal", Provider: "github", Scope: "github.com", Account: "alice", OwnerKind: "user", OwnerID: models.BootstrapUserID, Enabled: true, CredentialRef: "native:pat"}
+	require.NoError(t, s.SaveNative(ctx, p.ID, app, channel.Assignment{Active: true, Default: true}, nil, false))
+	require.NoError(t, s.SaveNative(ctx, p.ID, personal, channel.Assignment{Active: true}, nil, false))
+	personal.Revision = 1
+	change := channel.Assignment{Active: true, Default: true, Revision: 2}
+	require.ErrorIs(t, s.SaveNative(ctx, p.ID, personal, change, nil, false), channel.ErrConflict)
+	previous, _, err := s.ResolveGitHub(ctx, p.ID, app.Scope, "")
+	require.NoError(t, err)
+	require.Equal(t, app.ID, previous.ConnectionID)
+	change.Revision = 1
+	require.NoError(t, s.SaveNative(ctx, p.ID, personal, change, nil, false))
+	selected, _, err := s.ResolveGitHub(ctx, p.ID, app.Scope, "")
+	require.NoError(t, err)
+	require.Equal(t, personal.ID, selected.ConnectionID)
+	explicit, _, err := s.ResolveGitHub(ctx, p.ID, app.Scope, app.ID)
+	require.NoError(t, err)
+	require.Equal(t, previous, explicit)
+	other := models.WithPrincipal(ctx, models.Principal{UserID: "other", OrgID: models.DefaultOrgID})
+	_, _, err = s.ResolveGitHub(other, p.ID, app.Scope, personal.ID)
+	require.ErrorIs(t, err, channel.ErrUnavailable)
 }

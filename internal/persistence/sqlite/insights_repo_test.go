@@ -14,13 +14,13 @@ import (
 
 func TestInsightsRepo_CreateAndGet(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
 
 	project := &models.Project{Name: "Test Insights"}
-	if err := projectRepo.Create(ctx, project); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), project); err != nil {
 		t.Fatalf("create project: %v", err)
 	}
 
@@ -64,17 +64,16 @@ func TestInsightsRepo_CreateAndGet(t *testing.T) {
 
 func TestInsightsRepo_ListByType(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
 
 	project := &models.Project{Name: "Test List"}
-	if err := projectRepo.Create(ctx, project); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), project); err != nil {
 		t.Fatalf("create project: %v", err)
 	}
 
-	// Create insights of different types and statuses
 	for _, tc := range []struct {
 		title    string
 		itype    models.InsightType
@@ -100,7 +99,6 @@ func TestInsightsRepo_ListByType(t *testing.T) {
 		}
 	}
 
-	// List by type
 	bugInsights, err := repo.ListByType(ctx, project.ID, models.InsightBugPattern, 10)
 	if err != nil {
 		t.Fatalf("list by type: %v", err)
@@ -112,13 +110,13 @@ func TestInsightsRepo_ListByType(t *testing.T) {
 
 func TestInsightsRepo_UpdateStatusAndDelete(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
 
 	project := &models.Project{Name: "Test Status"}
-	if err := projectRepo.Create(ctx, project); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), project); err != nil {
 		t.Fatalf("create project: %v", err)
 	}
 
@@ -135,7 +133,6 @@ func TestInsightsRepo_UpdateStatusAndDelete(t *testing.T) {
 		t.Fatalf("create insight: %v", err)
 	}
 
-	// Update to resolved
 	if err := repo.UpdateStatus(ctx, project.ID, insight.ID, models.InsightStatusResolved); err != nil {
 		t.Fatalf("update status: %v", err)
 	}
@@ -147,7 +144,6 @@ func TestInsightsRepo_UpdateStatusAndDelete(t *testing.T) {
 		t.Error("resolved_at should be set when resolved")
 	}
 
-	// Delete
 	if err := repo.DeleteInsight(ctx, project.ID, insight.ID); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
@@ -159,16 +155,16 @@ func TestInsightsRepo_UpdateStatusAndDelete(t *testing.T) {
 
 func TestInsightsRepo_ProjectScopedMutations(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
 	projectA := &models.Project{Name: "Project A"}
 	projectB := &models.Project{Name: "Project B"}
-	if err := projectRepo.Create(ctx, projectA); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), projectA); err != nil {
 		t.Fatalf("create project A: %v", err)
 	}
-	if err := projectRepo.Create(ctx, projectB); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), projectB); err != nil {
 		t.Fatalf("create project B: %v", err)
 	}
 
@@ -233,13 +229,13 @@ func TestInsightsRepo_ProjectScopedMutations(t *testing.T) {
 
 func TestInsightsRepo_ExistingInsight(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := defaultProjectFixtureContext(t.Context())
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
 
 	project := &models.Project{Name: "Test Dedup"}
-	if err := projectRepo.Create(ctx, project); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), project); err != nil {
 		t.Fatalf("create project: %v", err)
 	}
 
@@ -275,13 +271,13 @@ func TestInsightsRepo_ExistingInsight(t *testing.T) {
 
 func TestInsightsRepo_Reports(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := defaultProjectFixtureContext(t.Context())
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
 
 	project := &models.Project{Name: "Test Reports"}
-	if err := projectRepo.Create(ctx, project); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), project); err != nil {
 		t.Fatalf("create project: %v", err)
 	}
 
@@ -314,7 +310,7 @@ func TestInsightsRepo_Reports(t *testing.T) {
 
 func TestInsightsRepo_GetFailedTaskPatterns(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
@@ -429,7 +425,7 @@ func TestInsightsRepo_GetFailedTaskPatterns(t *testing.T) {
 
 func TestInsightsRepo_GetSlowExecutions(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
@@ -474,7 +470,6 @@ func TestInsightsRepo_GetSlowExecutions(t *testing.T) {
 	if err := execRepo.Create(ctx, execSlow); err != nil {
 		t.Fatalf("create slow exec: %v", err)
 	}
-	// Set started_at to 120 seconds ago, then complete now
 	_, err := db.ExecContext(ctx, `UPDATE executions SET started_at = datetime('now', '-120 seconds') WHERE id = ?`, execSlow.ID)
 	if err != nil {
 		t.Fatalf("update slow exec started_at: %v", err)
@@ -522,12 +517,10 @@ func TestInsightsRepo_GetSlowExecutions(t *testing.T) {
 	if len(results) != 2 {
 		t.Fatalf("expected 2 results for low threshold, got %d", len(results))
 	}
-	// Should be ordered by duration DESC
 	if results[0].Duration < results[1].Duration {
 		t.Errorf("results should be ordered by duration DESC: %d < %d", results[0].Duration, results[1].Duration)
 	}
 
-	// Test limit
 	results, err = repo.GetSlowExecutions(ctx, project.ID, 0, 1)
 	if err != nil {
 		t.Fatalf("GetSlowExecutions limit: %v", err)
@@ -539,7 +532,7 @@ func TestInsightsRepo_GetSlowExecutions(t *testing.T) {
 
 func TestInsightsRepo_GetSlowExecutions_WholeSecondBoundary(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)
@@ -606,7 +599,7 @@ func TestInsightsRepo_GetSlowExecutions_WholeSecondBoundary(t *testing.T) {
 
 func TestInsightsRepo_GetSlowExecutions_ThresholdControlsAndOrder(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	projectRepo := NewProjectRepo(db)
 	repo := NewInsightsRepo(db)

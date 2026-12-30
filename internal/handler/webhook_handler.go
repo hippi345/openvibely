@@ -41,7 +41,7 @@ func (h *Handler) HandleWebhookInbound(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "internal error"})
 	}
 
-	endpoint, err := h.webhookRepo.GetByPathToken(c.Request().Context(), pathToken)
+	endpoint, err := h.webhookRepo.GetByPathToken(persistence.WithServerMaintenance(c.Request().Context()), pathToken)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "internal error"})
 	}
@@ -127,10 +127,17 @@ func (h *Handler) createWebhookTaskFromEndpoint(ctx context.Context, endpoint *m
 		if userID == "" && h.authMode == auth.AuthModeDisabled {
 			userID = models.BootstrapUserID
 		}
-		var err error
-		ctx, err = h.projectAccessSvc.WebhookRunAs(ctx, endpoint.ProjectID, userID)
-		if err != nil {
-			return nil, err
+		if userID == "" {
+			return nil, authz.ErrDenied
+		}
+		var scopeErr error
+		ctx, scopeErr = h.projectAccessSvc.ResourceActor(ctx, "webhook", endpoint.ID, endpoint.ProjectID, userID)
+		if scopeErr != nil {
+			return nil, scopeErr
+		}
+		ctx, scopeErr = h.projectAccessSvc.WebhookRunAs(ctx, endpoint.ProjectID, userID)
+		if scopeErr != nil {
+			return nil, scopeErr
 		}
 	}
 
@@ -161,6 +168,9 @@ func (h *Handler) createWebhookTaskFromEndpoint(ctx context.Context, endpoint *m
 		GitAutoTrigger:    defaults.GitAutoTrigger,
 		MergeTargetBranch: endpoint.MergeTargetBranch,
 	}
+	if task.GitAutoAction == models.GitCreatePR {
+		task.AutoPRTargetURL = defaults.AutoPRTargetURL
+	}
 	h.applyTaskModel(ctx, task, defaults.AgentID)
 	if err := task.NormalizeGitSettings(); err != nil {
 		return nil, err
@@ -174,10 +184,17 @@ func (h *Handler) createWebhookTaskFromEndpoint(ctx context.Context, endpoint *m
 			return nil, err
 		}
 	}
-	if task.AgentDefinitionID != nil {
-		callback = func(tx persistence.Tx) error {
-			return h.webhookRepo.SetTaskAgentAssignmentsInTx(ctx, tx, task.ID, []string{*task.AgentDefinitionID})
+	callback = func(tx persistence.Tx) error {
+		if err := h.channelMessageRouter.CheckWebhook(ctx, tx, endpoint); err != nil {
+			return authz.ErrDenied
 		}
+		if task.AgentDefinitionID == nil {
+			return nil
+		}
+		return h.webhookRepo.SetTaskAgentAssignmentsInTx(ctx, tx, task.ID, []string{*task.AgentDefinitionID})
+	}
+	if defaults.DelegateWorkers {
+		task.Prompt += delegationRequest
 	}
 	err = createWebhookTaskWithUniqueTitle(task, func() error {
 		if defaults.Swarm != nil {
@@ -266,14 +283,18 @@ func verifyWebhookAuth(req *http.Request, secret string, body []byte) bool {
 }
 
 func extractStringField(payload map[string]interface{}, keys ...string) string {
+	var firstBlank string
 	for _, key := range keys {
-		if v, ok := payload[key]; ok {
-			if s, ok := v.(string); ok && s != "" {
-				return s
-			}
+		s, _ := payload[key].(string)
+		if strings.TrimSpace(s) != "" {
+			return s
+		}
+		// Preserve the original prompt spacing if every candidate is blank.
+		if firstBlank == "" {
+			firstBlank = s
 		}
 	}
-	return ""
+	return firstBlank
 }
 
 // webhookPlaceholderRe matches template placeholders with optional whitespace
@@ -602,6 +623,7 @@ type webhookEndpointForm struct {
 	PromptTemplate       string
 	DefaultPriority      int
 	GitAutoAction        string
+	AutoPRTarget         string
 	MergeTargetBranch    string
 	AgentDefinitionID    string
 }
@@ -616,12 +638,13 @@ func parseWebhookEndpointForm(c echo.Context) webhookEndpointForm {
 	return webhookEndpointForm{
 		PreserveInstructions: !post.Has("system_instructions"),
 		TaskDefaults: models.WebhookTaskDefaults{
-			Goal:           strings.TrimSpace(c.FormValue("goal")),
-			Category:       models.TaskCategory(c.FormValue("category")),
-			Tag:            models.TaskTag(c.FormValue("tag")),
-			AgentID:        strings.TrimSpace(c.FormValue("agent_id")),
-			GitAutoTrigger: c.FormValue("git_auto_trigger"),
-			Swarm:          parseSwarmOptions(c),
+			Goal:            strings.TrimSpace(c.FormValue("goal")),
+			Category:        models.TaskCategory(c.FormValue("category")),
+			Tag:             models.TaskTag(c.FormValue("tag")),
+			AgentID:         strings.TrimSpace(c.FormValue("agent_id")),
+			GitAutoTrigger:  c.FormValue("git_auto_trigger"),
+			Swarm:           parseSwarmOptions(c),
+			DelegateWorkers: c.FormValue("swarm_mode") == models.DynamicSwarm,
 		},
 		Name:               strings.TrimSpace(c.FormValue("name")),
 		Enabled:            c.FormValue("enabled") == "true" || c.FormValue("enabled") == "1" || c.FormValue("enabled") == "on",
@@ -630,6 +653,7 @@ func parseWebhookEndpointForm(c echo.Context) webhookEndpointForm {
 		PromptTemplate:     strings.TrimSpace(c.FormValue("prompt_template")),
 		DefaultPriority:    parseIntClamped(c.FormValue("default_priority"), 1, 4),
 		GitAutoAction:      strings.TrimSpace(c.FormValue("git_auto_action")),
+		AutoPRTarget:       strings.TrimSpace(c.FormValue("auto_pr_target")),
 		MergeTargetBranch:  strings.TrimSpace(c.FormValue("merge_target_branch")),
 		AgentDefinitionID:  strings.TrimSpace(agent),
 	}
@@ -674,6 +698,15 @@ func (h *Handler) applyWebhookEndpointForm(ctx context.Context, w *models.Webhoo
 		}
 		if !sw.MergerEnabled && git.HasGitAutomation() {
 			return statusErr(http.StatusBadRequest, models.ErrGitRequiresMerger.Error())
+		}
+	}
+	// Only the saved endpoint can set a destination. Never accept a repository
+	// URL from the form or from an inbound delivery.
+	d.AutoPRTargetURL = nil
+	if git.GitAutoAction == models.GitCreatePR {
+		d.AutoPRTargetURL, err = h.resolveAutoPRTarget(ctx, w.ProjectID, form.AutoPRTarget, w.TaskDefaults.AutoPRTargetURL)
+		if err != nil {
+			return err
 		}
 	}
 	d.GitAutoTrigger = git.GitAutoTrigger

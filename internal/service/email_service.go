@@ -8,9 +8,11 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	netmail "net/mail"
 	"net/smtp"
 	"os"
@@ -18,18 +20,18 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/emersion/go-imap"
 	imapclient "github.com/emersion/go-imap/client"
 	_ "github.com/emersion/go-message/charset" // registers decoders for common non-UTF-8 charsets
 	messagemail "github.com/emersion/go-message/mail"
+	"github.com/emersion/go-msgauth/dkim"
 	"github.com/openvibely/openvibely/internal/applog"
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/chatcontrol"
 	"github.com/openvibely/openvibely/internal/events"
 	llmcontracts "github.com/openvibely/openvibely/internal/llm/contracts"
-	llmoutput "github.com/openvibely/openvibely/internal/llm/output"
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/service/authz"
@@ -56,8 +58,10 @@ const (
 	EmailProviderFastmail = "fastmail"
 	EmailProviderICloud   = "icloud"
 
-	emailProcessTimeout   = 5 * time.Minute
-	emailChatHistoryLimit = 50
+	emailIMAPTimeout        = 15 * time.Second
+	emailIMAPCommandTimeout = 30 * time.Second
+	emailProcessTimeout     = 5 * time.Minute
+	emailChatHistoryLimit   = 50
 
 	emailMaxFileSize    = 20 << 20 // 20 MB per attachment
 	emailMaxAttachments = 10
@@ -170,12 +174,7 @@ func parseEmailPort(value string, fallback int) (int, error) {
 type EmailConnectionStatus struct {
 	Configured bool
 	Running    bool
-	Address    string
-	Provider   string
-	IMAPHost   string
-	IMAPPort   int
-	SMTPHost   string
-	SMTPPort   int
+	Accounts   []EmailAccountStatus
 }
 
 type emailIMAPClient interface {
@@ -195,80 +194,6 @@ type emailIMAPTerminator interface {
 	Terminate() error
 }
 
-type emailPollRun struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
-	generation uint64
-
-	stateMu     sync.Mutex
-	stopped     bool
-	stopOnce    sync.Once
-	fenced      chan struct{}
-	client      emailIMAPClient
-	sideEffects sync.RWMutex
-}
-
-func (r *emailPollRun) setClient(client emailIMAPClient) {
-	if client == nil {
-		return
-	}
-	r.stateMu.Lock()
-	stopped := r.stopped
-	if !stopped {
-		r.client = client
-	}
-	r.stateMu.Unlock()
-	if stopped {
-		terminateEmailIMAPClient(client)
-	}
-}
-
-func (r *emailPollRun) clearClient(emailIMAPClient) {
-	r.stateMu.Lock()
-	r.client = nil
-	r.stateMu.Unlock()
-}
-
-func (r *emailPollRun) isActive() bool {
-	if r.ctx.Err() != nil {
-		return false
-	}
-	r.stateMu.Lock()
-	active := !r.stopped
-	r.stateMu.Unlock()
-	return active
-}
-
-func (r *emailPollRun) releaseSideEffects() {
-	r.sideEffects.RUnlock()
-}
-
-func (r *emailPollRun) stop() {
-	r.stopOnce.Do(func() {
-		r.stateMu.Lock()
-		if r.stopped {
-			r.stateMu.Unlock()
-			close(r.fenced)
-			return
-		}
-		r.stopped = true
-		client := r.client
-		r.stateMu.Unlock()
-
-		r.cancel()
-		terminateEmailIMAPClient(client)
-
-		// Wait for any handoff that already acquired the read lock. Work that is
-		// still blocked in IMAP does not hold this lock and is fenced when it
-		// returns, so Stop does not wait on an operation without cancellation.
-		r.sideEffects.Lock()
-		r.sideEffects.Unlock()
-		close(r.fenced)
-	})
-	<-r.fenced
-}
-
 func terminateEmailIMAPClient(client emailIMAPClient) {
 	if terminator, ok := client.(emailIMAPTerminator); ok {
 		_ = terminator.Terminate()
@@ -286,8 +211,9 @@ type emailInboundReceiptBatchStore interface {
 }
 
 type EmailService struct {
+	emailLookupTXT func(context.Context, string) ([]string, error)
 	localServiceGate
-	settingsRepo               persistence.SettingsStore
+	resolveFixtureProject      func(context.Context, string) (string, bool, error)
 	projectRepo                persistence.ProjectStore
 	projectSvc                 *ProjectService
 	githubProjectSvc           GitHubProjectCloneProvider
@@ -300,49 +226,42 @@ type EmailService struct {
 	taskSvc                    *TaskService
 	llmSvc                     *LLMService
 	workerSvc                  *WorkerService
-	emailAuthRepo              persistence.EmailAuthStore
-	emailTaskContextRepo       persistence.EmailTaskContextStore
-	emailInboundReceiptStore   emailInboundReceiptStore
-	emailSenderProjectRepo     persistence.EmailSenderProjectStore
-	threadInputRepo            persistence.ThreadInputStore
-	agentRepo                  persistence.AgentStore
-	chatBroadcaster            *events.ChatBroadcaster
-	executionStreamHub         *events.ExecutionStreamHub
-	queuedTurnPromoter         func(projectID string)
-	channelChatRunner          ChannelChatRunner
-	channelMessageRouter       *ChannelMessageRouter
-	chatAttachmentRepo         persistence.ChatAttachmentStore
-	uploadsDir                 string
 
-	mu                       sync.RWMutex
-	lifecycleMu              sync.Mutex
-	generation               uint64
-	running                  bool
-	ctx                      context.Context
-	cancel                   context.CancelFunc
-	pollRun                  *emailPollRun
+	emailTaskContextRepo     persistence.EmailTaskContextStore
+	emailInboundReceiptStore emailInboundReceiptStore
+
+	threadInputRepo          persistence.ThreadInputStore
+	agentRepo                persistence.AgentStore
+	chatBroadcaster          *events.ChatBroadcaster
+	executionStreamHub       *events.ExecutionStreamHub
+	queuedTurnPromoter       func(projectID string)
+	channelChatRunner        ChannelChatRunner
+	channelMessageRouter     *ChannelMessageRouter
+	chatAttachmentRepo       persistence.ChatAttachmentStore
+	uploadsDir               string
 	connectIMAP              func(ctx context.Context, cfg EmailRuntimeConfig) (emailIMAPClient, error)
+	verifySMTP               func(context.Context, EmailRuntimeConfig) error
 	sendMail                 func(ctx context.Context, cfg EmailRuntimeConfig, to, subject, body, messageID, inReplyTo, references string) error
-	configLoader             func(context.Context) (EmailRuntimeConfig, error)
 	processIncomingMessageFn func(context.Context, EmailInboundMessage) bool
 	parseIMAPMessageFn       func(*imap.Message, *imap.BodySectionName, bool) (EmailInboundMessage, error)
 }
 
 type EmailRuntimeConfig struct {
-	Provider                string
-	Address                 string
-	Password                string
-	IMAPHost                string
-	IMAPPort                int
-	SMTPHost                string
-	SMTPPort                int
-	PollInterval            time.Duration
-	SendResponses           bool
-	SkipAttachments         bool
-	MarkExistingSeenOnStart bool
+	InboxGeneration string `json:",omitempty"`
+	Provider        string
+	Address         string
+	Password        string
+	IMAPHost        string
+	IMAPPort        int
+	SMTPHost        string
+	SMTPPort        int
+	PollInterval    time.Duration
+	SendResponses   bool
+	SkipAttachments bool
 }
 
 type EmailInboundMessage struct {
+	verified      bool
 	FromName      string
 	FromAddress   string
 	Subject       string
@@ -366,22 +285,25 @@ type EmailInboundAttachment struct {
 	Data        []byte
 }
 
-func NewEmailService(settingsRepo persistence.SettingsStore, projectRepo persistence.ProjectStore, llmConfigRepo persistence.LLMConfigStore, taskRepo persistence.TaskStore, execRepo persistence.ExecutionStore, scheduleRepo persistence.ScheduleStore, taskSvc *TaskService, llmSvc *LLMService, workerSvc *WorkerService, emailAuthRepo persistence.EmailAuthStore, emailTaskContextRepo persistence.EmailTaskContextStore) *EmailService {
+func NewEmailService(projectRepo persistence.ProjectStore, llmConfigRepo persistence.LLMConfigStore, taskRepo persistence.TaskStore, execRepo persistence.ExecutionStore, scheduleRepo persistence.ScheduleStore, taskSvc *TaskService, llmSvc *LLMService, workerSvc *WorkerService, emailTaskContextRepo persistence.EmailTaskContextStore) *EmailService {
 	s := &EmailService{
-		settingsRepo:         settingsRepo,
-		projectRepo:          projectRepo,
-		llmConfigRepo:        llmConfigRepo,
-		taskRepo:             taskRepo,
-		execRepo:             execRepo,
-		scheduleRepo:         scheduleRepo,
-		taskSvc:              taskSvc,
-		llmSvc:               llmSvc,
-		workerSvc:            workerSvc,
-		emailAuthRepo:        emailAuthRepo,
+
+		projectRepo:   projectRepo,
+		llmConfigRepo: llmConfigRepo,
+		taskRepo:      taskRepo,
+		execRepo:      execRepo,
+		scheduleRepo:  scheduleRepo,
+		taskSvc:       taskSvc,
+		llmSvc:        llmSvc,
+		workerSvc:     workerSvc,
+
 		emailTaskContextRepo: emailTaskContextRepo,
 	}
 	s.connectIMAP = defaultEmailIMAPConnect
 	s.sendMail = defaultEmailSendMail
+	s.verifySMTP = func(ctx context.Context, cfg EmailRuntimeConfig) error {
+		return sendEmailSMTP(ctx, cfg, "", nil, 15*time.Second, 30*time.Second)
+	}
 	return s
 }
 
@@ -406,9 +328,6 @@ func (s *EmailService) SetChannelChatRunner(runner ChannelChatRunner) { s.channe
 func (s *EmailService) SetChannelMessageRouter(router *ChannelMessageRouter) {
 	s.channelMessageRouter = router
 }
-func (s *EmailService) SetEmailSenderProjectRepo(repo persistence.EmailSenderProjectStore) {
-	s.emailSenderProjectRepo = repo
-}
 func (s *EmailService) SetEmailInboundReceiptRepo(repo persistence.EmailInboundReceiptStore) {
 	s.emailInboundReceiptStore = repo
 }
@@ -425,363 +344,107 @@ func (s *EmailService) SetUploadsDir(dir string) {
 	s.uploadsDir = dir
 }
 
-func (s *EmailService) IsRunning() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.running
-}
-
-func (s *EmailService) Start() error {
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	return s.startLocked()
-}
-
-func (s *EmailService) startLocked() error {
-	if !s.startAllowed() {
-		return nil
-	}
-	cfg, err := s.loadConfig(context.Background())
-	if err != nil || !cfg.Configured() {
-		return err
-	}
-	s.mu.Lock()
-	if s.running {
-		s.mu.Unlock()
-		return nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.generation++
-	run := &emailPollRun{
-		ctx:        ctx,
-		cancel:     cancel,
-		done:       make(chan struct{}),
-		generation: s.generation,
-		fenced:     make(chan struct{}),
-	}
-	s.ctx = ctx
-	s.cancel = cancel
-	s.pollRun = run
-	s.running = true
-	s.mu.Unlock()
-	go s.pollLoop(run, cfg)
-	applog.Infof("[email] polling started for %s", cfg.Address)
-	return nil
-}
-
-func (s *EmailService) Stop() {
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	s.stopLocked()
-}
-
-func (s *EmailService) stopLocked() {
-	s.mu.Lock()
-	if !s.running {
-		s.mu.Unlock()
-		return
-	}
-	run := s.pollRun
-	s.mu.Unlock()
-
-	if run != nil {
-		run.stop()
-	}
-
-	s.mu.Lock()
-	s.running = false
-	s.ctx = nil
-	s.cancel = nil
-	s.mu.Unlock()
-	applog.Infof("[email] polling stopped")
-}
-
-func (s *EmailService) ReloadFromSettings(ctx context.Context) error {
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	s.stopLocked()
-	return s.startLocked()
-}
-
-func (s *EmailService) TestConnection(ctx context.Context) error {
-	ctx, accessErr := channelCredentialPrincipalContext(ctx, s.workerSvc)
-	if accessErr != nil {
-		return accessErr
-	}
-	cfg, err := s.loadConfig(ctx)
-	if err != nil {
-		return err
-	}
-	if !cfg.Configured() {
-		return fmt.Errorf("email channel is not fully configured")
-	}
-	client, err := s.connectIMAP(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer client.Logout()
-	return nil
-}
-
-func (s *EmailService) GetConnectionStatus(ctx context.Context) EmailConnectionStatus {
-	cfg, _ := s.loadConfig(ctx)
-	return EmailConnectionStatus{
-		Configured: cfg.Configured(), Running: s.IsRunning(), Address: cfg.Address, Provider: cfg.Provider,
-		IMAPHost: cfg.IMAPHost, IMAPPort: cfg.IMAPPort, SMTPHost: cfg.SMTPHost, SMTPPort: cfg.SMTPPort,
-	}
-}
-
 func (cfg EmailRuntimeConfig) Configured() bool {
 	return strings.TrimSpace(cfg.Address) != "" && strings.TrimSpace(cfg.Password) != "" && strings.TrimSpace(cfg.IMAPHost) != "" && strings.TrimSpace(cfg.SMTPHost) != ""
 }
 
-var emailRuntimeSettingKeys = []string{
-	EmailSettingProvider,
-	EmailSettingAddress,
-	EmailSettingPassword,
-	EmailSettingIMAPHost,
-	EmailSettingIMAPPort,
-	EmailSettingSMTPHost,
-	EmailSettingSMTPPort,
-	EmailSettingPollIntervalSeconds,
-	EmailSettingSendResponses,
-	EmailSettingSkipAttachments,
-	EmailSettingMarkExistingSeenOnStart,
+type emailPollStatus struct{ verificationDelayed bool }
+
+func (s *EmailService) pollOnce(ctx context.Context, cfg EmailRuntimeConfig) error {
+	return s.pollInbox(ctx, cfg, &emailPollStatus{})
 }
 
-func (s *EmailService) loadConfig(ctx context.Context) (EmailRuntimeConfig, error) {
-	if s.configLoader != nil {
-		return s.configLoader(ctx)
+func (s *EmailService) pollInbox(ctx context.Context, cfg EmailRuntimeConfig, status *emailPollStatus) error {
+	if _, ok := ctx.Value(mailboxKey{}).(mailboxPoll); s.channelMessageRouter != nil && !ok {
+		return channel.ErrUnavailable
 	}
-	if s.settingsRepo == nil {
-		return EmailRuntimeConfig{}, fmt.Errorf("settings repository not configured")
-	}
-	values, err := s.settingsRepo.GetMany(ctx, emailRuntimeSettingKeys)
-	if err != nil {
-		return EmailRuntimeConfig{}, err
-	}
-	return emailRuntimeConfigFromValues(values), nil
-}
-
-func emailRuntimeConfigFromValues(values map[string]string) EmailRuntimeConfig {
-	get := func(key string) string { return strings.TrimSpace(values[key]) }
-	provider := NormalizeEmailProvider(get(EmailSettingProvider))
-	if provider == "" {
-		provider = EmailProviderCustom
-	}
-	imapPort, _ := parseEmailPort(get(EmailSettingIMAPPort), 993)
-	smtpPort, _ := parseEmailPort(get(EmailSettingSMTPPort), 587)
-	pollSeconds, _ := strconv.Atoi(get(EmailSettingPollIntervalSeconds))
-	if pollSeconds <= 0 {
-		pollSeconds = 15
-	}
-	cfg := EmailRuntimeConfig{
-		Provider:                provider,
-		Address:                 persistence.NormalizeEmailAddress(get(EmailSettingAddress)),
-		Password:                NormalizeEmailPasswordForProvider(provider, get(EmailSettingPassword)),
-		IMAPHost:                get(EmailSettingIMAPHost),
-		IMAPPort:                imapPort,
-		SMTPHost:                get(EmailSettingSMTPHost),
-		SMTPPort:                smtpPort,
-		PollInterval:            time.Duration(pollSeconds) * time.Second,
-		SendResponses:           strings.ToLower(get(EmailSettingSendResponses)) != "false",
-		SkipAttachments:         strings.ToLower(get(EmailSettingSkipAttachments)) == "true",
-		MarkExistingSeenOnStart: strings.ToLower(get(EmailSettingMarkExistingSeenOnStart)) != "false",
-	}
-	if cfg.IMAPHost == "" && provider != EmailProviderCustom {
-		preset := emailProviderPresets[provider]
-		cfg.IMAPHost, cfg.IMAPPort, cfg.SMTPHost, cfg.SMTPPort = preset.IMAPHost, preset.IMAPPort, preset.SMTPHost, preset.SMTPPort
-	}
-	return cfg
-}
-
-func (s *EmailService) pollLoop(run *emailPollRun, cfg EmailRuntimeConfig) {
-	defer close(run.done)
-	ctx := run.ctx
-	if cfg.MarkExistingSeenOnStart {
-		if err := s.markUnreadSeenForRun(ctx, cfg, run); err != nil {
-			applog.Infof("[email] mark existing seen failed: %v", err)
-		}
-	}
-	ticker := time.NewTicker(cfg.PollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			s.pollOnceForRun(ctx, cfg, run)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-func (s *EmailService) markUnreadSeenForRun(ctx context.Context, cfg EmailRuntimeConfig, run *emailPollRun) error {
-	if s.requiresVerifiedEmailIdentity() {
-		return authz.ErrDenied
-	}
-	if !s.pollRunCanContinue(ctx, run) {
-		return ctx.Err()
-	}
-	client, err := s.connectIMAP(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	if run != nil {
-		run.setClient(client)
-		defer run.clearClient(client)
-	}
-	defer client.Logout()
-	if !s.pollRunCanContinue(ctx, run) {
-		return ctx.Err()
-	}
-	if _, err := client.Select("INBOX", false); err != nil {
-		return err
-	}
-	if !s.pollRunCanContinue(ctx, run) {
-		return ctx.Err()
-	}
-	uids, err := client.UidSearch(unseenCriteria())
-	if err != nil || len(uids) == 0 {
-		return err
-	}
-	if !s.pollRunCanContinue(ctx, run) {
-		return ctx.Err()
-	}
-	if run != nil {
-		if !s.acquirePollSideEffects(ctx, run) {
-			return ctx.Err()
-		}
-		defer run.releaseSideEffects()
-		if !s.pollRunCanContinue(ctx, run) {
-			return ctx.Err()
-		}
-	}
-	return storeSeen(client, uids)
-}
-
-func emailPollCanContinue(ctx context.Context, run *emailPollRun) bool {
 	if ctx.Err() != nil {
-		return false
+		return channel.ErrUnavailable
 	}
-	return run == nil || run.isActive()
-}
-
-func (s *EmailService) pollRunCanContinue(ctx context.Context, run *emailPollRun) bool {
-	if s.requiresVerifiedEmailIdentity() {
-		return false
-	}
-	if !emailPollCanContinue(ctx, run) {
-		return false
-	}
-	if run == nil {
-		return true
-	}
-	s.mu.RLock()
-	current := s.running && s.pollRun == run && s.generation == run.generation
-	s.mu.RUnlock()
-	return current
-}
-
-func (s *EmailService) acquirePollSideEffects(ctx context.Context, run *emailPollRun) bool {
-	if s.requiresVerifiedEmailIdentity() {
-		return false
-	}
-	if run == nil {
-		return emailPollCanContinue(ctx, nil)
-	}
-	run.sideEffects.RLock()
-	if s.pollRunCanContinue(ctx, run) {
-		return true
-	}
-	run.sideEffects.RUnlock()
-	return false
-}
-
-func (s *EmailService) pollOnce(ctx context.Context, cfg EmailRuntimeConfig) {
-	s.pollOnceForRun(ctx, cfg, nil)
-}
-
-func (s *EmailService) pollOnceForRun(ctx context.Context, cfg EmailRuntimeConfig, run *emailPollRun) {
-	if !s.pollRunCanContinue(ctx, run) {
-		return
+	if s.requiresVerifiedEmailIdentity() && (s.channelMessageRouter == nil || s.channelMessageRouter.authOff || s.channelMessageRouter.native == nil) {
+		return channel.ErrUnavailable
 	}
 	client, err := s.connectIMAP(ctx, cfg)
 	if err != nil {
 		applog.Infof("[email] IMAP connection failed: %v", err)
-		return
+		return err
 	}
-	if run != nil {
-		run.setClient(client)
-		defer run.clearClient(client)
-	}
-	defer client.Logout()
-	if !s.pollRunCanContinue(ctx, run) {
-		return
+	defer logoutEmailIMAP(ctx, client)
+	stop := context.AfterFunc(ctx, func() { terminateEmailIMAPClient(client) })
+	defer stop()
+	if ctx.Err() != nil {
+		return channel.ErrUnavailable
 	}
 	mailbox, err := client.Select("INBOX", false)
 	if err != nil {
 		applog.Infof("[email] select inbox failed: %v", err)
-		return
+		return err
 	}
-	if !s.pollRunCanContinue(ctx, run) {
-		return
+	if ctx.Err() != nil {
+		return channel.ErrUnavailable
 	}
 	uids, err := client.UidSearch(unseenCriteria())
-	if err != nil || len(uids) == 0 {
-		if err != nil {
-			applog.Infof("[email] search unread failed: %v", err)
-		}
-		return
+	if err != nil {
+		applog.Infof("[email] search unread failed: %v", err)
+		return err
 	}
-	if !s.pollRunCanContinue(ctx, run) {
-		return
+	if len(uids) == 0 {
+		return ctx.Err()
+	}
+	if ctx.Err() != nil {
+		return channel.ErrUnavailable
 	}
 	metadata, err := fetchEmailMessageMetadata(client, uids)
 	if err != nil {
 		applog.Infof("[email] fetch message metadata failed: %v", err)
-		return
+		return err
 	}
-	if !s.pollRunCanContinue(ctx, run) {
-		return
+	if ctx.Err() != nil {
+		return channel.ErrUnavailable
 	}
 
-	// cfg is the coherent snapshot loaded for this poll by Start/ReloadFromSettings.
-	// Normalize the self address once here; direct ProcessIncoming callers intentionally
-	// resolve the current setting through processIncomingMessage instead.
+	// Use the connection snapshot for the entire poll.
 	mailboxIdentity := emailMailboxIdentity(cfg)
+	p, managed := ctx.Value(mailboxKey{}).(mailboxPoll)
+	if managed {
+		mailboxIdentity = "mail:" + p.c.ID + cfg.InboxGeneration
+	}
 	selfAddress := persistence.NormalizeEmailAddress(cfg.Address)
-	acknowledgementSet, unresolved := s.filterEmailReceiptCandidates(ctx, mailboxIdentity, mailbox.UidValidity, metadata)
-	if !s.pollRunCanContinue(ctx, run) {
-		return
+	acknowledgementSet, unresolved, pollErr := s.filterEmailReceiptCandidates(ctx, mailboxIdentity, mailbox.UidValidity, metadata)
+	if ctx.Err() != nil {
+		return channel.ErrUnavailable
 	}
 
+	if managed && len(unresolved) > 0 {
+		allowed, err := s.admitMailboxHeaders(ctx, p, mailboxIdentity, unresolved, acknowledgementSet)
+		if err != nil {
+			return err
+		}
+		unresolved = allowed
+	}
 	if len(unresolved) > 0 {
 		uids := make([]uint32, 0, len(unresolved))
 		for _, candidate := range unresolved {
 			uids = append(uids, candidate.UID)
 		}
-		messages, err := s.fetchEmailMessages(client, uids, cfg.SkipAttachments)
+		messages, err := s.fetchEmailMessages(ctx, client, uids, cfg.SkipAttachments, status)
 		if err != nil {
 			applog.Infof("[email] fetch messages failed: %v", err)
+			pollErr = err
 		} else {
-			if !s.pollRunCanContinue(ctx, run) {
-				return
+			if ctx.Err() != nil {
+				return channel.ErrUnavailable
 			}
 			messagesByUID := make(map[uint32]fetchedEmailMessage, len(messages))
 			for _, fetched := range messages {
 				messagesByUID[fetched.UID] = fetched
 			}
 			for _, candidate := range unresolved {
-				if !s.pollRunCanContinue(ctx, run) {
-					return
+				if ctx.Err() != nil {
+					return channel.ErrUnavailable
 				}
 				fetched, ok := messagesByUID[candidate.UID]
-				if !ok || fetched.UID != candidate.UID {
+				if !ok || fetched.UID != candidate.UID || (managed && fetched.Message.FromAddress != candidate.Sender) {
 					continue
 				}
 				messageKey := candidate.MessageKey
@@ -798,6 +461,7 @@ func (s *EmailService) pollOnceForRun(ctx context.Context, cfg EmailRuntimeConfi
 					received, err := s.emailInboundReceiptStore.Exists(ctx, mailboxIdentity, messageKey)
 					if err != nil {
 						applog.Infof("[email] check receipt for message UID %d failed: %v", fetched.UID, err)
+						pollErr = err
 						continue
 					}
 					if received {
@@ -805,24 +469,46 @@ func (s *EmailService) pollOnceForRun(ctx context.Context, cfg EmailRuntimeConfi
 						continue
 					}
 				}
-				if run != nil {
-					if !s.acquirePollSideEffects(ctx, run) {
-						return
-					}
-				}
 				result := emailIncomingProcessResult{}
-				if s.processIncomingMessageFn != nil {
-					result.handled = s.ProcessIncoming(ctx, fetched.Message)
+				if managed {
+					for _, o := range candidate.destinations {
+						destCtx := context.WithValue(ctx, mailDestinationKey{}, o)
+						outcome := s.processIncomingMessageWithNormalizedSelfAddress(destCtx, fetched.Message, mailboxIdentity, cfg.InboxGeneration+messageKey, selfAddress)
+						switch {
+						case outcome.denied:
+							if err := s.emailInboundReceiptStore.Record(ctx, mailboxIdentity, candidate.projectKey(o.Project, true)); err != nil {
+								return err
+							}
+						case outcome.handled:
+							if err := s.emailInboundReceiptStore.Record(ctx, mailboxIdentity, candidate.projectKey(o.Project, false)); err != nil {
+								return err
+							}
+							candidate.delivered = true
+						default:
+							candidate.pending = true
+						}
+					}
+					if candidate.pending {
+						continue
+					}
+					result.handled = candidate.delivered
+					result.denied = !candidate.delivered
+				} else if s.processIncomingMessageFn != nil {
+					result.handled = s.processIncomingMessageFn(ctx, fetched.Message)
 				} else {
-					result = s.processIncomingMessageWithNormalizedSelfAddress(ctx, fetched.Message, mailboxIdentity, messageKey, selfAddress)
+					result = s.processIncomingMessageWithNormalizedSelfAddress(ctx, fetched.Message, mailboxIdentity, cfg.InboxGeneration+messageKey, selfAddress)
+				}
+				if result.denied {
+					if err := s.emailInboundReceiptStore.Record(ctx, mailboxIdentity, candidate.ignoredKey()); err != nil {
+						return err
+					}
+					continue
 				}
 				if result.handled && s.emailInboundReceiptStore != nil && !result.receiptRecorded {
 					if err := s.emailInboundReceiptStore.Record(ctx, mailboxIdentity, messageKey); err != nil {
 						applog.Infof("[email] record receipt for message UID %d failed: %v", fetched.UID, err)
+						pollErr = err
 					}
-				}
-				if run != nil {
-					run.releaseSideEffects()
 				}
 				if !result.handled {
 					continue
@@ -831,8 +517,8 @@ func (s *EmailService) pollOnceForRun(ctx context.Context, cfg EmailRuntimeConfi
 			}
 		}
 	}
-	if !s.pollRunCanContinue(ctx, run) {
-		return
+	if ctx.Err() != nil {
+		return channel.ErrUnavailable
 	}
 	acknowledgementUIDs := make([]uint32, 0, len(acknowledgementSet))
 	for _, meta := range metadata {
@@ -841,32 +527,130 @@ func (s *EmailService) pollOnceForRun(ctx context.Context, cfg EmailRuntimeConfi
 		}
 	}
 	if len(acknowledgementUIDs) > 0 {
-		if run != nil {
-			if !s.acquirePollSideEffects(ctx, run) {
-				return
-			}
-			defer run.releaseSideEffects()
-			if !s.pollRunCanContinue(ctx, run) {
-				return
-			}
-		}
 		if err := storeSeen(client, acknowledgementUIDs); err != nil {
 			applog.Infof("[email] mark %d handled messages seen failed: %v", len(acknowledgementUIDs), err)
+			return err
 		}
 	}
+	return pollErr
 }
-func (s *EmailService) filterEmailReceiptCandidates(ctx context.Context, mailboxAddress string, uidValidity uint32, metadata []emailMessageMetadata) (map[uint32]struct{}, []emailMessageCandidate) {
+
+// Normal receipts cause IMAP acknowledgement. Ignored receipts must leave mail unread.
+// Include the sender so a denied sender cannot reserve another sender's Message-ID.
+func (c emailMessageCandidate) ignoredKey() string {
+	return "ignored:" + c.Sender + "\x00" + c.MessageKey
+}
+
+func (c emailMessageCandidate) projectKey(project string, denied bool) string {
+	prefix := "delivered:"
+	if denied {
+		prefix = "denied:"
+	}
+	return prefix + project + "\x00" + c.ignoredKey()
+}
+
+// Fetch a body once if any destination needs it. A transient failure holds
+// the IMAP acknowledgement without blocking the other projects' handoffs.
+func (s *EmailService) admitMailboxHeaders(ctx context.Context, p mailboxPoll, identity string, candidates []emailMessageCandidate, ack map[uint32]struct{}) ([]emailMessageCandidate, error) {
+	if s.emailInboundReceiptStore == nil || s.channelMessageRouter == nil {
+		return nil, channel.ErrUnavailable
+	}
+	inventory := ctx
+	if s.requiresVerifiedEmailIdentity() {
+		inventory = persistence.WithMaintenanceOrg(ctx, p.c.OwnerID)
+	} else {
+		var err error
+		ctx, err = channelCredentialPrincipalContext(ctx, s.workerSvc)
+		if err != nil {
+			return nil, err
+		}
+		inventory = ctx
+	}
+	origins, err := s.channelMessageRouter.connections.InboundAssignments(inventory, p.c.ID, "")
+	if err != nil || len(origins) == 0 {
+		return nil, err
+	}
+	keys := make([]string, 0, 2*len(candidates)*len(origins))
+	for _, c := range candidates {
+		for _, o := range origins {
+			keys = append(keys, c.projectKey(o.Project, true), c.projectKey(o.Project, false))
+		}
+	}
+	receipts, failed := s.emailInboundReceiptPresence(ctx, identity, keys)
+	if len(failed) > 0 {
+		return nil, channel.ErrUnavailable
+	}
+	allowed := candidates[:0]
+	for _, c := range candidates {
+		if c.MessageKey == "" {
+			continue
+		}
+		for _, o := range origins {
+			if _, ok := receipts[c.projectKey(o.Project, true)]; ok {
+				continue
+			}
+			if _, ok := receipts[c.projectKey(o.Project, false)]; ok {
+				c.delivered = true
+				continue
+			}
+			var err error
+			if s.requiresVerifiedEmailIdentity() {
+				var actor context.Context
+				actor, err = s.emailActor(ctx, o, c.Sender)
+				if err == nil {
+					principal, _ := models.PrincipalFromContext(actor)
+					o.Principal = principal.UserID
+				}
+			} else {
+				_, err = s.mailEvent(context.WithValue(ctx, mailDestinationKey{}, o), p, EmailInboundMessage{FromAddress: c.Sender}, c.MessageKey)
+			}
+			switch {
+			case err == nil:
+				c.destinations = append(c.destinations, o)
+			case errors.Is(err, channel.ErrEmailSenderDenied):
+				if err := s.emailInboundReceiptStore.Record(ctx, identity, c.projectKey(o.Project, true)); err != nil {
+					return nil, err
+				}
+			default:
+				c.pending = true
+			}
+		}
+		switch {
+		case len(c.destinations) > 0:
+			allowed = append(allowed, c)
+		case c.pending:
+			continue
+		case c.delivered:
+			if err := s.emailInboundReceiptStore.Record(ctx, identity, c.MessageKey); err != nil {
+				return nil, err
+			}
+			ack[c.UID] = struct{}{}
+		default:
+			if err := s.emailInboundReceiptStore.Record(ctx, identity, c.ignoredKey()); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return allowed, nil
+}
+
+func (s *EmailService) filterEmailReceiptCandidates(ctx context.Context, mailboxAddress string, uidValidity uint32, metadata []emailMessageMetadata) (map[uint32]struct{}, []emailMessageCandidate, error) {
+	_, managed := ctx.Value(mailboxKey{}).(mailboxPoll)
 	acknowledgementSet := make(map[uint32]struct{}, len(metadata))
 	metadataCandidates := make([]emailMessageCandidate, 0, len(metadata))
 	stableKeys := make([]string, 0, len(metadata))
 	seenStableKeys := make(map[string]struct{}, len(metadata))
 	for _, meta := range metadata {
 		messageKey, stable := emailInboundMessageKey(EmailInboundMessage{MessageID: meta.MessageID}, uidValidity, meta.UID)
-		metadataCandidates = append(metadataCandidates, emailMessageCandidate{UID: meta.UID, MessageKey: messageKey})
+		candidate := emailMessageCandidate{UID: meta.UID, MessageKey: messageKey, Sender: meta.Sender}
+		metadataCandidates = append(metadataCandidates, candidate)
 		if stable {
 			if _, seen := seenStableKeys[messageKey]; !seen {
 				seenStableKeys[messageKey] = struct{}{}
 				stableKeys = append(stableKeys, messageKey)
+			}
+			if managed {
+				stableKeys = append(stableKeys, candidate.ignoredKey())
 			}
 		}
 	}
@@ -879,6 +663,15 @@ func (s *EmailService) filterEmailReceiptCandidates(ctx context.Context, mailbox
 	unresolved := make([]emailMessageCandidate, 0, len(metadataCandidates))
 	for _, candidate := range metadataCandidates {
 		if candidate.MessageKey != "" {
+			if managed {
+				key := candidate.ignoredKey()
+				if _, ignored := receivedKeys[key]; ignored {
+					continue
+				}
+				if _, failed := failedReceiptKeys[key]; failed {
+					continue
+				}
+			}
 			if _, failed := failedReceiptKeys[candidate.MessageKey]; failed {
 				continue
 			}
@@ -889,7 +682,10 @@ func (s *EmailService) filterEmailReceiptCandidates(ctx context.Context, mailbox
 		}
 		unresolved = append(unresolved, candidate)
 	}
-	return acknowledgementSet, unresolved
+	if len(failedReceiptKeys) > 0 {
+		return acknowledgementSet, unresolved, channel.ErrUnavailable
+	}
+	return acknowledgementSet, unresolved, nil
 }
 
 func (s *EmailService) emailInboundReceiptPresence(ctx context.Context, mailboxAddress string, messageKeys []string) (map[string]struct{}, map[string]struct{}) {
@@ -959,37 +755,100 @@ func storeSeen(client emailIMAPClient, uids []uint32) error {
 }
 
 func defaultEmailIMAPConnect(ctx context.Context, cfg EmailRuntimeConfig) (emailIMAPClient, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	addr := fmt.Sprintf("%s:%d", cfg.IMAPHost, cfg.IMAPPort)
-	client, err := imapclient.DialTLS(addr, &tls.Config{ServerName: cfg.IMAPHost})
+	return connectEmailIMAP(ctx, cfg, &tls.Config{ServerName: cfg.IMAPHost}, emailIMAPTimeout, emailIMAPTimeout)
+}
+
+func connectEmailIMAP(ctx context.Context, cfg EmailRuntimeConfig, config *tls.Config, connectTimeout, loginTimeout time.Duration) (emailIMAPClient, error) {
+	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	dialer := tls.Dialer{Config: config}
+	conn, err := dialer.DialContext(connectCtx, "tcp", net.JoinHostPort(cfg.IMAPHost, strconv.Itoa(cfg.IMAPPort)))
 	if err != nil {
 		return nil, fmt.Errorf("connect IMAP: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
-		_ = client.Terminate()
-		return nil, err
+	// New reads the greeting and may request capabilities. IMAP commands can
+	// clear socket deadlines, so interrupt blocked reads by closing the transport.
+	closeConn := func() { _ = conn.(*tls.Conn).NetConn().Close() }
+	stop := context.AfterFunc(connectCtx, closeConn)
+	client, err := imapclient.New(conn)
+	stop()
+	if connectCtx.Err() != nil {
+		closeConn()
+		return nil, connectCtx.Err()
 	}
-	if err := client.Login(cfg.Address, cfg.Password); err != nil {
-		_ = client.Logout()
-		return nil, fmt.Errorf("login IMAP: %w", err)
+	if err != nil {
+		closeConn()
+		return nil, fmt.Errorf("connect IMAP: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
-		_ = client.Terminate()
-		return nil, err
+
+	loginCtx, cancelLogin := context.WithTimeout(ctx, loginTimeout)
+	defer cancelLogin()
+	stop = context.AfterFunc(loginCtx, closeConn)
+	err = client.Login(cfg.Address, cfg.Password)
+	stop()
+	if loginCtx.Err() != nil {
+		closeConn()
+		return nil, loginCtx.Err()
 	}
-	return client, nil
+	if err != nil {
+		closeConn()
+		return nil, emailLoginError(err)
+	}
+	client.Timeout = emailIMAPCommandTimeout
+	return &emailIMAPSession{Client: client, conn: conn}, nil
+}
+
+type emailIMAPSession struct {
+	*imapclient.Client
+	conn net.Conn
+}
+
+func (s *emailIMAPSession) UidFetch(set *imap.SeqSet, items []imap.FetchItem, ch chan *imap.Message) error {
+	// go-imap leaves its command deadline on the socket. Local receipt checks
+	// and message processing between FETCH and the next command can take longer.
+	defer s.conn.SetDeadline(time.Time{})
+	return s.Client.UidFetch(set, items, ch)
+}
+
+func (s *emailIMAPSession) Logout() error {
+	// A read timeout can stop the IMAP reader without closing the socket.
+	defer s.Terminate()
+	return s.Client.Logout()
+}
+
+func logoutEmailIMAP(ctx context.Context, client emailIMAPClient) {
+	// A stalled LOGOUT must not hold up a credential test or listener restart.
+	ctx, cancel := context.WithTimeout(ctx, emailIMAPTimeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { terminateEmailIMAPClient(client) })
+	defer stop()
+	_ = client.Logout()
+}
+
+// go-imap v1 returns the server's LOGIN text as an untyped error. Only
+// explicit credential rejections should stop retries. Never show the raw text.
+func emailLoginError(err error) error {
+	text := strings.ToLower(err.Error())
+	for _, rejection := range []string{"authenticationfailed", "authentication failed", "invalid credentials", "invalid login", "login failed", "incorrect password", "invalid password", "username and password not accepted"} {
+		if strings.Contains(text, rejection) {
+			return channel.ErrAuthentication
+		}
+	}
+	return fmt.Errorf("login IMAP: %w", err)
 }
 
 type emailMessageMetadata struct {
+	Sender    string
 	UID       uint32
 	MessageID string
 }
 
 type emailMessageCandidate struct {
-	UID        uint32
-	MessageKey string
+	destinations       []channel.Origin
+	delivered, pending bool
+	Sender             string
+	UID                uint32
+	MessageKey         string
 }
 
 type fetchedEmailMessage struct {
@@ -1002,7 +861,7 @@ func emailMessageIDHeaderSection() *imap.BodySectionName {
 		Peek: true,
 		BodyPartName: imap.BodyPartName{
 			Specifier: imap.HeaderSpecifier,
-			Fields:    []string{"Message-ID"},
+			Fields:    []string{"Message-ID", "From"},
 		},
 	}
 }
@@ -1031,16 +890,11 @@ func fetchEmailMessageMetadata(client emailIMAPClient, uids []uint32) ([]emailMe
 		if _, ok := requested[msg.Uid]; !ok {
 			continue
 		}
-		messageID := ""
-		if msg.Envelope != nil {
-			messageID = strings.TrimSpace(msg.Envelope.MessageId)
+		header, err := parseIMAPMessage(msg, section, true)
+		if err != nil {
+			header.FromAddress = ""
 		}
-		if body := msg.GetBody(section); body != nil {
-			if mr, err := messagemail.CreateReader(body); err == nil {
-				messageID = firstNonEmpty(mr.Header.Get("Message-ID"), messageID)
-			}
-		}
-		byUID[msg.Uid] = emailMessageMetadata{UID: msg.Uid, MessageID: messageID}
+		byUID[msg.Uid] = emailMessageMetadata{UID: msg.Uid, MessageID: header.MessageID, Sender: header.FromAddress}
 	}
 
 	metadata := make([]emailMessageMetadata, 0, len(uids))
@@ -1052,7 +906,16 @@ func fetchEmailMessageMetadata(client emailIMAPClient, uids []uint32) ([]emailMe
 	return metadata, nil
 }
 
-func (s *EmailService) fetchEmailMessages(client emailIMAPClient, uids []uint32, skipAttachments bool) ([]fetchedEmailMessage, error) {
+func (s *EmailService) fetchEmailMessages(ctx context.Context, client emailIMAPClient, uids []uint32, skipAttachments bool, status *emailPollStatus) ([]fetchedEmailMessage, error) {
+	if s.requiresVerifiedEmailIdentity() {
+		return fetchEmailMessagesWithParser(client, uids, skipAttachments, func(msg *imap.Message, section *imap.BodySectionName, skip bool) (EmailInboundMessage, error) {
+			in, err := s.parseSignedEmail(ctx, msg, section, skip)
+			if dkim.IsTempFail(err) {
+				status.verificationDelayed = true
+			}
+			return in, err
+		})
+	}
 	parseFn := s.parseIMAPMessageFn
 	if parseFn == nil {
 		parseFn = parseIMAPMessage
@@ -1110,6 +973,9 @@ func parseIMAPMessage(msg *imap.Message, section *imap.BodySectionName, skipAtta
 		inbound.Subject = strings.TrimSpace(msg.Envelope.Subject)
 		inbound.MessageID = strings.TrimSpace(msg.Envelope.MessageId)
 		inbound.InReplyTo = strings.TrimSpace(msg.Envelope.InReplyTo)
+		if len(msg.Envelope.From) > 1 {
+			return inbound, fmt.Errorf("ambiguous sender")
+		}
 		if len(msg.Envelope.From) > 0 {
 			from := msg.Envelope.From[0]
 			inbound.FromName = strings.TrimSpace(from.PersonalName)
@@ -1123,7 +989,15 @@ func parseIMAPMessage(msg *imap.Message, section *imap.BodySectionName, skipAtta
 			return inbound, fmt.Errorf("create email reader: %w", err)
 		}
 		h := mr.Header
-		if from, err := h.AddressList("From"); err == nil && len(from) > 0 {
+		if h.Has("From") {
+			from, err := h.AddressList("From")
+			if err != nil || len(from) != 1 || len(h.Values("From")) != 1 {
+				return inbound, fmt.Errorf("invalid sender")
+			}
+			if inbound.FromAddress != "" && inbound.FromAddress != persistence.NormalizeEmailAddress(from[0].Address) {
+				return inbound, fmt.Errorf("conflicting sender")
+			}
+
 			inbound.FromName = from[0].Name
 			inbound.FromAddress = persistence.NormalizeEmailAddress(from[0].Address)
 		}
@@ -1131,6 +1005,9 @@ func parseIMAPMessage(msg *imap.Message, section *imap.BodySectionName, skipAtta
 			inbound.Subject = subj
 		}
 		inbound.MessageID = firstNonEmpty(h.Get("Message-ID"), inbound.MessageID)
+		if section.Specifier == imap.HeaderSpecifier {
+			return inbound, nil
+		}
 		inbound.References = firstNonEmpty(h.Get("References"), inbound.References)
 		inbound.InReplyTo = firstNonEmpty(h.Get("In-Reply-To"), inbound.InReplyTo)
 		inbound.AutoSubmitted = h.Get("Auto-Submitted")
@@ -1270,34 +1147,26 @@ func firstNonEmpty(a, b string) string {
 }
 
 type emailIncomingProcessResult struct {
+	denied          bool
 	handled         bool
 	receiptRecorded bool
 }
 
-func (s *EmailService) ProcessIncoming(ctx context.Context, msg EmailInboundMessage) bool {
-	if s.requiresVerifiedEmailIdentity() {
-		return false
-	}
-	if s.processIncomingMessageFn != nil {
-		return s.processIncomingMessageFn(ctx, msg)
-	}
-	return s.processIncomingMessage(ctx, msg, "", "").handled
-}
-
-func (s *EmailService) processIncomingMessage(ctx context.Context, msg EmailInboundMessage, mailboxIdentity, messageKey string) emailIncomingProcessResult {
-	if s.requiresVerifiedEmailIdentity() {
-		return emailIncomingProcessResult{}
-	}
-	return s.processIncomingMessageWithSelfAddress(ctx, msg, mailboxIdentity, messageKey, s.getConfiguredAddress(ctx))
-}
-
-func (s *EmailService) processIncomingMessageWithSelfAddress(ctx context.Context, msg EmailInboundMessage, mailboxIdentity, messageKey, selfAddress string) emailIncomingProcessResult {
-	return s.processIncomingMessageWithNormalizedSelfAddress(ctx, msg, mailboxIdentity, messageKey, persistence.NormalizeEmailAddress(selfAddress))
-}
-
 func (s *EmailService) processIncomingMessageWithNormalizedSelfAddress(ctx context.Context, msg EmailInboundMessage, mailboxIdentity, messageKey, selfAddress string) emailIncomingProcessResult {
 	if s.requiresVerifiedEmailIdentity() {
-		return emailIncomingProcessResult{}
+		o, ok := ctx.Value(mailDestinationKey{}).(channel.Origin)
+		if !ok || o.Principal == "" {
+			return emailIncomingProcessResult{}
+		}
+		if !msg.verified {
+			return emailIncomingProcessResult{denied: true}
+		}
+		actor, err := s.emailActor(ctx, o, msg.FromAddress)
+		if err != nil {
+			return emailIncomingProcessResult{denied: errors.Is(err, channel.ErrEmailSenderDenied)}
+		}
+		o.EmailVerified = true
+		ctx = context.WithValue(actor, mailDestinationKey{}, o)
 	}
 	if isIgnoredEmailWithNormalizedSelfAddress(msg, selfAddress) ||
 		(strings.TrimSpace(msg.Body) == "" && len(msg.Attachments) == 0) {
@@ -1309,7 +1178,30 @@ func (s *EmailService) processIncomingMessageWithNormalizedSelfAddress(ctx conte
 	}
 	ctx, cancel := context.WithTimeout(ctx, emailProcessTimeout)
 	defer cancel()
-	projectID, authorized, err := s.resolveAuthorizedProjectForInbound(ctx, msg.FromAddress)
+	var err error
+	if !s.requiresVerifiedEmailIdentity() {
+		ctx, err = channelCredentialPrincipalContext(ctx, s.workerSvc)
+		if err != nil {
+			return emailIncomingProcessResult{}
+		}
+	}
+	var event channel.Event
+	var projectID string
+	var authorized bool
+	poll, managed := ctx.Value(mailboxKey{}).(mailboxPoll)
+	if managed {
+		event, err = s.mailEvent(ctx, poll, msg, messageKey)
+		if errors.Is(err, channel.ErrEmailSenderDenied) {
+			return emailIncomingProcessResult{denied: true}
+		}
+		projectID = event.Origin.Project
+		authorized = err == nil
+	} else if s.channelMessageRouter == nil && s.resolveFixtureProject != nil {
+		projectID, authorized, err = s.resolveFixtureProject(ctx, msg.FromAddress)
+		event.Origin = channel.Origin{Project: projectID, Sender: msg.FromAddress}
+	} else {
+		return emailIncomingProcessResult{}
+	}
 	if err != nil {
 		applog.Infof("[email] project authorization lookup failed for sender=%s: %v", redactEmail(msg.FromAddress), err)
 		return emailIncomingProcessResult{}
@@ -1325,7 +1217,42 @@ func (s *EmailService) processIncomingMessageWithNormalizedSelfAddress(ctx conte
 		return emailIncomingProcessResult{}
 	}
 	handedOff := false
+	denied := false
+	// The policy can change during attachment staging or before the transaction.
+	accept := func(ctx context.Context, kind string, id *string, fn func(persistence.Tx) error) (bool, error) {
+		ok, err := s.acceptMail(ctx, event, kind, id, fn)
+		denied = errors.Is(err, channel.ErrEmailSenderDenied)
+		return ok, err
+	}
 	receiptRecorded := false
+	var durable func(context.Context, *models.Task, *models.Execution, []models.ChatAttachment) (bool, error)
+	if managed {
+		event.Origin.EmailSession = sessionKey
+		durable = func(ctx context.Context, task *models.Task, execution *models.Execution, files []models.ChatAttachment) (bool, error) {
+			return accept(ctx, "task", &task.ID, func(tx persistence.Tx) error {
+				if err := s.taskRepo.CreateInTx(ctx, tx, task); err != nil {
+					return err
+				}
+				execution.TaskID = task.ID
+				if err := s.execRepo.CreateInTx(ctx, tx, execution); err != nil {
+					return err
+				}
+				if repo, ok := s.emailTaskContextRepo.(interface {
+					UpsertInTx(context.Context, persistence.Tx, *models.EmailTaskContext) error
+				}); ok {
+					if err := repo.UpsertInTx(ctx, tx, &models.EmailTaskContext{TaskID: task.ID, EmailFrom: msg.FromAddress, EmailMessageID: msg.MessageID, EmailReferences: msg.References, EmailSubject: msg.Subject, EmailSessionKey: sessionKey}); err != nil {
+						return err
+					}
+				}
+				for i := range files {
+					if err := s.chatAttachmentRepo.CreateInTx(ctx, tx, &files[i]); err != nil {
+						return err
+					}
+				}
+				return s.channelMessageRouter.connections.Remember(ctx, tx, "execution", execution.ID, event.Origin)
+			})
+		}
+	}
 	runChannelChatIngress(ctx, channelChatIngressOptions{
 		Router:           s.channelMessageRouter,
 		PromoteQueued:    s.queuedTurnPromoter,
@@ -1358,11 +1285,14 @@ func (s *EmailService) processIncomingMessageWithNormalizedSelfAddress(ctx conte
 		// The project owns the queue. The email session only scopes history and replies.
 		FindActiveExecution: s.execRepo.FindLatestActiveChatExecution,
 		NewQueuedInput: func() *models.ThreadInput {
-			return &models.ThreadInput{EmailFrom: msg.FromAddress, EmailMessageID: msg.MessageID, EmailReferences: msg.References, EmailSubject: msg.Subject, EmailSessionKey: sessionKey}
+			return &models.ThreadInput{ConnectionID: event.Origin.ConnectionID, EmailFrom: msg.FromAddress, EmailMessageID: msg.MessageID, EmailReferences: msg.References, EmailSubject: msg.Subject, EmailSessionKey: sessionKey}
 		},
 		CreateQueuedInput: func(ctx context.Context, input *models.ThreadInput) (bool, error) {
 			if s.threadInputRepo == nil {
 				return false, fmt.Errorf("thread input repository is not configured")
+			}
+			if managed {
+				return accept(ctx, "input", &input.ID, func(tx persistence.Tx) error { return s.threadInputRepo.CreateQueuedInTx(ctx, tx, input) })
 			}
 			if s.emailInboundReceiptStore == nil || mailboxIdentity == "" || messageKey == "" {
 				return false, s.threadInputRepo.CreateQueued(ctx, input)
@@ -1381,8 +1311,12 @@ func (s *EmailService) processIncomingMessageWithNormalizedSelfAddress(ctx conte
 		OnActiveLookupFailed:       func(context.Context) { applog.Infof("[email] active chat check failed") },
 		OnDurableHandoff:           func() { handedOff = true },
 		FirstTurn: channelChatIngressFirstTurnOptions{
-			Task:              &models.Task{Title: fmt.Sprintf("Email %s: %s", time.Now().Format("15:04:05.000"), util.Truncate(msg.Subject, 47)), CreatedVia: models.TaskOriginEmail},
-			ReplyContext:      ChannelReplyContext{Source: models.TaskOriginEmail, EmailFrom: msg.FromAddress, EmailMessageID: msg.MessageID, EmailReferences: msg.References, EmailSubject: msg.Subject, EmailSessionKey: sessionKey},
+			Task:                   &models.Task{Title: fmt.Sprintf("Email %s: %s", time.Now().Format("15:04:05.000"), util.Truncate(msg.Subject, 47)), CreatedVia: models.TaskOriginEmail},
+			CreateDurableFirstTurn: durable,
+			PrepareDurableAttachments: func(_ context.Context, id string, files []models.ChatAttachment) ([]models.ChatAttachment, error) {
+				return publishChannelChatAttachmentFiles(id, files, channelChatAttachmentLinkOptions{Platform: "email", UploadsDir: s.emailUploadsDir(), FallbackName: "email-attachment"})
+			},
+			ReplyContext:      ChannelReplyContext{ConnectionID: event.Origin.ConnectionID, Source: models.TaskOriginEmail, EmailFrom: msg.FromAddress, EmailMessageID: msg.MessageID, EmailReferences: msg.References, EmailSubject: msg.Subject, EmailSessionKey: sessionKey},
 			ChannelChatRunner: s.channelChatRunner,
 			CreateExecution: func(ctx context.Context, execution *models.Execution) (bool, error) {
 				if s.emailInboundReceiptStore == nil || mailboxIdentity == "" || messageKey == "" {
@@ -1396,7 +1330,7 @@ func (s *EmailService) processIncomingMessageWithNormalizedSelfAddress(ctx conte
 				}
 				return alreadyHandedOff, err
 			},
-			RuntimeTools:               s.buildEmailActionToolRuntime(projectID, msg.FromAddress),
+			RuntimeTools:               s.buildEmailActionToolRuntime(event.Origin),
 			LinkAttachments:            s.linkAttachmentsToExecution,
 			AttachmentContextAndImages: emailAttachmentContextAndImages,
 			CreateTaskContext: func(ctx context.Context, taskID string) error {
@@ -1412,7 +1346,7 @@ func (s *EmailService) processIncomingMessageWithNormalizedSelfAddress(ctx conte
 			FilterChatHistory: filterEmailChatHistory,
 		},
 	})
-	return emailIncomingProcessResult{handled: handedOff, receiptRecorded: receiptRecorded}
+	return emailIncomingProcessResult{handled: handedOff, receiptRecorded: receiptRecorded, denied: denied}
 }
 
 // emailUploadsDir returns the configured uploads root, defaulting to "uploads"
@@ -1510,53 +1444,9 @@ func emailIncomingAttachmentsRequireVision(parts []EmailInboundAttachment) bool 
 	return false
 }
 
-func (s *EmailService) resolveAuthorizedProjectForInbound(ctx context.Context, sender string) (string, bool, error) {
-	if s.requiresVerifiedEmailIdentity() {
-		return "", false, authz.ErrDenied
-	}
-	if s.emailAuthRepo == nil || sender == "" || s.projectRepo == nil {
-		return "", false, fmt.Errorf("email authorization dependencies are not configured")
-	}
-	ok, err := s.emailAuthRepo.IsAuthorized(ctx, "", sender)
-	if err != nil {
-		return "", false, err
-	}
-	if !ok {
-		return "", false, nil
-	}
-	if s.emailSenderProjectRepo != nil {
-		savedProjectID, err := s.emailSenderProjectRepo.GetSenderProject(ctx, sender)
-		if err != nil {
-			return "", true, err
-		}
-		if savedProjectID != "" {
-			project, projectErr := s.projectRepo.GetByID(ctx, savedProjectID)
-			if projectErr != nil {
-				return "", true, projectErr
-			}
-			if project != nil {
-				return savedProjectID, true, nil
-			}
-			applog.Infof("[email] saved project %s no longer exists for sender=%s; using default", savedProjectID, redactEmail(sender))
-		}
-	}
-	projects, err := s.projectRepo.List(ctx)
-	if err != nil {
-		return "", true, err
-	}
-	if len(projects) == 0 {
-		return "", true, fmt.Errorf("no projects configured")
-	}
-	return fallbackProjectID(projects), true, nil
-}
-
-// buildEmailActionToolRuntime returns channel-specific RuntimeTools for an
-// inbound email chat turn. It covers only the project-sensitive tools
-// (switch_project with persistence, get_current_project). The handler's
-// generic runtime supplies the remaining tools (task creation, scheduling, etc.)
-// via CompositeRuntimeTools in processStreamingResponse.
-func (s *EmailService) buildEmailActionToolRuntime(projectID, sender string) *llmcontracts.RuntimeTools {
-	handlers := s.emailActionHandlers(projectID, sender)
+// buildEmailActionToolRuntime supplies project tools for the authorized Email turn.
+func (s *EmailService) buildEmailActionToolRuntime(origin channel.Origin) *llmcontracts.RuntimeTools {
+	handlers := s.emailActionHandlers(origin)
 	defs := make([]llmcontracts.RuntimeToolDefinition, 0, len(handlers))
 	// Emit definitions only for the handlers this runtime covers.
 	allDefs := actionToolDefinitions(chatcontrol.SurfaceEmail, true)
@@ -1571,7 +1461,8 @@ func (s *EmailService) buildEmailActionToolRuntime(projectID, sender string) *ll
 	}
 }
 
-func (s *EmailService) emailActionHandlers(projectID, sender string) map[string]chatcontrol.RuntimeActionHandler {
+func (s *EmailService) emailActionHandlers(origin channel.Origin) map[string]chatcontrol.RuntimeActionHandler {
+	projectID := origin.Project
 	handlers := buildChannelProjectActionHandlers(channelProjectActionHandlerOptions{
 		ProjectID:     projectID,
 		ProjectRepo:   s.projectRepo,
@@ -1585,19 +1476,9 @@ func (s *EmailService) emailActionHandlers(projectID, sender string) map[string]
 			MemorySvc:                  s.memorySvc,
 			AgentLibraryMaintenanceSvc: s.agentLibraryMaintenanceSvc,
 		},
-		SwitchProject: func(ctx context.Context, project *models.Project) error {
-			if s.emailAuthRepo != nil {
-				ok, err := s.emailAuthRepo.IsAuthorized(ctx, project.ID, sender)
-				if err != nil || !ok {
-					return fmt.Errorf("email sender is not authorized to use project %q", project.Name)
-				}
-			}
-			if s.emailSenderProjectRepo == nil {
-				return fmt.Errorf("email sender project repository not configured")
-			}
-			return s.emailSenderProjectRepo.SetSenderProject(ctx, sender, project.ID)
-		},
 	})
+	// Each mailbox assignment independently authorizes delivery on every message.
+	delete(handlers, "switch_project")
 	mergeChannelRuntimeActionHandlers(handlers, buildChannelContextModeActionHandlers(channelContextModeActionHandlerOptions{
 		ChannelDisplayName: "Email",
 		ProjectID:          projectID,
@@ -1606,20 +1487,15 @@ func (s *EmailService) emailActionHandlers(projectID, sender string) map[string]
 	for name, handler := range handlers {
 		handlers[name] = func(ctx context.Context, input json.RawMessage) (string, error) {
 			if s.requiresVerifiedEmailIdentity() {
-				return "", authz.ErrDenied
+				r := s.channelMessageRouter
+				if !origin.EmailVerified || r == nil || r.policy == nil || r.policy(ctx, channel.Action{Origin: origin, Operation: "ingest", Kind: "email", Target: origin.Sender}) != nil {
+					return "", authz.ErrDenied
+				}
 			}
 			return handler(ctx, input)
 		}
 	}
 	return handlers
-}
-
-func (s *EmailService) getConfiguredAddress(ctx context.Context) string {
-	if s.settingsRepo == nil {
-		return ""
-	}
-	v, _ := s.settingsRepo.Get(ctx, EmailSettingAddress)
-	return persistence.NormalizeEmailAddress(v)
 }
 
 func isIgnoredEmailWithNormalizedSelfAddress(msg EmailInboundMessage, selfAddress string) bool {
@@ -1659,18 +1535,22 @@ func BuildEmailPrompt(msg EmailInboundMessage) string {
 }
 
 func (s *EmailService) resolveEmailSessionKey(ctx context.Context, projectID string, msg EmailInboundMessage) (string, error) {
+	prefix := ""
+	if p, ok := ctx.Value(mailboxKey{}).(mailboxPoll); ok {
+		prefix = "mail:" + p.c.ID + ":"
+	}
 	if len(emailReferenceIDs(msg.References)) == 0 && s.emailTaskContextRepo != nil {
 		if inReplyTo := normalizeEmailMessageID(msg.InReplyTo); inReplyTo != "" {
 			sessionKey, err := s.emailTaskContextRepo.ResolveOutboundMessageSessionKey(ctx, projectID, msg.FromAddress, inReplyTo)
 			if err != nil {
 				return "", err
 			}
-			if sessionKey != "" {
+			if prefix == "" && sessionKey != "" && !strings.HasPrefix(sessionKey, "mail:") || strings.HasPrefix(sessionKey, prefix+"email:") {
 				return sessionKey, nil
 			}
 		}
 	}
-	return EmailSessionKey(msg.FromAddress, msg.MessageID, msg.References, msg.InReplyTo, msg.Subject), nil
+	return prefix + EmailSessionKey(msg.FromAddress, msg.MessageID, msg.References, msg.InReplyTo, msg.Subject), nil
 }
 
 func EmailSessionKey(sender, messageID, references, inReplyTo, subject string) string {
@@ -1702,72 +1582,9 @@ func filterEmailChatHistory(history []models.Execution, currentExecID string) []
 	return filtered
 }
 
-func (s *EmailService) IsSendResponsesEnabled(ctx context.Context) bool {
-	cfg, _ := s.loadConfig(ctx)
-	return cfg.SendResponses
-}
-
-func (s *EmailService) SendTaskCompletionToThread(ctx context.Context, to, inboundMessageID, references, subject, taskTitle, output, errMsg string) {
-	cfg, err := s.loadConfig(ctx)
-	if err != nil || !cfg.SendResponses || strings.TrimSpace(to) == "" {
-		return
-	}
-	body := buildEmailCompletionBody(taskTitle, output, errMsg)
-	if err := s.sendReply(ctx, cfg, to, subject, body, inboundMessageID, appendEmailReference(references, inboundMessageID), "", ""); err != nil {
-		applog.Infof("[email] send thread reply failed: %v", err)
-	}
-}
-
-func (s *EmailService) SendChatResponse(ctx context.Context, task models.Task, output, errMsg string) {
-	if !s.channelMessageRouter.LegacyAllowed(ctx, task.ProjectID, "email") {
-		return
-	}
-	if s.emailTaskContextRepo == nil {
-		return
-	}
-	cfg, err := s.loadConfig(ctx)
-	if err != nil || !cfg.SendResponses {
-		return
-	}
-	etc, err := s.emailTaskContextRepo.GetByTaskID(ctx, task.ID)
-	if err != nil || etc == nil {
-		return
-	}
-	body := buildEmailChatBody(output, errMsg)
-	if err := s.sendReply(ctx, cfg, etc.EmailFrom, etc.EmailSubject, body, etc.EmailMessageID, appendEmailReference(etc.EmailReferences, etc.EmailMessageID), task.ProjectID, etc.EmailSessionKey); err != nil {
-		applog.Infof("[email] send chat response failed task=%s: %v", task.ID, err)
-	}
-}
-
-func (s *EmailService) SendTaskCompletionNotification(ctx context.Context, task models.Task, output, errMsg string) {
-	if !s.channelMessageRouter.LegacyAllowed(ctx, task.ProjectID, "email") {
-		return
-	}
-	if task.CreatedVia != models.TaskOriginEmail && task.ID != "" && s.taskRepo != nil {
-		if loaded, err := s.taskRepo.GetByID(ctx, task.ID); err == nil && loaded != nil {
-			task = *loaded
-		}
-	}
-	if task.CreatedVia != models.TaskOriginEmail || task.Category == models.CategoryChat || s.emailTaskContextRepo == nil {
-		return
-	}
-	cfg, err := s.loadConfig(ctx)
-	if err != nil || !cfg.SendResponses {
-		return
-	}
-	etc, err := s.emailTaskContextRepo.GetByTaskID(ctx, task.ID)
-	if err != nil || etc == nil {
-		return
-	}
-	body := buildEmailCompletionBody(task.Title, output, errMsg)
-	if err := s.sendReply(ctx, cfg, etc.EmailFrom, etc.EmailSubject, body, etc.EmailMessageID, appendEmailReference(etc.EmailReferences, etc.EmailMessageID), task.ProjectID, etc.EmailSessionKey); err != nil {
-		applog.Infof("[email] send task notification failed task=%s: %v", task.ID, err)
-	}
-}
-
 func (s *EmailService) sendReply(ctx context.Context, cfg EmailRuntimeConfig, to, subject, body, inReplyTo, references, projectID, sessionKey string) error {
-	if !cfg.Configured() {
-		return fmt.Errorf("email channel is not fully configured")
+	if !cfg.Configured() || containsEmailHeaderControl(subject) {
+		return channel.ErrUnavailable
 	}
 	messageID, err := generateOutboundEmailMessageID(cfg.Address)
 	if err != nil {
@@ -1782,53 +1599,6 @@ func (s *EmailService) sendReply(ctx context.Context, cfg EmailRuntimeConfig, to
 		}
 	}
 	return nil
-}
-
-func (s *EmailService) SendOutboundMessage(ctx context.Context, to, subject, body string) SendMessageResult {
-	if !s.channelMessageRouter.permitsSingletonSend(ctx, "email") {
-		return beforeSendError("channel authorization required")
-	}
-	addr, err := netmail.ParseAddress(strings.TrimSpace(to))
-	if err != nil || addr == nil || strings.TrimSpace(addr.Address) == "" {
-		return SendMessageResult{SafeToRetry: true, Platform: "email", Error: "invalid email recipient"}
-	}
-	to = persistence.NormalizeEmailAddress(addr.Address)
-	if strings.TrimSpace(body) == "" {
-		return SendMessageResult{SafeToRetry: true, Platform: "email", Target: "email:" + to, Error: "message is required"}
-	}
-	cfg, err := s.loadConfig(ctx)
-	if err != nil {
-		return SendMessageResult{SafeToRetry: true, Platform: "email", Target: "email:" + to, Error: err.Error()}
-	}
-	if !cfg.Configured() {
-		return SendMessageResult{SafeToRetry: true, Platform: "email", Target: "email:" + to, Error: "email channel is not fully configured"}
-	}
-	if err := s.sendMail(ctx, cfg, to, defaultOutboundEmailSubject(subject), body, "", "", ""); err != nil {
-		return SendMessageResult{OK: false, Platform: "email", Target: "email:" + to, Error: err.Error()}
-	}
-	return SendMessageResult{OK: true, Platform: "email", Target: "email:" + to}
-}
-
-func buildEmailCompletionBody(taskTitle, output, errMsg string) string {
-	if errMsg != "" {
-		return fmt.Sprintf("Task failed: %s\n\n%s", taskTitle, util.Truncate(errMsg, 1000))
-	}
-	cleaned := llmoutput.CleanChatOutputForDisplay(output)
-	if cleaned == "" {
-		cleaned = "(No output)"
-	}
-	return fmt.Sprintf("Task completed: %s\n\n%s", taskTitle, util.Truncate(cleaned, 8000))
-}
-
-func buildEmailChatBody(output, errMsg string) string {
-	if errMsg != "" {
-		return "Error: " + util.Truncate(errMsg, 1000)
-	}
-	cleaned := llmoutput.CleanChatOutputForDisplay(output)
-	if cleaned == "" {
-		return "(No output)"
-	}
-	return util.Truncate(cleaned, 8000)
 }
 
 func defaultOutboundEmailSubject(subject string) string {
@@ -2014,9 +1784,64 @@ func defaultEmailSendMail(ctx context.Context, cfg EmailRuntimeConfig, to, subje
 	}
 	buf.WriteString("\r\n")
 	buf.WriteString(body)
-	addr := fmt.Sprintf("%s:%d", cfg.SMTPHost, cfg.SMTPPort)
-	auth := smtp.PlainAuth("", cfg.Address, cfg.Password, cfg.SMTPHost)
-	return smtp.SendMail(addr, auth, cfg.Address, []string{to}, buf.Bytes())
+	return sendEmailSMTP(ctx, cfg, to, buf.Bytes(), 15*time.Second, 30*time.Second)
+}
+
+func sendEmailSMTP(ctx context.Context, cfg EmailRuntimeConfig, to string, message []byte, connectTimeout, deliveryTimeout time.Duration) error {
+	// Include the server greeting in the connection budget. Closing the raw
+	// socket also interrupts STARTTLS and pending replies on mailbox shutdown.
+	dialer := net.Dialer{Deadline: time.Now().Add(connectTimeout)}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(cfg.SMTPHost, strconv.Itoa(cfg.SMTPPort)))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if err := conn.SetDeadline(dialer.Deadline); err != nil {
+		return err
+	}
+	client, err := smtp.NewClient(conn, cfg.SMTPHost)
+	if err != nil {
+		return err
+	}
+	if err := conn.SetDeadline(time.Now().Add(deliveryTimeout)); err != nil {
+		return err
+	}
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		if err := client.StartTLS(&tls.Config{ServerName: cfg.SMTPHost}); err != nil {
+			return err
+		}
+	}
+	if ok, _ := client.Extension("AUTH"); !ok {
+		return fmt.Errorf("SMTP server does not support authentication")
+	}
+	if err := client.Auth(smtp.PlainAuth("", cfg.Address, cfg.Password, cfg.SMTPHost)); err != nil {
+		return err
+	}
+	// Credential tests stop before MAIL FROM. They never submit a message.
+	if message == nil && to == "" {
+		return client.Quit()
+	}
+	if err := client.Mail(cfg.Address); err != nil {
+		return err
+	}
+	if err := client.Rcpt(to); err != nil {
+		return err
+	}
+	data, err := client.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := data.Write(message); err != nil {
+		return err
+	}
+	if err := data.Close(); err != nil {
+		return err
+	}
+	// DATA has been accepted. A failed QUIT cannot undo delivery.
+	_ = client.Quit()
+	return nil
 }
 
 func writeFoldedEmailMessageIDHeader(buf *bytes.Buffer, name string, ids []string) {
@@ -2055,5 +1880,5 @@ func redactEmail(email string) string {
 
 // An external sender allowlist does not establish an application identity.
 func (s *EmailService) requiresVerifiedEmailIdentity() bool {
-	return s.workerSvc != nil && s.workerSvc.runOrganizations != nil && !s.workerSvc.runAuthOff
+	return s.channelMessageRouter != nil && !s.channelMessageRouter.authOff || s.workerSvc != nil && s.workerSvc.runOrganizations != nil && !s.workerSvc.runAuthOff
 }

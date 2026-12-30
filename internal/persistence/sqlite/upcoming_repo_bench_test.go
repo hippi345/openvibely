@@ -56,7 +56,6 @@ func benchmarkUpcomingListPendingActiveTasks(b *testing.B, repo *UpcomingRepo, p
 
 func newUpcomingBenchmarkDB(b *testing.B, taskCount, promptSize int) (*sql.DB, string) {
 	b.Helper()
-	b.StopTimer()
 	db := testutil.NewTestDB(b)
 	ctx := context.Background()
 
@@ -64,7 +63,7 @@ func newUpcomingBenchmarkDB(b *testing.B, taskCount, promptSize int) (*sql.DB, s
 	taskRepo := NewTaskRepo(db, nil)
 
 	project := &models.Project{Name: "Benchmark Project", RepoPath: "/tmp/bench"}
-	if err := projectRepo.Create(ctx, project); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), project); err != nil {
 		b.Fatalf("creating benchmark project: %v", err)
 	}
 
@@ -83,6 +82,5 @@ func newUpcomingBenchmarkDB(b *testing.B, taskCount, promptSize int) (*sql.DB, s
 		}
 	}
 
-	b.StartTimer()
 	return db, project.ID
 }

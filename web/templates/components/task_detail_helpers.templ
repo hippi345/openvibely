@@ -235,7 +235,7 @@ templ taskThreadView(task *models.Task, executions []models.Execution, agents []
 					TargetID:               TaskPaneDOMID(ctx, task.ID, "task-thread-messages"),
 					Agents:                 agents,
 					ShowModelSelector:      true,
-					RememberTaskModel: threadProjectID(ctx) == "" && task.SwarmRole == "",
+					RememberTaskModel: threadProjectID(ctx) == "" && task.UsesStandardTaskModel(),
 					ShowChangesSummary:     threadProjectID(ctx) == "",
 					AllowTaskServerMove: threadProjectID(ctx) == "" && task.SwarmRole == "" && task.ParentTaskID == nil,
 					TaskID:                 task.ID,
@@ -255,16 +255,20 @@ templ taskThreadView(task *models.Task, executions []models.Execution, agents []
 			<div id={ "task-thread-runtime-" + task.ID } class="contents" hx-preserve="true"></div>
 		} else {
 			<div id={ "task-thread-runtime-" + task.ID } class="contents">
-			<!-- Shared auto-scroll and transcript rendering/cleaning utilities -->
-			@ChatAutoScrollScript()
-			@ChatStreamingResumeInitScript()
-			@TaskThreadLiveEventsScript(task.ID)
-			@TaskThreadDraftScript()
-            @TaskThreadReconciliationScript()
-            @TaskThreadTranscriptScript()
+				@TaskThreadRuntime()
 			</div>
 		}
 	</div>
+}
+
+templ TaskThreadRuntime() {
+			<!-- Shared auto-scroll and transcript rendering/cleaning utilities -->
+			@ChatAutoScrollScript()
+			@ChatStreamingResumeInitScript()
+			@TaskThreadLiveEventsScript("")
+			@TaskThreadDraftScript()
+            @TaskThreadReconciliationScript()
+            @TaskThreadTranscriptScript()
 }
 
 templ TaskThreadLiveEventsScript(taskID string) {
@@ -329,9 +333,9 @@ templ TaskThreadLiveEventsScript(taskID string) {
   if (project && !new URLSearchParams(params).has('project_id')) params += (params ? '&' : '') + 'project_id=' + encodeURIComponent(project);
   return (base || '/tasks/' + encodeURIComponent(taskID) + '/thread') + (suffix || '') + (params ? '?' + params : '');
  };
-			(function() {
-					var runtime = document.currentScript?.closest('[id^="task-thread-runtime-"]');
-                    var threadView = document.currentScript?.closest(':is(#task-thread-view,[data-task-thread-view])') || document.getElementById('task-thread-view');
+			window.ovBindTaskEvents = function(anchor) {
+					var runtime = anchor?.closest('[id^="task-thread-runtime-"]');
+                    var threadView = anchor?.closest(':is(#task-thread-view,[data-task-thread-view])') || document.getElementById('task-thread-view');
 					var taskId = threadView ? (threadView.getAttribute('data-task-id') || '') : '';
 					if (!taskId) return;
 					var disposed = false;
@@ -980,7 +984,8 @@ templ TaskThreadLiveEventsScript(taskID string) {
                     }
                     document.body.addEventListener('htmx:beforeSwap', cleanupTaskThreadLiveHandlers);
                     document.body.addEventListener('htmx:beforeCleanupElement', cleanupRuntime);
-			})();
+			};
+ if (!document.currentScript?.dataset?.paneShared) window.ovBindTaskEvents(document.currentScript);
 		</script>
 }
 
@@ -1163,6 +1168,11 @@ templ TaskThreadDraftScript() {
   if (!composerEditor.isConnected && drafts[key] !== composerEditor._taskDraftValue) return;
   var previous = composerEditor._taskDraftValue;
   drafts[key] = composerEditor.value;
+  var storageKey = (window.openVibelyWorkspacePrefix || '') + 'openvibely-' + key;
+  try {
+   if (drafts[key]) sessionStorage.setItem(storageKey, drafts[key]);
+   else sessionStorage.removeItem(storageKey);
+  } catch (_) { /* Keep the in-memory draft when storage is unavailable. */ }
   composerEditor._taskDraftValue = composerEditor.value;
   if (!composerEditor.isConnected) {
    document.querySelectorAll(':is(#task-thread-view,[data-task-thread-view]) :is(#task-message-input,[id^="task-message-input--"])').forEach(function(current) {
@@ -1189,7 +1199,16 @@ templ TaskThreadDraftScript() {
     }
     return;
    }
-   if (Object.prototype.hasOwnProperty.call(drafts, key)) { composerEditor.value = drafts[key]; if (window.syncChatComposerHeight) window.syncChatComposerHeight(composerEditor); }
+   if (drafts[key] === undefined) {
+    try {
+     var saved = sessionStorage.getItem((window.openVibelyWorkspacePrefix || '') + 'openvibely-' + key);
+     if (saved !== null) drafts[key] = saved;
+    } catch (_) {}
+   }
+   if (drafts[key] !== undefined) {
+    composerEditor.value = drafts[key];
+    window.syncChatComposerHeight?.(composerEditor);
+   }
    composerEditor._taskDraftValue = composerEditor.value;
    composerEditor._taskDraftSyncBound = true;
    composerEditor.addEventListener('input', _syncTaskThreadDraftFromEditor);
@@ -1361,8 +1380,8 @@ templ TaskThreadReconciliationScript() {
 templ TaskThreadTranscriptScript() {
 
 			<script>
-            (function() {
-                var runtime = document.currentScript.closest('[id^="task-thread-runtime-"]');
+            window.ovBindTaskTranscript = function(anchor) {
+                var runtime = anchor.closest('[id^="task-thread-runtime-"]');
                 if (!runtime) return;
                 if (runtime._transcript) runtime._transcript.dispose();
                 var lifetime = new AbortController();
@@ -1776,6 +1795,7 @@ templ TaskThreadTranscriptScript() {
 							_restoreTaskThreadDraftToEditor();
 						});
 			}
-			})();
+			};
+ if (!document.currentScript.dataset.paneShared) window.ovBindTaskTranscript(document.currentScript);
             </script>
 }

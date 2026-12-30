@@ -19,7 +19,9 @@ import (
 	"github.com/openvibely/openvibely/internal/cardcursor"
 	"github.com/openvibely/openvibely/internal/config"
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/remote"
 	"github.com/openvibely/openvibely/internal/remoteid"
+	"github.com/openvibely/openvibely/internal/service"
 	templateui "github.com/openvibely/openvibely/web/templates"
 	"github.com/openvibely/openvibely/web/templates/layout"
 	"github.com/openvibely/openvibely/web/templates/pages"
@@ -123,6 +125,9 @@ func parseProjectFormValues(value func(string) string, opts projectFormSettingsO
 	settings.PreserveLegacyLocalProject = !opts.LocalRepoPathEnabled && settings.RepoSource == "local" && opts.CurrentProject != nil && opts.CurrentProject.RepoURL == ""
 	if settings.RepoSource == "local" && !opts.LocalRepoPathEnabled && !settings.PreserveLegacyLocalProject {
 		return settings, errors.New("Local repository paths are disabled in this environment")
+	}
+	if settings.RepoSource == "local" {
+		settings.RepoURL = ""
 	}
 	if settings.RepoSource == "github" {
 		if settings.RepoURL == "" {
@@ -341,6 +346,28 @@ func (h *Handler) CreateProject(c echo.Context) error {
 	}
 	applog.Infof("[handler] CreateProject name=%q description=%q repo_source=%q repo_path=%q repo_url=%q default_agent=%v max_workers=%v local_repo_path_enabled=%v", p.Name, p.Description, settings.RepoSource, p.RepoPath, p.RepoURL, p.DefaultAgentConfigID, p.MaxWorkers, localRepoPathEnabled)
 
+	if id := c.FormValue("github_connection_id"); settings.RepoSource == "local" && id != "" {
+		actor := h.projectRuntimePrincipalContext(c.Request().Context())
+		ctx, err := h.personalGitHub.SelectLocalGitHubChannel(actor, "", p.RepoPath, id, "")
+		if err != nil {
+			return h.projectErrorResponse(c, http.StatusBadRequest, err.Error())
+		}
+		c.SetRequest(c.Request().WithContext(ctx))
+	} else if settings.RepoSource == "github" && h.personalGitHub != nil {
+		actor := h.projectRuntimePrincipalContext(c.Request().Context())
+		if id == "" {
+			choices := h.personalGitHub.GitHubChannels(actor, "")
+			id = service.NewProjectGitHubID(choices)
+			if id == "" && len(choices) > 0 {
+				return h.projectErrorResponse(c, http.StatusBadRequest, "Select a GitHub connection that can access this repository")
+			}
+		}
+		ctx, err := h.personalGitHub.SelectGitHubChannel(actor, "", p.RepoURL, id, "")
+		if err != nil {
+			return h.projectErrorResponse(c, http.StatusBadRequest, err.Error())
+		}
+		c.SetRequest(c.Request().WithContext(ctx))
+	}
 	if err := h.projectSvc.Create(c.Request().Context(), p); err != nil {
 		applog.Infof("[handler] CreateProject error: %v", err)
 		if isHTMX(c) {
@@ -420,8 +447,11 @@ func (h *Handler) UpdateProject(c echo.Context) error {
 	applog.Infof("[handler] UpdateProject id=%s", projectID)
 
 	form := projectEditArgs{ProjectID: projectID, AgentID: c.FormValue("default_agent_config_id"), Values: map[string]string{}}
-	for _, key := range []string{"name", "description", "repo_source", "repo_url", "repo_path"} {
+	for _, key := range []string{"name", "description", "repo_source", "repo_url", "repo_path", "github_original_id", "auto_pr_target"} {
 		form.Values[key] = c.FormValue(key)
+	}
+	if _, ok := c.Request().Form["github_connection_id"]; ok {
+		form.Values["github_connection_id"] = c.FormValue("github_connection_id")
 	}
 	if _, ok := c.Request().Form["max_workers"]; ok {
 		form.Values["max_workers"] = c.FormValue("max_workers")
@@ -491,7 +521,7 @@ func (h *Handler) NewProjectDialog(c echo.Context) error {
 	if err != nil {
 		return err
 	}
-	return render(c, http.StatusOK, pages.NewProjectDialog(agents, h.isLocalRepoPathEnabled(), globalMaxWorkers))
+	return render(c, http.StatusOK, pages.NewProjectDialog(agents, h.isLocalRepoPathEnabled(), globalMaxWorkers, h.personalGitHub.GitHubChannels(h.projectRuntimePrincipalContext(c.Request().Context()), "")...))
 }
 
 func (h *Handler) RecoverProjectRepo(c echo.Context) error {
@@ -531,7 +561,11 @@ func (h *Handler) EditProjectDialog(c echo.Context) error {
 	if err != nil {
 		return err
 	}
-	return render(c, http.StatusOK, pages.EditProjectDialog(p, agents, h.isLocalRepoPathEnabled() && !remoteProject, settings.GlobalMaxWorkers, repoPathHealth, settings.CanManage, settings.ComputerEnabled))
+	var channels []service.GitHubChannel
+	for _, c := range settings.GitHub {
+		channels = append(channels, service.GitHubChannel{ID: c.ID, Name: c.Name, Enabled: c.Enabled, Selected: c.Selected, Private: c.Private})
+	}
+	return render(c, http.StatusOK, pages.EditProjectDialog(p, agents, h.isLocalRepoPathEnabled() && !remoteProject, settings.GlobalMaxWorkers, repoPathHealth, settings.CanManage, settings.ComputerEnabled, channels...))
 }
 
 func (h *Handler) DeleteProject(c echo.Context) error {
@@ -546,7 +580,7 @@ func (h *Handler) DeleteProject(c echo.Context) error {
 		return err
 	}
 	if server, ok := remoteid.ServerOf(projectID); ok {
-		h.remoteSessions.serverChanged(principalUserID(ctx), server)
+		h.remoteSessions.serverChanged(remote.SessionOwner(ctx), server)
 	}
 	h.unpinDeletedProject(ctx, projectID, tab)
 
@@ -641,7 +675,7 @@ func (h *Handler) withTaskMachineContext(ctx context.Context) context.Context {
 		saved, _ := h.loadSavedServers(ctx)
 		for _, server := range saved {
 			kind := "server"
-			if conn := h.remoteHub().Get(principalUserID(ctx), server.ID); conn != nil {
+			if conn := h.remoteHub().Get(remote.SessionOwner(ctx), server.ID); conn != nil {
 				kind = conn.MachineType()
 			}
 			machines[server.ID] = layout.TaskMachine{Name: server.Name, Kind: kind, Icon: server.Icon}
@@ -696,11 +730,21 @@ func render(c echo.Context, status int, component templ.Component) error {
 		ctx = layout.WithBuildVersion(ctx, h.buildIdentity.Version)
 		ctx = layout.WithNativeWindow(ctx, h.desktopMode && c.Request().Header.Get("X-OpenVibely-Native-Window") == "1")
 		if !isHTMX(c) {
+			ctx = context.WithValue(ctx, layout.TaskPaneTemplateKey{}, pages.TaskPaneTemplate())
 			prefs := h.uiPreferences(ctx)
+			// Login can return to any page. Reconcile saved tabs on full authenticated
+			// loads, including direct links, without changing the destination URL.
+			resume := (c.Path() == "/tasks" || c.Path() == "/organization") && c.QueryParam("resume") == "organization"
+			if resume || (h.organizationSvc != nil && h.authEnabled()) {
+				prefs.WorkspaceAvailability = h.workspaceAvailability(ctx, servers)
+			}
 			ctx = layout.WithUIPreferences(ctx, prefs)
 			ctx = layout.WithRemoteServers(ctx, servers)
 			ctx = layout.WithSharedProjects(ctx, h.repoGroups(ctx, servers))
 		}
+	}
+	if status == http.StatusOK && c.Path() == "/tasks/:taskId" && c.Request().Method == http.MethodGet && c.Request().Header.Get("X-Task-Pane") == "1" && c.Request().Header.Get(paneBlocksHeader) != "" {
+		return renderPaneBlocks(c, ctx, component)
 	}
 	c.Response().Header().Set("Content-Type", "text/html; charset=utf-8")
 	c.Response().WriteHeader(status)

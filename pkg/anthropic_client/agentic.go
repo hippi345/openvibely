@@ -155,6 +155,8 @@ type AgenticOptions struct {
 	OnToolResult func(name string, output string, isError bool) // called when a tool completes
 	// OnToolBoundarySteering is called after local tool results are appended and before the next model request.
 	OnToolBoundarySteering func(ctx context.Context) (string, error)
+	Mailbox                llmcontracts.MailboxInput
+	OnResponseBoundary     func()
 	// RecoveryMessages replaces history and prompt after service-side compaction.
 	RecoveryMessages []Message
 	OnReplay         func([]Message)
@@ -601,6 +603,7 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 			return nil, err
 		}
 	}
+	historyCount := len(messages)
 	replayPrompt := Message{Role: "user", Content: prompt}
 	// If attachments are present, preserve the same multimodal prompt for replay.
 	if len(opts.Attachments) > 0 {
@@ -662,8 +665,30 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 		for _, msg := range opts.RecoveryMessages {
 			messages = appendHistoryMessage(messages, msg)
 		}
+		historyCount = len(messages)
 	}
 
+	appendMail := func(batch []llmcontracts.AgentMessage) {
+		for _, m := range batch {
+			messages = append(messages, agenticMessage{Role: "user", Content: m.Text})
+			exchange.Append(Message{Role: "user", Content: m.Text})
+		}
+	}
+	appendMail(llmcontracts.UnreplayedMail(messages[:historyCount], opts.Mailbox.Initial, func(m agenticMessage) string {
+		if m.Role != "user" {
+			return ""
+		}
+		switch c := m.Content.(type) {
+		case string:
+			return c
+		case json.RawMessage:
+			var blocks []struct{ Type, Text string }
+			if json.Unmarshal(c, &blocks) == nil && len(blocks) == 1 && blocks[0].Type == "text" {
+				return blocks[0].Text
+			}
+		}
+		return ""
+	}))
 	messages = repairInterruptedToolCalls(messages)
 
 	var allText strings.Builder
@@ -811,6 +836,19 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 		// and must continue with another request using the same conversation.
 		if resp.stopReason != "tool_use" && resp.stopReason != "pause_turn" {
 			allText.WriteString(turnText)
+			if resp.stopReason == "end_turn" {
+				more, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail)
+				if err != nil {
+					return result, err
+				}
+				if more {
+					allText.Reset()
+					if opts.OnResponseBoundary != nil {
+						opts.OnResponseBoundary()
+					}
+					continue
+				}
+			}
 			// If max_tokens was hit, log a warning — the response may be truncated
 			if resp.stopReason == "max_tokens" {
 				applog.Infof("[anthropicclient] turn %d hit max_tokens limit, response may be truncated", turn+1)
@@ -924,6 +962,9 @@ func (c *Client) SendAgentic(ctx context.Context, prompt string, opts *AgenticOp
 			Role:    "user",
 			Content: userBlocks,
 		})
+		if _, err := opts.Mailbox.Continue(ctx, turn, opts.MaxTurns, appendMail); err != nil {
+			return result, err
+		}
 		allText.WriteString(turnText)
 	}
 

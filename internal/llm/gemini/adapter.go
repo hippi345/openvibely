@@ -208,6 +208,7 @@ func (a *Adapter) callStreaming(ctx context.Context, req llmcontracts.AgentReque
 
 	sw := llmstream.NewStructuredWriterWithPublisher(req.ExecID, "", a.execRepo, ctx, 500*time.Millisecond, a.streamHub)
 	defer sw.Stop()
+	opts.OnResponseBoundary = sw.ResponseBoundary
 	opts.OnText = streamText(sw)
 	opts.OnToolUse = streamToolUse(sw)
 	opts.OnToolResult = streamToolResult(sw)
@@ -244,6 +245,7 @@ func (a *Adapter) baseOptions(ctx context.Context, req llmcontracts.AgentRequest
 		ExtraTools:             runtimeTools(ctx),
 		ToolExecutor:           toolExecutor(ctx, workDir),
 		OnReplayChanged:        a.replayChangesSaver(ctx, req.ExecID),
+		Mailbox:                llmcontracts.MailboxFromContext(ctx),
 		OnToolBoundarySteering: llmcontracts.SteeringCallbackFromContext(ctx),
 	}
 	if meta := req.Agent.DiscoveryMetadata(); meta != nil && req.Agent.AuthMethod == models.AuthMethodOAuth {

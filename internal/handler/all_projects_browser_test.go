@@ -36,13 +36,13 @@ func TestAllProjectsNavigationInChrome(t *testing.T) {
 	scopedAgent := createRichTaskUIAgent(t, stores.Agents, "Destination project agent")
 	scopedAgent.Scope = models.AgentScopeProject
 	scopedAgent.ProjectID = project.ID
-	require.NoError(t, stores.Agents.Update(t.Context(), scopedAgent))
+	require.NoError(t, stores.Agents.Update(testOrgContext(t), scopedAgent))
 	createRichTaskUIAgent(t, stores.Agents, "Shared draft agent")
 
 	task := models.Task{ProjectID: project.ID, Title: "Cross project browser task", Category: models.CategoryBacklog, Status: models.StatusPending, Priority: 2}
-	require.NoError(t, stores.Tasks.Create(t.Context(), &task))
+	require.NoError(t, stores.Tasks.Create(testOrgContext(t), &task))
 	other := models.Task{ProjectID: "default", Title: "Other project task", Category: models.CategoryBacklog, Status: models.StatusPending, Priority: 2}
-	require.NoError(t, stores.Tasks.Create(t.Context(), &other))
+	require.NoError(t, stores.Tasks.Create(testOrgContext(t), &other))
 	registry := service.NewAutomationAdapterRegistry()
 	drafts := service.NewAutomationDraftService(stores.Automations, registry)
 	validator := service.NewAutomationSaveValidator(registry, drafts)
@@ -52,7 +52,7 @@ func TestAllProjectsNavigationInChrome(t *testing.T) {
 	require.NoError(t, err)
 	seed.Name = "Browser automation"
 	seed.Nodes = []models.AutomationDraftNode{{Key: "task", Name: "Task", Type: models.AutomationNodeAgentTask, Role: "task", Config: map[string]any{"prompt": "Review changes", "category": "backlog", "priority": 2}}}
-	_, err = compiler.Save(t.Context(), service.AutomationSaveRequest{ProjectID: project.ID, Source: "manual", CreatedVia: "web", Candidate: seed})
+	_, err = compiler.Save(testOrgContext(t), service.AutomationSaveRequest{ProjectID: project.ID, Source: "manual", CreatedVia: "web", Candidate: seed})
 	require.NoError(t, err)
 
 	runner := `<script>
@@ -123,6 +123,22 @@ func TestAllProjectsNavigationInChrome(t *testing.T) {
   const header=row.previousElementSibling;
   assert(header?.matches('.inspector-section-header') && header.querySelector(':scope > h3')?.textContent==='Task','project must follow Task heading');
  }
+ // Exercise the live inspector on desktop and its HTTP fallback on mobile.
+ const live=window.openVibelyLive;
+ const snapshot=live.paneSnapshot;
+ const fallback=window.innerWidth<600;
+ let detailsTransport='';
+ live.paneSnapshot=async function(ref,mode,options,signal){
+  if(mode!=='inspector'||options.panel!=='details')return snapshot.call(this,ref,mode,options,signal);
+  if(fallback){detailsTransport='http';return null;}
+  const reply=await snapshot.call(this,ref,mode,options,signal);
+  if(reply?.html)detailsTransport='ws';
+  return reply;
+ };
+ window.taskWorkspaceFor(taskPane()).openPanel('details');
+ await wait(()=>taskPane().querySelector('[data-workspace-role=task-detail-metrics]'));
+ live.paneSnapshot=snapshot;
+ assert(detailsTransport===(fallback?'http':'ws'),'unexpected Details transport');
  const owner=taskPane().querySelector('[data-workspace-role=task-detail-metrics] [data-task-project]');
  assert(owner && owner.textContent.includes('` + project.Name + `'),'task owner missing from Details');
  assertProjectRow(owner);
@@ -314,13 +330,13 @@ func TestAllProjectsNavigationInChrome(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/browser-rename" {
-			current, err := stores.Tasks.GetByID(r.Context(), task.ID)
+			current, err := stores.Tasks.GetByID(bootstrapRequest(r).Context(), task.ID)
 			if err != nil || current == nil {
 				http.Error(w, "task lookup failed", http.StatusInternalServerError)
 				return
 			}
 			current.Title += " renamed"
-			if err := stores.Tasks.Update(r.Context(), current); err != nil {
+			if err := stores.Tasks.Update(bootstrapRequest(r).Context(), current); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -385,14 +401,14 @@ func TestAllProjectsDesktopRestoresSavedLocationInChrome(t *testing.T) {
 	h.insightsSvc = service.NewInsightsService(stores.Insights, stores.Tasks, stores.Projects, stores.LLMConfigs)
 	h.SetDesktopMode(true)
 	h.usageAnalyticsSvc = service.NewUsageAnalyticsService(stores.Usage, stores.LLMConfigs)
-	require.NoError(t, h.settingsRepo.Set(t.Context(), uiPreferenceSelectedProjectIDKey, models.AllProjectsID))
-	require.NoError(t, h.settingsRepo.Set(t.Context(), "ui.project_locations", `{"__all_projects__":"/analytics?project_id=__all_projects__&range=7d#usage"}`))
+	require.NoError(t, h.settingsRepo.Set(preferenceOwnerContext(t), uiPreferenceSelectedProjectIDKey, models.AllProjectsID))
+	require.NoError(t, h.settingsRepo.Set(preferenceOwnerContext(t), "ui.project_locations", `{"__all_projects__":"/analytics?project_id=__all_projects__&range=7d#usage"}`))
 	runner := `<script>
  (async()=>{try{
  const deadline=Date.now()+12000;
  // Analytics restores URL filters after Chart.js loads; the active view button marks that.
  while(!document.querySelector('#analytics-data') || !document.querySelector('[data-analytics-view].btn-primary') || document.querySelector('.htmx-request,.htmx-settling')){if(Date.now()>deadline)throw Error('restore timeout: '+location.href);await new Promise(r=>setTimeout(r,30));}
- if(location.pathname+location.search+location.hash!=='/analytics?project_id=__all_projects__&range=7d#usage')throw Error('wrong location '+location.href);
+ if(location.pathname+location.search+location.hash!=='/analytics?project_id=__all_projects__&range=7d&ov_org=default#usage')throw Error('wrong location '+location.href);
  if(document.getElementById('project-selector').value!=='__all_projects__')throw Error('wrong project');
  if(document.getElementById('dateRange').value!=='7')throw Error('lost range');
  await fetch('/browser-result',{method:'POST',body:'pass'});

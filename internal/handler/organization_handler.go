@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/a-h/templ"
 	"github.com/openvibely/openvibely/web/templates/pages"
@@ -55,7 +56,35 @@ func requireOrgSameOrigin(c echo.Context) error {
 	}
 	return nil
 }
+
+// Root visits use the last selection. For links and subresources that the
+// browser follows itself, inherit only a same-origin document's workspace.
+func tabOrganization(c echo.Context) (string, error) {
+	r := c.Request()
+	if r.Header.Get("Authorization") != "" {
+		return "", nil
+	}
+	id := r.Header.Get("X-OV-Tab-Org")
+	if values, ok := r.URL.Query()["ov_org"]; ok {
+		if len(values) != 1 || values[0] == "" || (id != "" && id != values[0]) {
+			return "", echo.NewHTTPError(http.StatusBadRequest, "Invalid organization selection")
+		}
+		return values[0], nil
+	}
+	if id == "" && r.URL.Path != "/" && r.URL.Path != "/invite" && r.URL.Path != "/login" && !strings.HasPrefix(r.URL.Path, "/auth/sso/") {
+		if ref, err := url.Parse(r.Referer()); err == nil && ref.Scheme == c.Scheme() && strings.EqualFold(ref.Host, r.Host) {
+			id = ref.Query().Get("ov_org")
+		}
+	}
+	return id, nil
+}
+
 func (h *Handler) organizationAuth(c echo.Context, next echo.HandlerFunc) error {
+	// The inbound handler verifies the endpoint secret and restores its saved
+	// actor. A browser cookie or auth-off owner must not select the tenant.
+	if c.Request().Method == http.MethodPost && c.Path() == "/webhooks/inbound/:pathToken" {
+		return next(c)
+	}
 	path := c.Request().URL.Path
 	if c.Request().Method == http.MethodPost && (path == "/login" || path == "/invite" || strings.HasPrefix(path, "/organization")) {
 		c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 16<<10)
@@ -64,7 +93,10 @@ func (h *Handler) organizationAuth(c echo.Context, next echo.HandlerFunc) error 
 	var session sessionRecognition
 	if !h.authEnabled() {
 		var err error
-		principal, err = h.organizationSvc.Store.UserByID(c.Request().Context(), models.BootstrapUserID)
+		principal, err = h.localWorkspace(c.Request())
+		if principal != nil && principal.SessionExpiresAt != 0 {
+			c.Set("workspace_session", true)
+		}
 		if err != nil {
 			return err
 		}
@@ -81,8 +113,38 @@ func (h *Handler) organizationAuth(c echo.Context, next echo.HandlerFunc) error 
 		}
 	}
 	if principal != nil && !principal.Disabled && principal.Role != "" {
+		org, err := tabOrganization(c)
+		if err != nil {
+			return err
+		}
+		if org != "" {
+			ctx := persistence.WithTabOrganization(c.Request().Context(), org)
+			if principal.OrgID != org {
+				// Look up the actual role, never carry one across workspaces.
+				lookup := models.WithPrincipal(ctx, models.Principal{UserID: principal.UserID, OrgID: org})
+				member, err := h.organizationSvc.Store.UserByID(lookup, principal.UserID)
+				if err != nil {
+					return err
+				}
+				if member == nil || member.Disabled || member.Role == "" {
+					// Let a stale tab navigate to the session's valid membership.
+					// Never replay the denied request in another organization.
+					if path == "/auth/me" {
+						c.Response().Header().Set("Cache-Control", "no-store")
+						c.Response().Header().Set("X-OV-Fallback-Org", principal.OrgID)
+					}
+					return echo.NewHTTPError(http.StatusForbidden, "Organization unavailable")
+				}
+				member.SessionExpiresAt = principal.SessionExpiresAt
+				principal = member
+			}
+			c.SetRequest(c.Request().WithContext(ctx))
+		}
 		if h.hostedServer() {
 			principal.IsServerAdmin = false
+		}
+		if expected := c.Request().Header.Get("X-Workspace-Org-ID"); expected != "" && expected != principal.OrgID {
+			return echo.NewHTTPError(http.StatusConflict, "Organization changed. Refresh the workspace.")
 		}
 		ctx := models.WithPrincipal(c.Request().Context(), principal.Principal)
 		// A WebSocket listener is a viewer. Mark its individual actions at dispatch.
@@ -91,6 +153,9 @@ func (h *Handler) organizationAuth(c echo.Context, next echo.HandlerFunc) error 
 			ctx = models.WithUserAction(ctx)
 		}
 		c.SetRequest(c.Request().WithContext(ctx))
+		if path == "/tasks" && c.Request().Method == http.MethodGet && c.QueryParam("resume") == "organization" && c.QueryParam("project_id") == "" {
+			h.resumeOrganization(c)
+		}
 		if session.localToken != "" {
 			h.renewLocalSession(c, session.localToken, principal)
 		}
@@ -170,7 +235,7 @@ func (h *Handler) organizationMe(c echo.Context) error {
 	p, ok := models.PrincipalFromContext(c.Request().Context())
 	if !ok {
 		if !h.authEnabled() {
-			u, err := h.organizationSvc.Store.UserByID(c.Request().Context(), models.BootstrapUserID)
+			u, err := h.localWorkspace(c.Request())
 			if err != nil {
 				return err
 			}
@@ -234,6 +299,7 @@ type organizationPageData struct {
 	Org         *models.Organization
 	Principal   models.Principal
 	Members     []models.OrgUser
+	Photos      map[string]string
 	Invitations []models.OrgInvitation
 	Admin       bool
 	Local       bool
@@ -295,7 +361,8 @@ var organizationTemplate = template.Must(template.New("organization").Parse(`{{i
 </script>{{end}}
 </div></section></main></body></html>{{else}}
 <div id="organization-container" class="focused-settings" data-owner="{{eq .Principal.Role "owner"}}" hx-history="false">
-<h1>Manage organization</h1>
+<div class="org-header"><h1>Manage organization</h1>
+<select id="org-picker" aria-label="Switch organization" class="select select-bordered" hidden></select></div>
 <div id="organization-error" role="alert" tabindex="-1" class="text-error hidden"></div>
 <h2>General</h2>
 <form id="organization-settings" method="post" action="/organization" hx-post="/organization" hx-target="#main-content" class="setting-row">
@@ -303,7 +370,7 @@ var organizationTemplate = template.Must(template.New("organization").Parse(`{{i
 {{if .Admin}}
 <input type="hidden" name="org_id" value="{{.Org.ID}}">
 <input type="hidden" name="original_name" value="{{.Org.Name}}">
-<input class="input input-bordered" id="org-name" name="name" value="{{.Org.Name}}" maxlength="100" required>
+<input class="input input-bordered" id="org-name" name="name" value="{{.Org.Name}}" required>
 {{else}}<span id="org-name">{{.Org.Name}}</span>{{end}}
 </form>
 {{if .AuthOff}}<p class="text-warning">Authentication is off. Anyone who can reach this app acts as the owner. Enable authentication before inviting people.</p>{{end}}
@@ -311,7 +378,9 @@ var organizationTemplate = template.Must(template.New("organization").Parse(`{{i
 <p class="muted">Owners and admins can access every project. Members need a role on each project they use.</p>
 <div id="org-members">{{range .Members}}
 <div class="setting-row" data-user="{{.UserID}}">
-<div>{{.Username}}{{if eq .UserID $.Principal.UserID}} <span class="muted">(you)</span>{{end}}</div>
+<div class="org-identity"><span class="account-avatar" aria-hidden="true" data-photo="{{index $.Photos .UserID}}" data-username="{{.Username}}" data-display="{{.DisplayName}}"></span>
+<div>{{or .DisplayName .Username}}{{if eq .UserID $.Principal.UserID}} <span class="muted">(you)</span>{{end}}
+{{if and .DisplayName (ne .DisplayName .Username)}}<div class="muted">{{.Username}}</div>{{end}}</div></div>
 {{if and $.Admin $.Local (or (eq $.Principal.Role "owner") (eq .Role "member"))}}
 <form method="post" action="/organization/members/{{.UserID}}" hx-post="/organization/members/{{.UserID}}" hx-target="this" hx-disabled-elt="find button" class="org-actions" data-remove>
 <select class="select select-bordered select-sm" aria-label="New role for {{.Username}}" data-member="{{.UserID}}" data-active="{{not .Disabled}}" data-original="{{.Role}}" {{if or (eq .UserID $.LastOwnerID) (ne $.Principal.Role "owner")}}disabled{{end}}>
@@ -396,7 +465,11 @@ func (h *Handler) organizationData(c echo.Context) (organizationPageData, error)
 	if err != nil {
 		return organizationPageData{}, orgActionError(err)
 	}
-	data := organizationPageData{Org: org, Principal: p, Members: members, Admin: p.IsOrgAdmin(), Local: h.authMode == auth.AuthModeLocal, AuthOff: !h.authEnabled()}
+	photos, err := h.organizationSvc.Store.MemberPhotos(c.Request().Context())
+	if err != nil {
+		return organizationPageData{}, orgActionError(err)
+	}
+	data := organizationPageData{Org: org, Principal: p, Members: members, Photos: photos, Admin: p.IsOrgAdmin(), Local: h.authMode == auth.AuthModeLocal, AuthOff: !h.authEnabled()}
 	owners := 0
 	for _, member := range members {
 		if member.Role == "owner" && !member.Disabled {
@@ -431,14 +504,22 @@ func redirectToOrganization(c echo.Context) error {
 	return c.Redirect(http.StatusSeeOther, "/organization")
 }
 
+func organizationName(c echo.Context) (string, error) {
+	name := strings.TrimSpace(c.FormValue("name"))
+	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > 100 {
+		return "", echo.NewHTTPError(http.StatusBadRequest, "Organization name must be 1–100 characters.")
+	}
+	return name, nil
+}
+
 func (h *Handler) RenameOrganization(c echo.Context) error {
 	p, err := h.requireOrgAdmin(c)
 	if err != nil {
 		return err
 	}
-	name := strings.TrimSpace(c.FormValue("name"))
-	if name == "" || len(name) > 100 {
-		return echo.NewHTTPError(http.StatusBadRequest, "organization name must be 1–100 bytes")
+	name, err := organizationName(c)
+	if err != nil {
+		return err
 	}
 	if orgID := c.FormValue("org_id"); orgID != "" {
 		var roles map[string]persistence.OrgRoleEdit
@@ -541,7 +622,10 @@ func (h *Handler) OrgInvitePage(c echo.Context) error {
 	if h.organizationSvc == nil || h.authMode != auth.AuthModeLocal {
 		return echo.NewHTTPError(http.StatusForbidden, "local authentication is required to join")
 	}
-	org, err := h.organizationSvc.Store.Organization(c.Request().Context())
+	org, err := h.organizationSvc.InvitationOrganization(c.Request().Context(), c.QueryParam("token"))
+	if errors.Is(err, persistence.ErrInvitationInvalid) {
+		return h.invitationError(c, http.StatusBadRequest, err.Error())
+	}
 	if err != nil {
 		return err
 	}
@@ -549,8 +633,10 @@ func (h *Handler) OrgInvitePage(c echo.Context) error {
 	return h.renderOrganization(c, organizationPageData{Org: org, Principal: p, SignedIn: ok, Joining: true, Token: c.QueryParam("token")})
 }
 func (h *Handler) invitationError(c echo.Context, status int, message string) error {
-	org, err := h.organizationSvc.Store.Organization(c.Request().Context())
-	if err != nil {
+	org, err := h.organizationSvc.InvitationOrganization(c.Request().Context(), c.FormValue("token"))
+	if errors.Is(err, persistence.ErrInvitationInvalid) {
+		org = &models.Organization{Name: "organization"}
+	} else if err != nil {
 		return err
 	}
 	p, signedIn := models.PrincipalFromContext(c.Request().Context())
@@ -598,11 +684,15 @@ func (h *Handler) AcceptOrgInvitation(c echo.Context) error {
 		}
 		return err
 	}
+	landing := "/organization?resume=organization"
+	if persistence.TabOrganization(c.Request().Context()) != "" {
+		landing += "&ov_org=" + url.QueryEscape(user.OrgID)
+	}
 	if sessionToken != "" {
 		// A signed-in member already has a session. Do not replace a revoked one.
-		return c.Redirect(http.StatusSeeOther, "/organization")
+		return c.Redirect(http.StatusSeeOther, landing)
 	}
-	token, err := h.organizationSvc.NewPasswordSession(c.Request().Context(), user.UserID, user.PasswordHash, h.authCfg.SessionTTL)
+	token, err := h.organizationSvc.NewPasswordSession(models.WithPrincipal(c.Request().Context(), user.Principal), user.UserID, user.PasswordHash, h.authCfg.SessionTTL)
 	if errors.Is(err, service.ErrOrgLogin) {
 		return c.Redirect(http.StatusSeeOther, "/login")
 	}
@@ -615,5 +705,5 @@ func (h *Handler) AcceptOrgInvitation(c echo.Context) error {
 		}
 	}
 	c.SetCookie(h.authCfg.SessionCookie(token, c.Scheme() == "https"))
-	return c.Redirect(http.StatusSeeOther, "/organization")
+	return c.Redirect(http.StatusSeeOther, landing)
 }

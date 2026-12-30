@@ -1707,7 +1707,7 @@ templ chatScript(name string) {
 // ChatInputForm renders a shared chat input form with attachment support.
 templ ChatInputForm(config ChatInputFormConfig) {
 	@templateui.MenuStyles()
-	@templ.Raw("<style>" + conversationModelPickerCSS + "</style>")
+	@templ.Raw("<style>" + conversationModelPickerCSS + pickerLoadingCSS + "</style>")
 	if templateui.ChatScriptMode(ctx) == 0 {
 		@chatScript("task-mentions.js")
 	}
@@ -1823,7 +1823,7 @@ templ ChatInputForm(config ChatInputFormConfig) {
                     if config.ProjectDestinations != nil || config.AllowTaskServerMove {
                         {{ serverLabel, hideServerPicker := composerServerPicker(ctx, config) }}
                         <div id={ config.FormID + "-server-picker-" + config.TaskID } data-task-server-picker?={ config.AllowTaskServerMove } class="relative inline-flex min-w-0" hidden?={ hideServerPicker }>
-                            <button type="button" data-composer-server class="chat-custom-select-btn btn btn-ghost btn-xs h-7 min-h-0 text-xs font-normal opacity-50 hover:opacity-100 rounded-lg flex items-center gap-1 px-2" data-placeholder={ serverLabel } aria-label="Select a server" aria-haspopup="listbox" aria-expanded="false"><span class="chat-custom-select-label truncate flex-1 min-w-0 pointer-events-none">{ serverLabel }</span><svg class="flex-shrink-0 pointer-events-none" xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg></button>
+                            <button type="button" data-composer-server data-picker-skeleton?={ serverLabel == "" } class="chat-custom-select-btn btn btn-ghost btn-xs h-7 min-h-0 text-xs font-normal opacity-50 hover:opacity-100 rounded-lg flex items-center gap-1 px-2" data-placeholder={ serverLabel } aria-label="Select a server" aria-haspopup="listbox" aria-expanded="false"><span class="chat-custom-select-label truncate flex-1 min-w-0 pointer-events-none">{ serverLabel }</span><svg class="flex-shrink-0 pointer-events-none" xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg></button>
                             <ul class="chat-custom-select-options" style="display:none" aria-hidden="true">
                                 for _, group := range composerServers(ctx, config) {
                                     <li data-value={ group.ID }>{ group.Name }
@@ -1845,6 +1845,7 @@ templ ChatInputForm(config ChatInputFormConfig) {
 								id={ config.FormID + "-project-select" }
 								class="chat-project-select chat-custom-select-btn btn btn-ghost btn-xs h-7 min-h-0 text-xs font-normal opacity-50 hover:opacity-100 w-auto min-w-0 max-w-[8rem] sm:max-w-[200px] rounded-lg flex items-center gap-1 px-2"
 								data-project-input={ config.ProjectInputID }
+                                data-preferred-server={ preferredTaskServer(ctx).ID }
                                 data-default-destination={ composerDefaultDestination(ctx, config.ProjectChoices, config.ProjectServerOnly) }
                                 data-destination-scope={ config.DestinationScope }
                                 data-local-enabled={ fmt.Sprint(templateui.LocalComposerEnabled(ctx)) }
@@ -1886,8 +1887,8 @@ templ ChatInputForm(config ChatInputFormConfig) {
           data-saved-agent={ saved.AgentID } data-saved-effort={ saved.Effort } data-saved-tier={ saved.Tier }
          }
         }
-        if config.TaskModelUnknown {
-         disabled aria-busy="true" data-model-skeleton="true" aria-label="Loading models"
+        if config.TaskModelUnknown || (config.AllowTaskServerMove && preferredTaskServer(ctx).ID != "") {
+         disabled aria-busy="true" data-picker-skeleton="true" aria-label="Loading models"
         }
 								data-current-value={ selectedAgentOrAuto(config.SelectedAgentID) }
 								aria-haspopup="listbox"
@@ -2278,11 +2279,10 @@ func composerServerPicker(ctx context.Context, config ChatInputFormConfig) (stri
  if !config.AllowTaskServerMove {
   return "Select a server", len(composerServers(ctx, config)) == 1
  }
+ if pref := preferredTaskServer(ctx); pref.ID != "" { return pref.Name, false }
  // Local tasks only need the picker once another destination is known.
  if composerDestinationServer(config.ProjectID) == "local" { return "Local", true }
- name := templateui.ProjectServerName(ctx, config.ProjectID)
- if name == "" { name = "Remote server" }
- return name, false
+ return templateui.ProjectServerName(ctx, config.ProjectID), false
 }
 
 func composerServers(ctx context.Context, config ChatInputFormConfig) []models.Project {
@@ -2336,7 +2336,11 @@ templ taskMentionText(text string) {
         } else if part.ID == "" {
             { part.Text }
         } else {
-            <button type="button" data-task-mention={ part.ID } if part.Project != "" { data-origin-project={ part.Project } }>{ part.Text }</button>
+            <button type="button" title={ part.Text } data-task-mention={ part.ID } if part.Project != "" { data-origin-project={ part.Project } }>{ part.Text }</button>
         }
     }
+}
+
+templ PickerLoadingStyles() {
+	@templ.Raw("<style>" + pickerLoadingCSS + "</style>")
 }

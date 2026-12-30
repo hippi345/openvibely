@@ -128,7 +128,7 @@ func (r *ChannelMessageRouter) routeSend(ctx context.Context, project string, re
 			return beforeSendError(problem)
 		}
 		var result channel.Result
-		if r.scheduledRun && t.Platform == "x" && a.Kind == "account" && a.Target == "me" && persistence.ChannelPublication(ctx) == nil && persistence.IssueDispatch(ctx) == nil {
+		if r.scheduledRun && (channel.IsBot(t.Platform) || t.Platform == "x" && a.Kind == "account" && a.Target == "me") && persistence.ChannelPublication(ctx) == nil && persistence.IssueDispatch(ctx) == nil {
 			// Claim the initial attempt too. Only a confirmed unsent post may retry.
 			deliveryID := persistence.NewID()
 			if err := r.connections.Queue(ctx, deliveryID, a, time.Now()); err != nil {
@@ -160,6 +160,12 @@ func (r *ChannelMessageRouter) routeSend(ctx context.Context, project string, re
 		}
 		return SendMessageResult{OK: true, MessageID: result.MessageID}
 	}
+	if channel.IsBot(t.Platform) && r.ManagedBots() {
+		return fail
+	}
+	if t.Platform == "email" {
+		return beforeSendError("Select an assigned Email mailbox")
+	}
 	if r.policy != nil && r.policy(ctx, a) != nil {
 		return fail
 	}
@@ -184,6 +190,9 @@ func (r *ChannelMessageRouter) sendBound(ctx context.Context, a channel.Action, 
 		return channel.Result{Blocked: true}
 	}
 	ctx = withChannelActor(ctx, o.Principal)
+	if o.Provider == "github" && r.native != nil && persistence.ChannelReview(ctx) != "" {
+		return r.native.reviewGitHub(ctx, a)
+	}
 	var checkErr error
 	result := r.manager.Send(ctx, a, func(ctx context.Context, a channel.Action) error {
 		// Manager invokes this after all waits. Check ownership last, since
@@ -240,11 +249,39 @@ func (r *ChannelMessageRouter) ReloadConnections(ctx context.Context) error {
 	if r.manager == nil || r.connections == nil {
 		return channel.ErrUnavailable
 	}
-	all, err := r.connections.Desired(ctx)
+	// Reload stops every omitted listener. Read the full local inventory without
+	// inheriting the caller's visibility filters, but honor request cancellation.
+	inventory, cancel := context.WithCancel(persistence.WithServerMaintenance(context.Background()))
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	all, err := r.connections.Desired(inventory)
 	if err != nil {
 		return err
 	}
-	return r.manager.Reload(all)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	listeners := all[:0]
+	for _, c := range all {
+		if c.Provider == "webhook" || c.Provider == "github" && strings.HasPrefix(c.CredentialRef, "native:") {
+			continue
+		}
+		if c.Provider == "email" && c.CredentialRef == "channel_mailboxes" || c.CredentialRef == "channel_bots" {
+			if !c.Enabled || r.native == nil {
+				continue
+			}
+			assigned, err := r.native.db.MailboxAssigned(inventory, c)
+			if err != nil {
+				return err
+			}
+			if !assigned {
+				continue
+			}
+		}
+		listeners = append(listeners, c)
+	}
+	return r.manager.Reload(listeners)
 }
 
 // Receive is called after adapter authenticity checks. Verify must apply the
@@ -253,22 +290,55 @@ func (r *ChannelMessageRouter) Receive(ctx context.Context, e channel.Event, ver
 	if r.connections == nil || r.manager == nil || verify == nil || r.policy == nil || work == nil {
 		return false, authz.ErrDenied
 	}
-	o, err := r.connections.Inbound(ctx, e.Origin.ConnectionID, e.Origin.Conversation, e.Route)
-	if err != nil || o.Account != e.Origin.Account || o.Scope != e.Origin.Scope || o.Provider != e.Origin.Provider || e.Origin.Sender == "" || !channel.Supports(o.Provider, "ingest", e.TargetKind) {
+	origins, err := r.connections.InboundAssignments(persistence.WithServerMaintenance(ctx), e.Origin.ConnectionID, e.Origin.Conversation)
+	if err != nil {
+		return false, err
+	}
+	var accepted, eligible bool
+	var failures []error
+	for _, o := range origins {
+		if o.Account != e.Origin.Account || o.Scope != e.Origin.Scope || o.Provider != e.Origin.Provider || e.Origin.Sender == "" || !channel.Supports(o.Provider, "ingest", e.TargetKind) {
+			return false, authz.ErrDenied
+		}
+		ok, err := r.receiveProject(ctx, e, o, verify, work)
+		if errors.Is(err, authz.ErrDenied) || errors.Is(err, persistence.ErrProjectDenied) {
+			continue
+		}
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		eligible = true
+		accepted = accepted || ok
+	}
+	if !eligible && len(failures) == 0 {
 		return false, authz.ErrDenied
 	}
+	return accepted, errors.Join(failures...)
+}
+
+func (r *ChannelMessageRouter) receiveProject(ctx context.Context, e channel.Event, o channel.Origin, verify func(context.Context, channel.Origin) (models.Principal, error), work func(context.Context, persistence.Tx, channel.Origin) (string, error)) (bool, error) {
 	o.Sender, o.Parent, o.TargetKind = e.Origin.Sender, e.Origin.Parent, e.TargetKind
 	o.AdmissionTarget = e.Route
 	if o.AdmissionTarget == "" {
 		o.AdmissionTarget = o.Conversation
 	}
 	principal, err := verify(ctx, o)
-	if err != nil || principal.UserID == "" {
+	if err != nil {
+		return false, err
+	}
+	if principal.UserID == "" {
 		return false, authz.ErrDenied
 	}
 	o.Principal = principal.UserID
 	ctx = models.WithUserAction(models.WithPrincipal(ctx, principal))
-	if r.requireProject(ctx, o.Project, authz.Edit) != nil || r.policy(ctx, channel.Action{Origin: o, Operation: "ingest", Kind: e.TargetKind, Target: o.AdmissionTarget}) != nil {
+	if err := r.requireProject(ctx, o.Project, authz.Edit); err != nil {
+		return false, err
+	}
+	if err := r.policy(ctx, channel.Action{Origin: o, Operation: "ingest", Kind: e.TargetKind, Target: o.AdmissionTarget}); err != nil {
+		if !errors.Is(err, channel.ErrUnavailable) {
+			return false, err
+		}
 		return false, authz.ErrDenied
 	}
 	e.Origin = o
@@ -352,7 +422,7 @@ func (r *ChannelMessageRouter) dispatchDelivery(ctx context.Context, a channel.A
 	o := a.Origin
 	// Background deliveries have no session. Resolve scope from the stored project.
 	if p, _ := models.PrincipalFromContext(ctx); p.OrgID == "" && r.access != nil {
-		project, err := r.access.store.Get(ctx, o.Project)
+		project, err := r.access.store.Get(persistence.WithServerMaintenance(ctx), o.Project)
 		if err != nil {
 			return preSendFailure(err)
 		}
@@ -414,6 +484,9 @@ func (r *ChannelMessageRouter) HandleReply(ctx context.Context, task *models.Tas
 			return true
 		}
 		a := channel.Action{Origin: o, Operation: "reply", Kind: o.TargetKind, Target: o.Conversation, Thread: o.Parent, Body: body}
+		if o.Provider == "email" {
+			a.Subject = o.EmailSubject
+		}
 		if r.execution != "" {
 			id := "reply:" + r.execution
 			if r.connections.Queue(ctx, id, a, time.Now()) == nil {
@@ -423,6 +496,9 @@ func (r *ChannelMessageRouter) HandleReply(ctx context.Context, task *models.Tas
 		return true
 	}
 	if reply.ConnectionID != "" && !strings.HasPrefix(reply.ConnectionID, "legacy:") {
+		return true
+	}
+	if r.ManagedBots() && channel.IsBot(provider) {
 		return true
 	}
 	if len(channel.Capabilities(provider)) == 0 {
@@ -461,6 +537,13 @@ func (r *ChannelMessageRouter) Permissions(ctx context.Context, project string, 
 	if r == nil || r.connections == nil || r.requireProject(ctx, project, authz.Manage) != nil {
 		return nil, authz.ErrDenied
 	}
+	if r.ManagedBots() {
+		var err error
+		ctx, err = r.validateBots(ctx, project, changes)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return r.connections.Permissions(ctx, project, changes, save)
 }
 
@@ -494,6 +577,9 @@ func (r *ChannelMessageRouter) ReviewChannelAction(ctx context.Context, project,
 // LegacyAllowed prevents a singleton listener or completion callback from
 // taking over a converted (including revoked) project/provider assignment.
 func (r *ChannelMessageRouter) LegacyAllowed(ctx context.Context, project, provider string) bool {
+	if r.ManagedBots() && channel.IsBot(provider) {
+		return false
+	}
 	if r == nil || r.connections == nil {
 		return true
 	}

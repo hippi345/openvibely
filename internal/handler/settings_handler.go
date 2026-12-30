@@ -14,6 +14,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/openvibely/openvibely/internal/applog"
 	"github.com/openvibely/openvibely/internal/auth"
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/config"
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
@@ -86,15 +87,6 @@ func channelBulkProviderResets(provider string) (map[string]string, bool) {
 		add(service.DiscordSettingBotToken, "")
 		add(service.DiscordSettingBotUserID, "")
 		add(service.DiscordSettingSendResponses, "")
-	case "email":
-		for _, key := range []string{
-			service.EmailSettingProvider, service.EmailSettingAddress, service.EmailSettingPassword,
-			service.EmailSettingIMAPHost, service.EmailSettingIMAPPort, service.EmailSettingSMTPHost,
-			service.EmailSettingSMTPPort, service.EmailSettingPollIntervalSeconds, service.EmailSettingSendResponses,
-			service.EmailSettingSkipAttachments, service.EmailSettingMarkExistingSeenOnStart,
-		} {
-			add(key, "")
-		}
 	default:
 		return nil, false
 	}
@@ -158,6 +150,9 @@ func (h *Handler) deleteChannels(ctx context.Context, projectID string, ids []st
 		}
 		if strings.HasPrefix(id, "channel:") {
 			provider := strings.TrimPrefix(id, "channel:")
+			if h.channelMessageRouter.ManagedBots() && channel.IsBot(provider) {
+				return echo.NewHTTPError(http.StatusBadRequest, "Select an individual connection")
+			}
 			resets, ok := channelBulkProviderResets(provider)
 			if !ok {
 				return echo.NewHTTPError(http.StatusBadRequest, "unsupported channel selection")
@@ -217,9 +212,6 @@ func (h *Handler) deleteChannels(ctx context.Context, projectID string, ids []st
 	if providers["discord"] && h.discordSvc != nil {
 		_ = h.discordSvc.Disconnect(ctx)
 	}
-	if providers["email"] && h.emailService != nil {
-		h.emailService.Stop()
-	}
 
 	if len(remoteWebhooks) > 0 {
 		if err := h.runCardBulk(ctx, "webhooks", "delete", projectID, remoteWebhooks); err != nil {
@@ -275,17 +267,6 @@ func (h *Handler) handleChannels(c echo.Context) error {
 			service.SlackSettingSendResponses,
 			service.DiscordSettingBotToken,
 			service.DiscordSettingSendResponses,
-
-			service.EmailSettingProvider, service.EmailSettingAddress,
-			service.EmailSettingPassword,
-			service.EmailSettingIMAPHost,
-			service.EmailSettingIMAPPort,
-			service.EmailSettingSMTPHost,
-			service.EmailSettingSMTPPort,
-			service.EmailSettingPollIntervalSeconds,
-			service.EmailSettingSendResponses,
-			service.EmailSettingSkipAttachments,
-			service.EmailSettingMarkExistingSeenOnStart,
 		}
 		if resolvedProjectID != "" {
 			keys = append(keys, service.SendMessageAllowExplicitTargetsSetting+":"+resolvedProjectID)
@@ -310,11 +291,6 @@ func (h *Handler) handleChannels(c echo.Context) error {
 	var slackAuthorizedUsers []models.SlackAuthorizedUser
 	if h.slackAuthRepo != nil {
 		slackAuthorizedUsers, _ = h.slackAuthRepo.ListByProject(ctx, resolvedProjectID)
-	}
-
-	var emailAuthorizedSenders []models.EmailAuthorizedSender
-	if h.emailAuthRepo != nil {
-		emailAuthorizedSenders, _ = h.emailAuthRepo.ListByProject(ctx, resolvedProjectID)
 	}
 
 	var discordAuthorizedUsers []models.DiscordAuthorizedUser
@@ -363,13 +339,13 @@ func (h *Handler) handleChannels(c echo.Context) error {
 	discordBotToken := ""
 	discordSendResponses := true
 	xCards := h.xAccountCards(ctx, resolvedProjectID)
-	emailStatus := service.EmailConnectionStatus{Provider: service.EmailProviderCustom, IMAPPort: 993, SMTPPort: 587}
-	emailPasswordValue := ""
-	emailHasPassword := false
-	emailSendResponses := true
-	emailSkipAttachments := false
-	emailMarkExistingSeenOnStart := true
-	emailPollIntervalSeconds := "15"
+	var xAuthorOptions []models.Principal
+	if len(xCards) > 0 {
+		xAuthorOptions, err = h.xAuthorOptions(ctx, resolvedProjectID)
+		if err != nil {
+			return projectAccessHTTPError(err)
+		}
+	}
 	if h.githubSvc != nil {
 		githubStatus, _ = h.githubSvc.GetConnectionStatus(ctx)
 		if githubStatus.AuthMode != "" {
@@ -422,43 +398,6 @@ func (h *Handler) handleChannels(c echo.Context) error {
 		discordSendResponses = false
 	}
 
-	emailProvider := setting(service.EmailSettingProvider)
-	emailAddress := setting(service.EmailSettingAddress)
-	emailPasswordValue = setting(service.EmailSettingPassword)
-	emailHasPassword = strings.TrimSpace(emailPasswordValue) != ""
-	emailIMAPHost := setting(service.EmailSettingIMAPHost)
-	emailIMAPPort := setting(service.EmailSettingIMAPPort)
-	emailSMTPHost := setting(service.EmailSettingSMTPHost)
-	emailSMTPPort := setting(service.EmailSettingSMTPPort)
-	emailPollIntervalSeconds = setting(service.EmailSettingPollIntervalSeconds)
-	if strings.TrimSpace(emailPollIntervalSeconds) == "" {
-		emailPollIntervalSeconds = "15"
-	}
-	if strings.TrimSpace(strings.ToLower(setting(service.EmailSettingSendResponses))) == "false" {
-		emailSendResponses = false
-	}
-	if strings.TrimSpace(strings.ToLower(setting(service.EmailSettingSkipAttachments))) == "true" {
-		emailSkipAttachments = true
-	}
-	if strings.TrimSpace(strings.ToLower(setting(service.EmailSettingMarkExistingSeenOnStart))) == "false" {
-		emailMarkExistingSeenOnStart = false
-	}
-	emailStatus.Provider = service.NormalizeEmailProvider(emailProvider)
-	emailStatus.Address = strings.TrimSpace(emailAddress)
-	emailStatus.IMAPHost = strings.TrimSpace(emailIMAPHost)
-	emailStatus.SMTPHost = strings.TrimSpace(emailSMTPHost)
-	if port, err := strconv.Atoi(strings.TrimSpace(emailIMAPPort)); err == nil && port > 0 {
-		emailStatus.IMAPPort = port
-	}
-	if port, err := strconv.Atoi(strings.TrimSpace(emailSMTPPort)); err == nil && port > 0 {
-		emailStatus.SMTPPort = port
-	}
-	if h.emailService != nil {
-		runtimeStatus := h.emailService.GetConnectionStatus(ctx)
-		if runtimeStatus.Address != "" || runtimeStatus.Configured || runtimeStatus.Running {
-			emailStatus = runtimeStatus
-		}
-	}
 	hasGitHubChannel := githubStatus.Configured || githubStatus.Connected ||
 		strings.TrimSpace(githubModeSetting) != "" ||
 		githubHasPAT ||
@@ -467,7 +406,6 @@ func (h *Handler) handleChannels(c echo.Context) error {
 		githubHasPrivateKey
 	hasSlackChannel := slackStatus.Configured || slackStatus.Connected ||
 		slackHasClientID || slackHasClientSecret || slackHasAppToken || slackHasBotToken || slackHasOAuthBotToken
-	hasEmailChannel := emailStatus.Configured || emailStatus.Running || strings.TrimSpace(emailStatus.Address) != "" || strings.TrimSpace(emailStatus.IMAPHost) != "" || strings.TrimSpace(emailStatus.SMTPHost) != "" || emailHasPassword
 	hasDiscordChannel := discordStatus.Configured || discordStatus.Connected || strings.TrimSpace(discordBotToken) != ""
 	hasXChannel := len(xCards) > 0
 
@@ -513,68 +451,80 @@ func (h *Handler) handleChannels(c echo.Context) error {
 	setCardPageResponse(c, webhooksHasMore)
 
 	webhookBase := h.nativeLinkBaseURL(c)
-	if _, remote := remoteid.ServerOf(resolvedProjectID); remote {
+	_, remoteProject := remoteid.ServerOf(resolvedProjectID)
+	if remoteProject {
 		webhookBase = h.remoteServerURL(ctx, resolvedProjectID)
 	}
 	channelView := pages.ChannelsSettingsView{
+		ManagedBots:            h.channelMessageRouter.ManagedBots() && !remoteProject,
+		NativeAvailable:        h.channelMessageRouter.NativeAvailable() && resolvedProjectID != "" && !models.IsAggregateProject(resolvedProjectID) && !remoteProject,
+		NativeAccounts:         h.channelMessageRouter.NativeAccounts(h.projectRuntimePrincipalContext(ctx), resolvedProjectID),
+		Projects:               projects,
 		TelegramToken:          token,
 		IsBotRunning:           isBotRunning,
 		AuthorizedUsers:        authorizedUsers,
 		SlackAuthorizedUsers:   slackAuthorizedUsers,
 		DiscordAuthorizedUsers: discordAuthorizedUsers,
 		XAuthorizedUsers:       xAuthorizedUsers,
+		XAuthorOptions:         xAuthorOptions,
 		XAccounts:              xCards,
 
-		CurrentProjectID:             resolvedProjectID,
-		WebhookBaseURL:               webhookBase,
-		SendResponses:                sendResponses,
-		RichMessagesV2:               richMessagesV2,
-		GitHubStatus:                 githubStatus,
-		GitHubAuthMode:               githubAuthMode,
-		GitHubAppID:                  githubAppID,
-		GitHubAppSlug:                githubAppSlug,
-		GitHubPrivateKeyValue:        githubPrivateKeyValue,
-		GitHubPATValue:               githubPATValue,
-		GitHubAPIEndpoint:            githubAPIEndpoint,
-		GitHubHasPrivateKey:          githubHasPrivateKey,
-		GitHubHasPAT:                 githubHasPAT,
-		SlackStatus:                  slackStatus,
-		SlackClientID:                slackClientID,
-		SlackClientSecret:            slackClientSecret,
-		SlackAppToken:                slackAppToken,
-		SlackBotToken:                slackBotToken,
-		SlackBotTokenMode:            slackBotTokenMode,
-		SlackHasClientID:             slackHasClientID,
-		SlackHasClientSecret:         slackHasClientSecret,
-		SlackHasAppToken:             slackHasAppToken,
-		SlackHasBotToken:             slackHasBotToken,
-		SlackSendResponses:           slackSendResponses,
-		DiscordStatus:                discordStatus,
-		DiscordBotToken:              discordBotToken,
-		DiscordSendResponses:         discordSendResponses,
-		EmailStatus:                  emailStatus,
-		EmailAuthorizedSenders:       emailAuthorizedSenders,
-		EmailPasswordValue:           emailPasswordValue,
-		EmailSendResponses:           emailSendResponses,
-		EmailSkipAttachments:         emailSkipAttachments,
-		EmailMarkExistingSeenOnStart: emailMarkExistingSeenOnStart,
-		EmailPollIntervalSeconds:     emailPollIntervalSeconds,
-		HasTelegramChannel:           hasTelegramChannel,
-		HasGitHubChannel:             hasGitHubChannel,
-		HasSlackChannel:              hasSlackChannel,
-		HasDiscordChannel:            hasDiscordChannel,
-		HasXChannel:                  hasXChannel,
-		HasEmailChannel:              hasEmailChannel,
-		Webhooks:                     webhooks,
-		WebhooksPageOffset:           page.Offset,
-		WebhooksSearch:               page.Search,
-		ChannelTypeFilter:            channelTypeFilter,
-		ConnectionStateFilter:        connectionStateFilter,
-		WebhookEnabledFilter:         webhookEnabledFilter,
-		Sort:                         channelSort,
-		WebhooksHasMore:              webhooksHasMore,
-		ChannelTargets:               channelTargets,
-		SendMessageExplicitTargets:   sendMessageExplicitTargets,
+		CurrentProjectID: resolvedProjectID,
+		WebhookBaseURL:   webhookBase,
+		SendResponses:    sendResponses,
+		RichMessagesV2:   richMessagesV2,
+		GitHubStatus:     githubStatus,
+		GitHubAuthMode:   githubAuthMode,
+		GitHubAppID:      githubAppID,
+		GitHubAppSlug:    githubAppSlug,
+
+		GitHubAPIEndpoint:    githubAPIEndpoint,
+		GitHubHasPrivateKey:  githubHasPrivateKey,
+		GitHubHasPAT:         githubHasPAT,
+		SlackStatus:          slackStatus,
+		SlackClientID:        slackClientID,
+		SlackClientSecret:    slackClientSecret,
+		SlackAppToken:        slackAppToken,
+		SlackBotToken:        slackBotToken,
+		SlackBotTokenMode:    slackBotTokenMode,
+		SlackHasClientID:     slackHasClientID,
+		SlackHasClientSecret: slackHasClientSecret,
+		SlackHasAppToken:     slackHasAppToken,
+		SlackHasBotToken:     slackHasBotToken,
+		SlackSendResponses:   slackSendResponses,
+		DiscordStatus:        discordStatus,
+		DiscordBotToken:      discordBotToken,
+		DiscordSendResponses: discordSendResponses,
+
+		HasTelegramChannel:         hasTelegramChannel,
+		HasGitHubChannel:           hasGitHubChannel,
+		HasSlackChannel:            hasSlackChannel,
+		HasDiscordChannel:          hasDiscordChannel,
+		HasXChannel:                hasXChannel,
+		Webhooks:                   webhooks,
+		WebhooksPageOffset:         page.Offset,
+		WebhooksSearch:             page.Search,
+		ChannelTypeFilter:          channelTypeFilter,
+		ConnectionStateFilter:      connectionStateFilter,
+		WebhookEnabledFilter:       webhookEnabledFilter,
+		Sort:                       channelSort,
+		WebhooksHasMore:            webhooksHasMore,
+		ChannelTargets:             channelTargets,
+		SendMessageExplicitTargets: sendMessageExplicitTargets,
+	}
+	if channelView.ManagedBots {
+		if !models.IsAggregateProject(resolvedProjectID) {
+			rows, err := h.channelMessageRouter.InboundMessages(h.projectRuntimePrincipalContext(ctx), resolvedProjectID)
+			if err == nil {
+				channelView.ManageInbound = true
+				channelView.Inbound = inboundFailures(rows)
+				c.Response().Header().Set("Cache-Control", "no-store")
+			}
+		}
+		channelView.HasTelegramChannel = false
+		channelView.HasDiscordChannel = false
+		channelView.HasSlackChannel = false
+		channelView.TelegramToken = ""
 	}
 	if models.IsAggregateProject(resolvedProjectID) {
 		servers, _ := h.loadSavedServers(ctx)
@@ -593,13 +543,10 @@ func (h *Handler) handleChannels(c echo.Context) error {
 	// Members may manage their sender mappings, but never receive shared secrets.
 	if options := models.SenderOptions(ctx); (options.Authenticated || h.authEnabled()) && !options.Actor.IsOrgAdmin() {
 		channelView.TelegramToken = ""
-		channelView.GitHubPrivateKeyValue = ""
-		channelView.GitHubPATValue = ""
 		channelView.SlackClientSecret = ""
 		channelView.SlackAppToken = ""
 		channelView.SlackBotToken = ""
 		channelView.DiscordBotToken = ""
-		channelView.EmailPasswordValue = ""
 	}
 	if h.personalGitHub != nil {
 		own, err := h.personalGitHub.PersonalConnection(h.projectRuntimePrincipalContext(ctx))
@@ -610,11 +557,16 @@ func (h *Handler) handleChannels(c echo.Context) error {
 		channelView.GitHubRevision = strconv.FormatInt(own.Revision, 10)
 		channelView.GitHubAuthorName = own.AuthorName
 		channelView.GitHubAuthorEmail = own.AuthorEmail
-		channelView.GitHubPATValue = own.PAT
+
 		channelView.GitHubHasPAT = own.PAT != ""
 		if githubAuthMode == service.GitHubAuthModePAT {
 			channelView.GitHubAPIEndpoint = own.APIEndpoint
 			channelView.HasGitHubChannel = own.PAT != ""
+		}
+		for _, a := range channelView.NativeAccounts {
+			if a.GitHub != nil && a.GitHub.Migrated && a.GitHub.Mode == githubAuthMode {
+				channelView.HasGitHubChannel = false
+			}
 		}
 	}
 	if isHTMX(c) || page.IsFragment {
@@ -791,6 +743,28 @@ func (h *Handler) handleGitHubConfigure(c echo.Context) error {
 }
 
 func (h *Handler) configureGitHubOnOwner(ctx context.Context, form url.Values) error {
+	if form.Get("github_named") == "1" {
+		get := func(key string) string { return strings.TrimSpace(form.Get("github_" + key)) }
+		rev, err := strconv.ParseInt(get("revision"), 10, 64)
+		if err != nil || h.personalGitHub == nil {
+			return echo.NewHTTPError(400, "Reload GitHub settings and try again")
+		}
+		f := service.GitHubChannel{ID: get("connection_id"), Name: get("name"), Mode: get("auth_mode"), Revision: rev, Default: get("default") == "on", OriginalDefault: get("original_default") == "on", API: get("api_endpoint")}
+		secret := get("pat")
+		if f.Mode == service.GitHubAuthModeApp {
+			f.AppID = get("app_id")
+			f.AppSlug = get("app_slug")
+			f.Installation = get("installation")
+			secret = get("app_private_key")
+		} else {
+			f.AuthorName = get("author_name")
+			f.AuthorEmail = get("author_email")
+		}
+		if err := h.personalGitHub.SaveGitHubChannel(h.projectRuntimePrincipalContext(ctx), f, secret, get("disconnect") == "1"); err != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+		}
+		return nil
+	}
 	if h.personalGitHub != nil && service.NormalizeGitHubAuthMode(form.Get("github_auth_mode")) == service.GitHubAuthModePAT {
 		return h.savePersonalGitHubOnOwner(ctx, ownerFormValues(form))
 	}
@@ -818,10 +792,11 @@ func (h *Handler) configureGitHubOnOwner(ctx context.Context, form url.Values) e
 		authMode = service.GitHubAuthModeApp
 	}
 
+	serverChanged := strings.TrimRight(apiEndpoint, "/") != strings.TrimRight(snapshot[service.GitHubSettingAPIEndpoint], "/")
 	if authMode == service.GitHubAuthModePAT {
 		if pat == "" {
 			existingPAT := snapshot[service.GitHubSettingPAT]
-			if strings.TrimSpace(existingPAT) == "" {
+			if serverChanged || strings.TrimSpace(existingPAT) == "" {
 				return echo.NewHTTPError(http.StatusBadRequest, "GitHub personal access token is required")
 			}
 			pat = strings.TrimSpace(existingPAT)
@@ -832,7 +807,7 @@ func (h *Handler) configureGitHubOnOwner(ctx context.Context, form url.Values) e
 		}
 		if privateKey == "" {
 			existingPrivateKey := snapshot[service.GitHubSettingAppPrivateKey]
-			if strings.TrimSpace(existingPrivateKey) == "" {
+			if serverChanged || strings.TrimSpace(existingPrivateKey) == "" {
 				return echo.NewHTTPError(http.StatusBadRequest, "GitHub App private key is required")
 			}
 			privateKey = existingPrivateKey
@@ -1062,6 +1037,19 @@ func (h *Handler) handleSlackCallback(c echo.Context) error {
 	redirectURI := h.buildAbsoluteURL(c, "/channels/slack/callback")
 	code := c.QueryParam("code")
 	state := c.QueryParam("state")
+	if h.channelMessageRouter.ManagedBots() {
+		flow, ok := c.Get("channelFlow").(channelOAuthFlow)
+		if !ok {
+			return echo.NewHTTPError(400, "Slack connection could not be verified")
+		}
+		if err := flow.slack.Finish(c.Request().Context(), code, state); err != nil {
+			if errors.Is(err, service.ErrSlackReadScopes) {
+				return echo.NewHTTPError(400, err.Error())
+			}
+			return echo.NewHTTPError(400, "Slack connection could not be verified")
+		}
+		return c.Redirect(http.StatusSeeOther, "/channels?project_id="+url.QueryEscape(flow.project))
+	}
 	if err := h.slackSvc.HandleOAuthCallback(c.Request().Context(), code, state, redirectURI); err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
@@ -1210,136 +1198,6 @@ func (h *Handler) handleDiscordTest(c echo.Context) error {
 		return renderStandardChannelConnectionTestFeedback(c, "Discord", false, nil)
 	}
 	return renderStandardChannelConnectionTestFeedback(c, "Discord", true, h.discordSvc.TestConnection(c.Request().Context()))
-}
-
-func (h *Handler) handleEmailConfigure(c echo.Context) error {
-	projectID, err := h.getCurrentProjectID(c)
-	if err != nil {
-		return err
-	}
-	values, err := c.FormParams()
-	if err != nil {
-		return err
-	}
-	if _, err := actChannelConfigure(h, c.Request().Context(), channelConfigureArgs{ProjectID: projectID, Provider: "email", Values: values}); err != nil {
-		return err
-	}
-	return returnToChannels(c)
-}
-
-func (h *Handler) configureEmailOnOwner(ctx context.Context, form url.Values) error {
-	if h.settingsRepo == nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "settings repository not configured")
-	}
-	provider, imapHost, imapPort, smtpHost, smtpPort, err := service.ResolveEmailProviderSettings(
-		form.Get("email_provider"),
-		form.Get("email_imap_host"),
-		form.Get("email_imap_port"),
-		form.Get("email_smtp_host"),
-		form.Get("email_smtp_port"),
-	)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
-	}
-	emailAddress := persistence.NormalizeEmailAddress(form.Get("email_address"))
-	password := service.NormalizeEmailPasswordForProvider(provider, form.Get("email_password"))
-	existingPassword, err := h.settingsRepo.Get(ctx, service.EmailSettingPassword)
-	if err != nil {
-		return echo.NewHTTPError(500, "failed to read email settings").SetInternal(err)
-	}
-	if password == "" {
-		password = strings.TrimSpace(existingPassword)
-	}
-
-	if emailAddress == "" || password == "" {
-		return echo.NewHTTPError(http.StatusBadRequest, "Email address and app password are required")
-	}
-	settings := map[string]string{
-		service.EmailSettingProvider:                provider,
-		service.EmailSettingAddress:                 emailAddress,
-		service.EmailSettingPassword:                password,
-		service.EmailSettingIMAPHost:                imapHost,
-		service.EmailSettingIMAPPort:                strconv.Itoa(imapPort),
-		service.EmailSettingSMTPHost:                smtpHost,
-		service.EmailSettingSMTPPort:                strconv.Itoa(smtpPort),
-		service.EmailSettingPollIntervalSeconds:     defaultIfBlank(form.Get("email_poll_interval_seconds"), "15"),
-		service.EmailSettingSendResponses:           boolFormValue(form.Get("email_send_responses"), true),
-		service.EmailSettingSkipAttachments:         boolFormValue(form.Get("email_skip_attachments"), false),
-		service.EmailSettingMarkExistingSeenOnStart: boolFormValue(form.Get("email_mark_existing_seen_on_start"), true),
-	}
-	updated, err := h.settingsRepo.CompareAndSetMany(ctx, map[string]string{service.EmailSettingPassword: existingPassword}, settings, nil)
-	if errors.Is(err, persistence.ErrOrgDenied) {
-		return echo.NewHTTPError(403, "organization access required")
-	}
-	if err != nil {
-		return echo.NewHTTPError(500, "failed to save email settings").SetInternal(err)
-	}
-	if !updated {
-		return echo.NewHTTPError(409, "Email credentials changed; refresh before saving")
-	}
-
-	if h.emailService != nil {
-		_ = h.emailService.ReloadFromSettings(ctx)
-	}
-	return nil
-}
-
-func (h *Handler) handleEmailRemove(c echo.Context) error {
-	if handled, err := h.removeRemoteChannel(c, "email"); handled {
-		return err
-	}
-
-	if h.settingsRepo == nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "settings repository not configured")
-	}
-	if err := applyChannelSettingResets(c.Request().Context(), h.settingsRepo, []channelSettingReset{
-		{key: service.EmailSettingProvider, value: ""},
-		{key: service.EmailSettingAddress, value: ""},
-		{key: service.EmailSettingPassword, value: ""},
-		{key: service.EmailSettingIMAPHost, value: ""},
-		{key: service.EmailSettingIMAPPort, value: ""},
-		{key: service.EmailSettingSMTPHost, value: ""},
-		{key: service.EmailSettingSMTPPort, value: ""},
-		{key: service.EmailSettingPollIntervalSeconds, value: ""},
-		{key: service.EmailSettingSendResponses, value: ""},
-		{key: service.EmailSettingSkipAttachments, value: ""},
-		{key: service.EmailSettingMarkExistingSeenOnStart, value: ""},
-	}); err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to remove channel settings").SetInternal(err)
-	}
-	if h.emailService != nil {
-		h.emailService.Stop()
-	}
-	return returnToChannels(c)
-}
-
-func (h *Handler) handleEmailTest(c echo.Context) error {
-	if h.emailService == nil {
-		return renderStandardChannelConnectionTestFeedback(c, "Email", false, nil)
-	}
-	return renderStandardChannelConnectionTestFeedback(c, "Email", true, h.emailService.TestConnection(c.Request().Context()))
-}
-
-func defaultIfBlank(value, fallback string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return fallback
-	}
-	return value
-}
-
-func boolFormValue(value string, fallback bool) string {
-	value = strings.TrimSpace(strings.ToLower(value))
-	if value == "true" || value == "on" || value == "1" {
-		return "true"
-	}
-	if value == "false" || value == "0" {
-		return "false"
-	}
-	if fallback {
-		return "true"
-	}
-	return "false"
 }
 
 type channelConnectionTestFeedbackOptions struct {

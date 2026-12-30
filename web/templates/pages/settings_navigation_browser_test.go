@@ -1,6 +1,7 @@
 package pages
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -106,7 +107,8 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 			return
 		}
 		if r.Header.Get("HX-Request") == "true" {
-			if err := content.Render(r.Context(), w); err != nil {
+			// Navigating away can cancel an in-flight fragment response.
+			if err := content.Render(r.Context(), w); err != nil && r.Context().Err() == nil {
 				t.Error(err)
 			}
 			return
@@ -124,20 +126,20 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 	runComposerFocusCDP(t, chrome, server.URL+"/tasks?project_id=first", "account-menu-project", func(b *composerFocusCDP) {
 		b.waitFor("project selector ready", `String(document.readyState==='complete' && !!window.htmx)`, "true")
 		b.evaluate(`const picker=document.getElementById('project-selector');picker.value='second';picker.dispatchEvent(new Event('change',{bubbles:true}));'switched'`)
-		b.waitFor("second project", `String(location.search==="?project_id=second" && !!document.getElementById("message-input") && !document.querySelector(".htmx-settling,.htmx-swapping"))`, "true")
+		b.waitFor("second project", `String(location.search==="?project_id=second&ov_org=default" && !!document.getElementById("message-input") && !document.querySelector(".htmx-settling,.htmx-swapping"))`, "true")
 		for _, path := range []string{"/settings/account", "/organization"} {
 			b.evaluate(`document.querySelector('#sidebar-user-menu a[href^="` + path + `?"]').click();'opened'`)
-			b.waitFor("avatar link to "+path, `location.pathname+location.search`, path+"?project_id=second")
+			b.waitFor("avatar link to "+path, `location.pathname+location.search`, path+"?project_id=second&ov_org=default")
 			b.waitFor("settings settled", `String(document.documentElement.classList.contains('appearance-settings') && !document.querySelector('.htmx-settling,.htmx-swapping'))`, "true")
 			b.evaluate(`document.querySelector('[data-settings-back]').click();'back'`)
-			b.waitFor("Back restores second project", `location.pathname+location.search`, "/chat?project_id=second")
+			b.waitFor("Back restores second project", `location.pathname+location.search`, "/chat?project_id=second&ov_org=default")
 		}
 	})
 	for _, section := range []string{"layout", "chat"} {
 		t.Run("retry-"+section, func(t *testing.T) {
 			runComposerFocusCDP(t, chrome, server.URL+"/tasks?project_id=first", "settings-retry-"+section, func(b *composerFocusCDP) {
 				b.waitFor("workspace ready", `String(document.readyState==='complete' && !!window.workspaceNavigation)`, "true")
-				want := "/themes?project_id=first#" + section
+				want := "/themes?project_id=first&ov_org=default#" + section
 				failAppearance.Store(true)
 				block := func(urls ...string) {
 					b.call("Network.setBlockedURLs", map[string]any{"urls": append([]string{}, urls...)}, nil)
@@ -213,14 +215,14 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 	runComposerFocusCDP(t, chrome, server.URL+"/tasks?project_id=first", "settings-entry", func(b *composerFocusCDP) {
 		b.waitFor("entry ready", `String(document.readyState === 'complete' && !!document.querySelector('[data-settings-entry]') && !!window.syncAppearanceSettings && !!window.htmx)`, "true")
 		b.evaluate(`history.replaceState(history.state,'','/tasks?project_id=first');localStorage.removeItem('openvibely.lastSettingsSection');window.syncAppearanceSettings();document.querySelector('[data-settings-entry]').click();'open default'`)
-		b.waitFor("first settings item", `location.pathname+location.search+"|"+!!document.getElementById('agents-container')`, "/agents?project_id=first|true")
+		b.waitFor("first settings item", `location.pathname+location.search+"|"+!!document.getElementById('agents-container')`, "/agents?project_id=first&ov_org=default|true")
 		b.waitFor("agents settled", `String(!document.querySelector('.htmx-settling, .htmx-swapping'))`, "true")
 		b.evaluate(`document.querySelector('[data-settings-link="layout"]').click();'layout'`)
 		b.waitFor("layout remembered", `localStorage.getItem('openvibely.lastSettingsSection')`, "/themes#layout")
 		b.evaluate(`document.querySelector('[data-settings-back]').click();'back'`)
 		b.waitFor("workspace restored", `String(!document.documentElement.classList.contains('appearance-settings'))`, "true")
 		b.evaluate(`history.replaceState(history.state,'','/tasks?project_id=second');document.querySelector('[data-settings-entry]').click();'reopen in second project'`)
-		b.waitFor("remembered section in current project", `String(location.pathname==='/themes' && location.search==='?project_id=second' && location.hash==='#layout' && !!document.querySelector('[data-settings-section="layout"]') && !document.querySelector('[data-settings-section="layout"]').hidden)`, "true")
+		b.waitFor("remembered section in current project", `String(location.pathname==='/themes' && location.search==='?project_id=second&ov_org=default' && location.hash==='#layout' && !!document.querySelector('[data-settings-section="layout"]') && !document.querySelector('[data-settings-section="layout"]').hidden)`, "true")
 		b.waitFor("layout settled", `String(!document.querySelector('.htmx-settling, .htmx-swapping'))`, "true")
 		b.evaluate(`document.querySelector('[data-settings-back]').click();'back again'`)
 		b.waitFor("workspace again", `String(!document.documentElement.classList.contains('appearance-settings'))`, "true")
@@ -263,14 +265,14 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 		}
 		b.waitFor("settings loaded", `String(!!document.querySelector('#servers-container') && document.documentElement.classList.contains('appearance-settings'))`, "true")
 		b.evaluate(`document.querySelector('[data-settings-back]').click();'back to task'`)
-		b.waitFor("Back restores the original task after retries", `String(!document.querySelector('.htmx-settling,.htmx-swapping') && !!document.querySelector('#task-thread-view[data-task-id="first-thread"]'))+'|'+location.pathname+location.search`, "true|"+taskURL)
+		b.waitFor("Back restores the original task after retries", `String(!document.querySelector('.htmx-settling,.htmx-swapping') && !!document.querySelector('#task-thread-view[data-task-id="first-thread"]'))+'|'+location.pathname+location.search`, "true|"+taskURL+"&ov_org=default")
 		b.evaluate(`document.querySelector('[data-settings-entry]').click();'settings before deletion'`)
 		b.waitFor("settings retained task", `String(!!document.querySelector('#settings-retained-workspace #task-thread-view') && document.documentElement.classList.contains('appearance-settings'))`, "true")
 		threadDeleted.Store(true)
 		b.evaluate(`window.dispatchEvent(new CustomEvent('sse-task-event',{detail:{type:'task_deleted',task_id:'first-thread',project_id:'first'}}));'deleted elsewhere'`)
 		b.waitFor("deletion did not interrupt settings", `String(!!document.querySelector('#settings-retained-workspace') && !window.openVibelyNavigationSelectionURL())`, "true")
 		b.evaluate(`document.querySelector('[data-settings-back]').click();'check deleted task'`)
-		b.waitFor("Back opens the project board after deletion", `String(!document.querySelector('#task-thread-view') && !!document.querySelector('#kanban-board'))+'|'+location.pathname+location.search`, "true|/tasks?project_id=first")
+		b.waitFor("Back opens the project board after deletion", `String(!document.querySelector('#task-thread-view') && !!document.querySelector('#kanban-board'))+'|'+location.pathname+location.search`, "true|/tasks?project_id=first&ov_org=default")
 		threadDeleted.Store(false)
 	})
 	runComposerFocusCDP(t, chrome, server.URL+taskURL, "deletion-during-settings-navigation", func(b *composerFocusCDP) {
@@ -345,7 +347,9 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 		waitFor("available version", `document.getElementById('update-check-result').textContent.trim()`, "OpenVibely 1.2.3 is available.")
 		waitFor("check preserves unsaved preference and allows another check", `String(!document.getElementById('automatic-updates').checked && !document.querySelector('[hx-target="#update-check-result"]').disabled)`, "true")
 		b.evaluate(`document.querySelector('#automatic-updates-form button').click();'save preference'`)
-		waitFor("saved preference", `String(document.querySelector('#automatic-updates-form .settings-footer').textContent.includes('Update settings saved.') && document.querySelector('#automatic-updates-form button').disabled && !document.getElementById('automatic-updates').checked)`, "true")
+		// The success message appears before HTMX binds the replacement form.
+		// Submitting during settlement navigates away and loses the pending check.
+		waitFor("saved preference", `String(!document.querySelector('#automatic-updates-form:is(.htmx-added,.htmx-settling,.htmx-swapping)') && document.querySelector('#automatic-updates-form .settings-footer').textContent.includes('Update settings saved.') && document.querySelector('#automatic-updates-form button').disabled && !document.getElementById('automatic-updates').checked)`, "true")
 		waitFor("save preserves the update result", `document.getElementById('update-check-result').textContent.trim()`, "OpenVibely 1.2.3 is available.")
 		delayUpdateCheck.Store(true)
 		b.evaluate(`document.querySelector('[hx-target="#update-check-result"]').click();'check again'`)
@@ -401,31 +405,31 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 		// Project tabs share the shell, but each Settings return belongs to
 		// the workspace in that project, including its filters and hash.
 		b.evaluate(`htmx.ajax('GET','/tasks?project_id=first&category=backlog',{target:'#main-content',swap:'innerHTML'}).then(()=>history.replaceState(history.state,'','/tasks?project_id=first&category=backlog#board'));'first tab'`)
-		waitFor("first project workspace", `String(location.search==='?project_id=first&category=backlog' && !!document.getElementById('settings-workspace'))`, "true")
+		waitFor("first project workspace", `String(location.search==='?project_id=first&category=backlog&ov_org=default' && !!document.getElementById('settings-workspace'))`, "true")
 		b.evaluate(`window.workspaceNavigation.navigate('/themes?project_id=first',true);'first settings'`)
-		waitFor("first project settings", `String(location.search==='?project_id=first' && !!document.getElementById('settings-retained-workspace'))`, "true")
+		waitFor("first project settings", `String(location.search==='?project_id=first&ov_org=default' && !!document.getElementById('settings-retained-workspace'))`, "true")
 		b.evaluate(`htmx.ajax('GET','/tasks?project_id=second',{target:'#main-content',swap:'innerHTML'}).then(()=>history.replaceState(history.state,'','/tasks?project_id=second'));'second tab'`)
-		waitFor("second project workspace", `String(location.search==='?project_id=second' && !document.getElementById('themes-container') && !document.getElementById('settings-retained-workspace'))`, "true")
+		waitFor("second project workspace", `String(location.search==='?project_id=second&ov_org=default' && !document.getElementById('themes-container') && !document.getElementById('settings-retained-workspace'))`, "true")
 		b.evaluate(`window.workspaceNavigation.navigate('/themes?project_id=first',true);'return to first settings'`)
 		// The Back link can still have the first project's URL from its previous visit.
-		waitFor("first settings mounted again", `String(location.search==='?project_id=first' && !!document.getElementById('themes-container'))`, "true")
-		waitFor("first settings return destination", `document.querySelector('#appearance-settings-nav [data-settings-back]').getAttribute('href')`, "/tasks?project_id=first&category=backlog#board")
+		waitFor("first settings mounted again", `String(location.search==='?project_id=first&ov_org=default' && !!document.getElementById('themes-container'))`, "true")
+		waitFor("first settings return destination", `document.querySelector('#appearance-settings-nav [data-settings-back]').getAttribute('href')`, "/tasks?project_id=first&category=backlog&ov_org=default#board")
 		waitFor("second workspace is not retained by first settings", `String(!document.getElementById('settings-retained-workspace'))`, "true")
 		b.evaluate(`document.querySelector('#appearance-settings-nav [data-settings-back]').click();'return to first workspace'`)
-		waitFor("first workspace and sidebar restored", `String(location.search==='?project_id=first&category=backlog' && location.hash==='#board' && !document.documentElement.classList.contains('appearance-settings') && document.getElementById('task-list-groups').getAttribute('hx-get')==='/tasks/sidebar?project_id=first')`, "true")
+		waitFor("first workspace and sidebar restored", `String(location.search==='?project_id=first&category=backlog&ov_org=default' && location.hash==='#board' && !document.documentElement.classList.contains('appearance-settings') && document.getElementById('task-list-groups').getAttribute('hx-get')==='/tasks/sidebar?project_id=first')`, "true")
 
 		// Browser Back updates location before Settings loads. Ownership must
 		// still describe the second project's mounted workspace at that point.
 		b.evaluate(`window.workspaceNavigation.navigate('/themes?project_id=first',true);'settings before history navigation'`)
-		waitFor("settings before switching projects", `String(location.search==='?project_id=first' && !!document.getElementById('themes-container'))`, "true")
+		waitFor("settings before switching projects", `String(location.search==='?project_id=first&ov_org=default' && !!document.getElementById('themes-container'))`, "true")
 		b.evaluate(`var source=document.createElement('a');source.setAttribute('hx-push-url','true');document.body.appendChild(source);htmx.ajax('GET','/tasks?project_id=second',{source:source,target:'#main-content',swap:'innerHTML'}).finally(()=>source.remove());'switch project with history'`)
-		waitFor("second project before browser back", `String(location.search==='?project_id=second' && !!document.getElementById('settings-workspace') && !document.getElementById('themes-container'))`, "true")
+		waitFor("second project before browser back", `String(location.search==='?project_id=second&ov_org=default' && !!document.getElementById('settings-workspace') && !document.getElementById('themes-container'))`, "true")
 		b.evaluate(`window.secondProjectWorkspace=document.getElementById('settings-workspace');history.back();'browser back to first settings'`)
-		waitFor("first settings restored by history", `String(location.search==='?project_id=first' && !!document.getElementById('themes-container'))`, "true")
+		waitFor("first settings restored by history", `String(location.search==='?project_id=first&ov_org=default' && !!document.getElementById('themes-container'))`, "true")
 		waitFor("history does not retain second project workspace", `String(!document.getElementById('settings-retained-workspace') && !window.secondProjectWorkspace.isConnected)`, "true")
-		waitFor("history preserves first project return destination", `document.querySelector('#appearance-settings-nav [data-settings-back]').getAttribute('href')`, "/tasks?project_id=first&category=backlog#board")
+		waitFor("history preserves first project return destination", `document.querySelector('#appearance-settings-nav [data-settings-back]').getAttribute('href')`, "/tasks?project_id=first&category=backlog&ov_org=default#board")
 		b.evaluate(`document.querySelector('#appearance-settings-nav [data-settings-back]').click();'return after browser back'`)
-		waitFor("history return restores first workspace and sidebar", `String(location.search==='?project_id=first&category=backlog' && location.hash==='#board' && !!document.getElementById('settings-workspace') && document.getElementById('settings-workspace')!==window.secondProjectWorkspace && !document.documentElement.classList.contains('appearance-settings') && document.getElementById('task-list-groups').getAttribute('hx-get')==='/tasks/sidebar?project_id=first')`, "true")
+		waitFor("history return restores first workspace and sidebar", `String(location.search==='?project_id=first&category=backlog&ov_org=default' && location.hash==='#board' && !!document.getElementById('settings-workspace') && document.getElementById('settings-workspace')!==window.secondProjectWorkspace && !document.documentElement.classList.contains('appearance-settings') && document.getElementById('task-list-groups').getAttribute('hx-get')==='/tasks/sidebar?project_id=first')`, "true")
 
 		// Revisit both threads so project switching uses the synchronous cached
 		// preview before the network response commits its URL.
@@ -433,7 +437,7 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 		for _, thread := range []string{"first", "second", "first"} {
 			url := "/tasks/" + thread + "-thread?project_id=" + thread
 			b.evaluate(`window.openVibelyNavigate('` + url + `');'open thread'`)
-			waitFor("thread ready", `String(location.pathname+location.search==='`+url+`' && !!document.getElementById('task-thread-view'))`, "true")
+			waitFor("thread ready", `String(location.pathname+location.search==='`+url+`&ov_org=default' && !!document.getElementById('task-thread-view'))`, "true")
 		}
 		b.evaluate(`window.workspaceNavigation.navigate('/themes?project_id=first',true);'settings from thread'`)
 		waitFor("thread retained by settings", `String(location.pathname==='/themes' && !!document.getElementById('settings-retained-workspace'))`, "true")
@@ -442,9 +446,9 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 		waitFor("cached project preview used", `String(window.cachedProjectPreview)`, "true")
 		b.evaluate(`window.openVibelyNavigate('/themes?project_id=first');'first settings tab'`)
 		waitFor("settings tab restored", `String(location.pathname==='/themes' && !!document.getElementById('themes-container'))`, "true")
-		waitFor("original thread return destination", `document.querySelector('#appearance-settings-nav [data-settings-back]').getAttribute('href')`, "/tasks/first-thread?project_id=first")
+		waitFor("original thread return destination", `document.querySelector('#appearance-settings-nav [data-settings-back]').getAttribute('href')`, "/tasks/first-thread?project_id=first&ov_org=default")
 		b.evaluate(`document.querySelector('#appearance-settings-nav [data-settings-back]').click();'back to original thread'`)
-		waitFor("original thread restored", `String(location.pathname==='/tasks/first-thread' && location.search==='?project_id=first' && !!document.getElementById('task-thread-view') && !document.documentElement.classList.contains('appearance-settings'))`, "true")
+		waitFor("original thread restored", `String(location.pathname==='/tasks/first-thread' && location.search==='?project_id=first&ov_org=default' && !!document.getElementById('task-thread-view') && !document.documentElement.classList.contains('appearance-settings'))`, "true")
 
 		b.evaluate(`window.openVibelyNavigate('/tasks?project_id=first');'board'`)
 		waitFor("board loaded", `String(!!document.getElementById('settings-workspace'))`, "true")
@@ -455,7 +459,7 @@ func TestBrowserFunctional_SettingsNavigation(t *testing.T) {
 		waitFor("failed refresh replaces retained board", `String(!document.getElementById('settings-workspace') && !!document.querySelector('[data-page-load-error] button') && location.pathname==='/tasks')`, "true")
 		failWorkspace.Store(false)
 		b.evaluate(`document.querySelector('[data-page-load-error] button').click();'retry'`)
-		waitFor("board retry", `String(!!document.getElementById('settings-workspace') && location.search==='?project_id=first')`, "true")
+		waitFor("board retry", `String(!!document.getElementById('settings-workspace') && location.search==='?project_id=first&ov_org=default')`, "true")
 
 		// Search on a direct Settings link does not need a workspace request.
 		b.call("Emulation.setDeviceMetricsOverride", map[string]any{"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": false}, nil)
@@ -660,7 +664,11 @@ func TestBrowserFunctional_ChatProjectPickerConsumesOutsideClick(t *testing.T) {
 		if static.ServeAsset(w, r) {
 			return
 		}
-		requests := []*events.ChatInputRequestEvent{{ID: "projects", ProjectID: "project", Questions: []events.ChatInputRequestQuestion{{ID: "scope", Kind: "projects", Question: "Choose projects", Options: []events.ChatInputRequestOption{{Label: "Specific projects"}}, Projects: []events.ChatInputProject{{ID: "project", Name: "Project"}}}}}}
+		requests := []*events.ChatInputRequestEvent{{ID: "projects", ProjectID: "project", Questions: []events.ChatInputRequestQuestion{{
+			ID: "scope", Kind: "projects", Question: "Choose projects",
+			Options:  []events.ChatInputRequestOption{{Label: "Specific projects"}},
+			Projects: []events.ChatInputProject{{ID: "project", Name: "Project"}, {ID: "team", Name: "[Team]"}},
+		}}}}
 		if r.URL.Path == "/chat/input-requests" {
 			if err := ChatInputRequestCards(requests).Render(r.Context(), w); err != nil {
 				t.Error(err)
@@ -710,6 +718,25 @@ func TestBrowserFunctional_ChatProjectPickerConsumesOutsideClick(t *testing.T) {
 		b.waitFor("keyboard reaches Submit after dismissal", `String(document.activeElement.matches('[data-chat-input-nav="submit"]') && !document.activeElement.disabled && !document.querySelector('[data-project-results]').checkVisibility())`, "true")
 		b.click(`[data-project-search]`)
 		b.waitFor("project search reopens after Escape", `String(document.querySelector('[data-project-results]').checkVisibility())`, "true")
+		b.pressMenuKey("ArrowUp", 38)
+		b.waitFor("up from search goes to last project", `document.activeElement.dataset.projectChoice`, "team")
+		b.pressMenuKey("ArrowDown", 40)
+		b.waitFor("down wraps past chips to first project", `document.activeElement.dataset.projectChoice`, "project")
+		b.pressMenuKey("Escape", 27)
+		b.typeText("[t")
+		b.waitFor("typing reopens with an intact literal query", `String(document.activeElement.value === '[t' && document.querySelector('[data-project-choice="team"]').checkVisibility() && !document.querySelector('[data-project-choice="project"]').checkVisibility())`, "true")
+		b.pressMenuKey("Enter", 13)
+		b.waitFor("Enter adds the filtered project without clearing the search or prior selection", `String(document.activeElement.value === '[t' && document.querySelectorAll('[data-project-remove]').length === 2)`, "true")
+		b.typeText(".")
+		b.pressMenuKey("Enter", 13)
+		b.waitFor("no matches leaves both selections intact", `String(document.querySelector('[data-project-empty]').checkVisibility() && document.querySelectorAll('[data-project-remove]').length === 2)`, "true")
+		b.pressMenuKey("Escape", 27)
+		b.waitFor("Escape clears the focused search and keeps both projects", `String(document.activeElement.matches('[data-project-search]') && document.activeElement.value === '' && !document.querySelector('[data-project-results]').checkVisibility() && document.querySelectorAll('[data-project-remove]').length === 2)`, "true")
+		b.typeText("proj")
+		b.waitFor("typing after Escape starts a fresh search", `String(document.activeElement.value === 'proj' && document.querySelector('[data-project-choice="project"]').checkVisibility() && !document.querySelector('[data-project-choice="team"]').checkVisibility())`, "true")
+		b.pressMenuKey("Escape", 27)
+		b.click(`[data-project-search]`)
+		b.waitFor("explicit reopen resets search and retains both choices", `String(document.activeElement.value === '' && document.querySelectorAll('[data-project-choice][aria-pressed="true"]:not([hidden])').length === 2)`, "true")
 	})
 }
 
@@ -1096,9 +1123,16 @@ func TestBrowserFunctional_SettingsNewTaskDraft(t *testing.T) {
 	}
 }
 
+func (b *composerFocusCDP) pressMenuKey(key string, code int) {
+	b.t.Helper()
+	for _, event := range []string{"keyDown", "keyUp"} {
+		b.call("Input.dispatchKeyEvent", map[string]any{"type": event, "key": key, "code": key, "windowsVirtualKeyCode": code}, nil)
+	}
+}
+
 func TestBrowserFunctional_AccountOrganizationMenu(t *testing.T) {
 	chrome := chatNavigationChromePath(t)
-	var multiple atomic.Bool
+	var extraMemberships atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if static.ServeAsset(w, r) {
 			return
@@ -1107,12 +1141,16 @@ func TestBrowserFunctional_AccountOrganizationMenu(t *testing.T) {
 		case "/auth/me":
 			w.Header().Set("Content-Type", "application/json")
 			extra := ""
-			if multiple.Load() {
+			if count := extraMemberships.Load(); count > 0 {
 				extra = `,{"id":"acme","name":"Acme Corp","role":"member"}`
+				for i := int32(2); i <= count; i++ {
+					extra += fmt.Sprintf(`,{"id":"team-%d","name":"Team.%d","role":"member"}`, i, i)
+				}
 			}
 			w.Write([]byte(`{"authenticated":true,"username":"alice","org_id":"default","org_name":"My Organization","org_menu":{"memberships":[{"id":"default","name":"My Organization","role":"owner"}` + extra + `]}}`))
 		case "/fixture/account":
-			if err := layout.Base("Account", nil, "").Render(templ.WithChildren(r.Context(), SkillsContent(nil, true)), w); err != nil {
+			projects := []models.Project{{ID: "p1", Name: "Alpha"}, {ID: "p2", Name: "Beta"}}
+			if err := layout.Base("Account", projects, "p1").Render(templ.WithChildren(r.Context(), SkillsContent(nil, true)), w); err != nil {
 				t.Error(err)
 			}
 		default:
@@ -1121,38 +1159,140 @@ func TestBrowserFunctional_AccountOrganizationMenu(t *testing.T) {
 	}))
 	defer server.Close()
 	runComposerFocusCDP(t, chrome, server.URL+"/fixture/account", "account-org-menu", func(b *composerFocusCDP) {
+		press := b.pressMenuKey
+		refresh := func(extra int32) {
+			t.Helper()
+			extraMemberships.Store(extra)
+			b.evaluateAwait(`window.refreshAccount().then(()=>'refreshed')`)
+		}
 		b.waitFor("membership loaded", `String(document.querySelectorAll('#account-org-list .ov-menu-row').length)`, "1")
-		b.evaluate(`window.orgSearch=document.querySelector('#account-org-search');document.querySelector('#sidebar-user-menu-trigger').click();'opened'`)
-		b.waitFor("disabled create action and no search", `String(orgSearch.hidden && document.querySelector('#account-org-create:disabled').getClientRects().length>0)`, "true")
-		multiple.Store(true)
-		b.evaluateAwait(`window.refreshAccount().then(()=>'refreshed')`)
-		b.waitFor("search shown for multiple memberships", `String(orgSearch.getClientRects().length>0)`, "true")
-		b.evaluate(`orgSearch.value=' AcME ';orgSearch.dispatchEvent(new Event('input'));'filtered'`)
+		b.evaluate(`window.orgSearch=document.querySelector('#account-org-search');window.orgList=document.querySelector('#account-org-list');'ready'`)
+		b.click("#sidebar-user-menu-trigger")
+		b.waitFor("disabled create action and no search", `String(!orgSearch.getClientRects().length && document.activeElement !== orgSearch && document.querySelector('#account-org-create:disabled').getClientRects().length>0)`, "true")
+		press("ArrowUp", 38)
+		b.waitFor("up reaches the last action without search", `document.activeElement.id`, "sidebar-logout-label")
+		press("ArrowDown", 40)
+		b.waitFor("down wraps to the first organization", `document.activeElement.dataset.orgId`, "default")
+		press("Escape", 27)
+		b.waitFor("escape restores avatar focus", `document.activeElement.id`, "sidebar-user-menu-trigger")
+		refresh(1)
+		b.click("#sidebar-user-menu-trigger")
+		b.typeText(" AcME ")
 		b.waitFor("matching organization only", `document.querySelector('#account-org-list').innerText.includes('My Organization')?'unfiltered':document.querySelector('#account-org-list .ov-menu-row:not([hidden]) .account-menu-organization')?.textContent`, "Acme Corp")
-		b.evaluate(`orgSearch.value='missing';orgSearch.dispatchEvent(new Event('input'));'filtered'`)
+		press("ArrowUp", 38)
+		b.waitFor("only the matching organization receives focus", `document.activeElement.dataset.orgId`, "acme")
+		press("ArrowDown", 40)
+		b.waitFor("filtered navigation wraps within matches", `document.activeElement.dataset.orgId`, "acme")
+		b.evaluate(`orgSearch.focus();orgSearch.value='missing';orgSearch.dispatchEvent(new Event('input'));'filtered'`)
 		b.waitFor("empty results", `String(!document.querySelector('#account-org-empty').hidden)`, "true")
+		press("ArrowDown", 40)
+		b.waitFor("empty search keeps focus", `document.activeElement.id`, "account-org-search")
 		b.evaluate(`document.querySelector('#sidebar-user-menu-trigger').click();document.querySelector('#sidebar-user-menu-trigger').click();'reopened'`)
 		b.waitFor("search reset", `String(orgSearch.value==='' && document.querySelectorAll('#account-org-list .ov-menu-row:not([hidden])').length===2)`, "true")
-		b.evaluate(`document.querySelector('#sidebar-user-menu-trigger').click();'closed'`)
+		refresh(40)
+		b.typeText(" TeAm. ")
+		press("ArrowUp", 38)
+		b.waitFor("last match scrolled into view", `String(document.activeElement.dataset.orgId==='team-40' && orgList.scrollTop>0)`, "true")
+		b.evaluate(`window.orgScroll=orgList.scrollTop;'saved'`)
+		refresh(41)
+		b.waitFor("refresh preserves query, focus and scroll", `String(orgSearch.value===' TeAm. ' && orgList.scrollTop===orgScroll && document.activeElement.dataset.orgId==='team-40' && orgList.querySelectorAll('button:not([hidden])').length===40)`, "true")
+		refresh(1)
+		b.waitFor("removed organization returns focus to the filtered search", `String(document.activeElement===orgSearch && orgSearch.value===' TeAm. ' && !document.querySelector('#account-org-empty').hidden)`, "true")
+		b.evaluate(`window.orgMenuClicks=0;document.querySelector('#sidebar-user-menu').addEventListener('click',()=>orgMenuClicks++,true);'ready'`)
+		press("Enter", 13)
+		b.waitFor("empty search cannot activate an account action", `String(orgMenuClicks===0 && document.activeElement===orgSearch)`, "true")
+		refresh(0)
+		b.waitFor("hidden search clears its filter and returns focus to the menu", `String(orgSearch.hidden && !orgSearch.value && document.activeElement.id==='sidebar-user-menu' && orgList.querySelector('[data-org-id="default"]').checkVisibility())`, "true")
+		press("Enter", 13)
+		b.waitFor("fallback does not activate an action", `String(orgMenuClicks)`, "0")
+		press("Escape", 27)
+		refresh(1)
+		background := func(selector string) string {
+			return `getComputedStyle(document.querySelector('` + selector + `')).backgroundColor`
+		}
+		hover := func(selector string) {
+			t.Helper()
+			var x, y float64
+			point := b.evaluate(`(() => {
+				const r = document.querySelector('` + selector + `').getBoundingClientRect();
+				return [r.left+r.width/2, r.top+r.height/2].join(' ');
+			})()`)
+			if _, err := fmt.Sscan(point, &x, &y); err != nil {
+				t.Fatal(err)
+			}
+			b.call("Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y}, nil)
+			b.waitFor("hover "+selector, `String(document.querySelector('`+selector+`').matches(':hover'))`, "true")
+		}
 		for _, view := range []struct {
 			width int
 			theme string
-		}{{1280, "dark"}, {900, "light"}} {
+		}{{1280, "indigo"}, {1280, "dark"}, {900, "light"}} {
 			b.call("Emulation.setDeviceMetricsOverride", map[string]any{"width": view.width, "height": 900, "deviceScaleFactor": 1, "mobile": false}, nil)
-			b.evaluate(`document.documentElement.dataset.theme='` + view.theme + `';document.getElementById('sidebar-toggle').checked=true;'ready'`)
+			b.evaluate(`window.openVibelyThemes.apply('openvibely-` + view.theme + `');document.getElementById('sidebar-toggle').checked=true;'ready'`)
 			b.waitFor("avatar menu layout", `String(document.documentElement.hasAttribute('data-shell-frame'))`, strconv.FormatBool(view.width > 1024))
+			b.evaluate(`document.getElementById('project-selector-trigger').click();'opened'`)
+			b.waitFor("project picker open", `String(document.getElementById('project-selector-dialog').open)`, "true")
+			const searchStyle = `(() => {
+				const input = document.activeElement;
+				const style = getComputedStyle(input);
+				const row = getComputedStyle(input.closest('.ov-menu-search'));
+				return [style.borderBottom, style.outlineStyle, style.boxShadow, row.borderBottom].join('|');
+			})()`
+			b.waitFor("project search focused", `document.activeElement.id`, "project-selector-search")
+			focusedSearch := b.evaluate(searchStyle)
+			const otherProject = `[data-project-selector-option][data-project-id="p2"]`
+			press("ArrowDown", 40)
+			b.waitFor("project keyboard highlight without title bar outline in "+view.theme, `String(document.activeElement.matches('`+otherProject+`:focus-visible') && getComputedStyle(document.activeElement).outlineStyle === 'none')`, "true")
+			hover(otherProject)
+			selected := b.evaluate(background(`[data-project-selector-option][aria-selected="true"]`))
+			hovered := b.evaluate(background(otherProject))
+			b.evaluate(`document.getElementById('project-selector-dialog').close();'closed'`)
+
 			b.click("#sidebar-user-menu-trigger")
+			b.waitFor("organization search focused on open in "+view.theme, `document.activeElement.id`, "account-org-search")
+			b.click("#account-org-search")
+			b.waitFor("clicked search matches project picker in "+view.theme, searchStyle, focusedSearch)
+			b.waitFor("avatar dividers match search in "+view.theme, `(() => {
+				const divider = getComputedStyle(orgSearch.closest('.ov-menu-search')).borderBottom;
+				const style = selector => getComputedStyle(document.querySelector(selector));
+				return String(style('.account-menu-profile').borderBottom === divider &&
+					style('#account-menu-membership').borderBottom === divider &&
+					style('#sidebar-user-menu li:has(> #account-org-create)').borderTop === divider &&
+					style('.account-menu-logout').borderTop === divider);
+			})()`, "true")
+			const currentOrg = `#account-org-list [data-org-id="default"][aria-current="true"]`
+			const otherOrg = `#account-org-list [data-org-id="acme"][aria-current="false"]`
+			b.waitFor("no organization checkmark in "+view.theme, `getComputedStyle(document.querySelector('`+currentOrg+`'), '::after').content`, "none")
+			b.waitFor("selection matches project picker in "+view.theme, background(currentOrg), selected)
+			press("Tab", 9)
+			b.waitFor("Tab visibly focuses the selected organization in "+view.theme, `String(document.activeElement.matches('`+currentOrg+`:focus-visible') && getComputedStyle(document.activeElement).backgroundImage !== 'none')`, "true")
+			b.click("#account-org-search")
+			idle := b.evaluate(background(otherOrg))
+			if idle == hovered || selected == hovered || idle == selected {
+				t.Fatalf("%s needs distinct row colors, got idle %s, hover %s, selection %s", view.theme, idle, hovered, selected)
+			}
+			hover(otherOrg)
+			b.waitFor("hover matches project picker in "+view.theme, background(otherOrg), hovered)
+			hover(currentOrg)
+			b.waitFor("hover clears on exit in "+view.theme, background(otherOrg), idle)
+			b.waitFor("hover preserves selection in "+view.theme, background(currentOrg), selected)
 			b.waitFor("matching action icons in "+view.theme, `String(['[data-settings-entry]', '[data-nav-base="/organization"]'].every(selector=>{
 				const icon=document.querySelector('#sidebar-user-menu '+selector+' svg').getBoundingClientRect();
 				return icon.width===16 && icon.height===16;
 			}))`, "true")
-			b.evaluate(`document.querySelector('#sidebar-user-menu [data-nav-base="/settings/account"]').focus();'focused'`)
-			for _, event := range []string{"keyDown", "keyUp"} {
-				b.call("Input.dispatchKeyEvent", map[string]any{"type": event, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}, nil)
-			}
+			press("ArrowDown", 40)
+			b.waitFor("arrow advances from current organization in "+view.theme, `document.activeElement.dataset.orgId`, "acme")
+			b.waitFor("keyboard highlight matches hover in "+view.theme, background(otherOrg), hovered)
+			press("ArrowUp", 38)
+			b.waitFor("arrow returns to current organization", `document.activeElement.dataset.orgId`, "default")
+			press("ArrowDown", 40)
+			press("ArrowDown", 40)
+			b.waitFor("account actions follow organizations", `document.activeElement.dataset.navBase`, "/settings/account")
+			press("Tab", 9)
 			b.waitFor("Settings follows Personal account", `String(document.activeElement.matches('[data-settings-entry]'))`, "true")
-			b.call("Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "key": "Escape"}, nil)
-			b.call("Input.dispatchKeyEvent", map[string]any{"type": "keyUp", "key": "Escape"}, nil)
+			press("ArrowDown", 40)
+			b.waitFor("arrow skips disabled create action", `document.activeElement.dataset.navBase`, "/organization")
+			press("Escape", 27)
 			b.waitFor("menu dismissed", `String(!document.querySelector('#sidebar-user-menu').matches(':popover-open'))`, "true")
 		}
 	})

@@ -57,7 +57,21 @@ window.SpeechRecognition = class {
  check(getComputedStyle(mentionList).overscrollBehavior==='none','mention list allows rubber-banding');
  mentionList.scrollTop=40;
  check(mentionList.scrollTop>0,'mention list cannot scroll');
- mentionList.scrollTop=0;
+ // Simulate a displaced list when another application took focus.
+ const listbox=mentionList.querySelector('[role=listbox]');
+ listbox.style.width='900px';
+ mentionList.scrollLeft=55;
+ check(mentionList.scrollLeft===55,'fixture needs horizontal overflow');
+ const searchInput=$('#task-mention-search');
+ searchInput.value='ui';
+ window.dispatchEvent(new Event('blur'));
+ window.dispatchEvent(new Event('focus'));
+ check(mentionList.scrollLeft===0 && mentionList.scrollTop===40,'window focus lost list alignment or reading position');
+ check(dialog.open && document.activeElement===searchInput && searchInput.value==='ui','window focus interrupted mention search');
+ listbox.style.width='';
+ set(searchInput,'Task');
+ await wait(()=>!mentionList.inert && !mentionList.contains(listbox));
+ check(mentionList.scrollTop===0,'new search retained old scroll position');
  check(searchTop()===openingTop,'mention search jumped when results loaded: '+openingTop+' to '+searchTop());
  check(!dialog.querySelector('[data-mention-username]') && $('#task-mention-search').placeholder==='Search Tasks','project Chat exposed people');
  key($('#task-mention-search'),'Escape');await wait(()=>!dialog.open);
@@ -108,9 +122,27 @@ window.SpeechRecognition = class {
  set(input,'a@');check(!dialog.open,'email opened picker');
  for(let i=0;i<2;i++) {
    set(input,'@');await wait(()=>dialog.open && dialog.querySelector('[data-selector-active]'));
-   const search=$('#task-mention-search');set(search,'Tab');key(search,'Enter');
+   const search=$('#task-mention-search');set(search,'Tab');key(search,i?'Tab':'Enter');
+   check(!dialog.open && document.activeElement===input,'unique task did not complete immediately');
    await wait(()=>!dialog.open);check(input.value==='[Tab expansion](ov://task/t2) ','stale search result '+input.value);
  }
+ // Let the server decide if more than one task matches a rapid confirmation.
+ set(input,'@');await wait(()=>dialog.open && dialog.querySelector('[data-selector-active]'));
+ const fast=$('#task-mention-search');
+ set(fast,'Task 1');key(fast,'Enter');
+ check(dialog.open && input.value==='@','guessed an ambiguous task');
+ await wait(()=>!dialog.open);
+ check(input.value==='[Task 13](ov://task/t13) ','wrong server choice');
+ // Verify a refresh can remove or rename a task before it is accepted.
+ set(input,'@');await wait(()=>dialog.open && dialog.querySelector('[data-selector-active]'));
+ set(fast,'Task 8');
+ await wait(()=>dialog.querySelector('[data-searchable-selector-empty]'));
+ check(!dialog.querySelector('[data-searchable-selector-option]'),'deleted task still available');
+ key(fast,'Enter');check(dialog.open && input.value==='@','deleted task inserted');
+ set(fast,'Renamed');
+ await wait(()=>dialog.querySelector('[data-searchable-selector-id="t1"]'));
+ key(fast,'Enter');
+ check(input.value==='[Renamed](ov://task/t1) ','stale title');
  const pastedTitle=$('#task-mention-search');
  set(input,'Review\n@');await wait(()=>dialog.open && dialog.querySelector('[data-selector-active]'));
  window.dispatchEvent(new Event('openvibely-project-catalog-updated'));
@@ -125,7 +157,9 @@ window.SpeechRecognition = class {
  pasteTitle('Tab expansion');
  await wait(()=>dialog.querySelectorAll('[data-searchable-selector-option]').length===2);
  check(dialog.open && document.activeElement===pastedTitle && dialog.querySelector('[data-selector-active]')?.dataset.searchableSelectorId==='t2','exact title should be highlighted');
- key(pastedTitle,'ArrowUp');key(pastedTitle,'Enter');
+ key(pastedTitle,'ArrowUp');
+ check(document.activeElement===pastedTitle && dialog.querySelector('[data-selector-active]')?.dataset.searchableSelectorId==='t1','arrow navigation moved focus out of mention search');
+ key(pastedTitle,'Enter');
  check(input.value==='Review\n[Debug JSON error in Tab expansion](ov://task/t1) ','could not choose partial match');
  set(input,'@');await wait(()=>dialog.open && dialog.querySelector('[data-selector-active]'));
  pasteTitle('One');await wait(()=>!dialog.open);
@@ -216,6 +250,12 @@ window.SpeechRecognition = class {
  const undo=(el,redo=false)=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'z',ctrlKey:true,shiftKey:redo,bubbles:true,cancelable:true}));
  undo(input);check(input.value==='Review @'&&!input.querySelector('[data-task-mention]'),'undo insertion');
  undo(input,true);check(input.value===first+' '&&input.querySelector('[data-task-mention]'),'redo insertion');
+ check(!key(input,'Backspace'),'picker space fell through to native deletion');
+ check(input.value==='Review ' && input.selectionStart===7 && input.selectionEnd===7,'caret jumped after deleting picker badge');
+ undo(input);check(input.value===first+' ' && input.selectionStart===input.value.length,'undo picker badge deletion');
+ set(input,first+'  ');check(key(input,'Backspace'),'extra space deleted the badge');
+ set(input,first+' now');input.setSelectionRange(first.length+1,first.length+1);
+ check(key(input,'Backspace'),'word separator deleted the badge');
  set(input,first);
  const selection=getSelection(),range=document.createRange();range.selectNodeContents(input);selection.removeAllRanges();selection.addRange(range);
  const data=new DataTransfer();input.dispatchEvent(new ClipboardEvent('copy',{bubbles:true,cancelable:true,clipboardData:data}));
@@ -266,6 +306,17 @@ window.SpeechRecognition = class {
  document.execCommand('insertText',false,'fresh');
  check(thread.value==='fresh','unexpected newline after clearing');
  const row=$('#messages');
+ const longTitle='Speed up uncached task opens with a reusable interface, WebSocket snapshots and on-demand Details';
+ const mention='['+longTitle+'](ov://task/t1)';
+ window.ovTaskMentions.render(row,'send '+mention+' for verification');
+ const longBadge=row.querySelector('[data-task-mention]');
+ check(longBadge.title===longTitle && window.ovTaskMentions.serialize(row)==='send '+mention+' for verification','lost full task title');
+ for(const width of [600,120]){
+   row.style.width=width+'px';
+   const style=getComputedStyle(longBadge);
+   check(longBadge.offsetWidth<=width && longBadge.scrollWidth>longBadge.clientWidth && style.textOverflow==='ellipsis' && style.whiteSpace==='nowrap' && style.overflow==='hidden','task mention should truncate at '+width);
+ }
+ row.style.width='';
  const title='🙂'.repeat(255);
  window.ovTaskMentions.render(row,'['+title+'ab](ov://task/t1)');
  check(window.ovTaskMentions.serialize(row)==='['+title+'…](ov://task/t1)','truncated Unicode title '+window.ovTaskMentions.serialize(row).slice(-24));
@@ -346,12 +397,55 @@ window.SpeechRecognition = class {
  window.openVibelySharedProjects.__repo_1234567890abcdef=['p'];warning='';
  check(!send() && warning.includes('@1+1=') && thread.value===cross,'disconnected server must preserve the draft');
  set(thread,'delete [1+1=](ov://task/pending-p/t3) ');
- const offlineBadge=thread.querySelector('[data-task-mention]');
+ let offlineBadge=thread.querySelector('[data-task-mention]');
  window.visited='';warning='';offlineBadge.click();
  check(!window.visited && warning.includes('unavailable') && !send(),'offline badge must not target local task');
+ thread.focus();selection.selectAllChildren(thread);
+ const offlineCut=new DataTransfer();warning='';
+ thread.dispatchEvent(new ClipboardEvent('cut',{bubbles:true,cancelable:true,clipboardData:offlineCut}));
+ check(thread.value==='' && !thread.querySelector('[data-task-mention]'),'offline cut left text behind '+thread.value);
+ check(offlineCut.getData('text/plain').includes('1+1=') && !offlineCut.getData('text/plain').includes('ov://') && warning.includes('@1+1='),'offline cut clipboard '+offlineCut.getData('text/plain')+' '+warning);
+ undo(thread);
+ check(thread.value==='delete [1+1=](ov://task/pending-p/t3) ' && thread.querySelector('[data-task-mention]'),'undo offline cut lost pending link '+thread.value);
+ undo(thread,true);
+ check(thread.value==='' && !thread.querySelector('[data-task-mention]'),'redo offline cut kept text '+thread.value);
+ const selectBeforeAfter=()=>{
+   const beforeText=thread.firstChild, afterText=thread.querySelector('[data-task-mention]').nextSibling;
+   const rangeAround=document.createRange();rangeAround.setStart(beforeText,5);rangeAround.setEnd(afterText,0);
+   selection.removeAllRanges();selection.addRange(rangeAround);
+ };
+ const offlineDraft='Keep before [1+1=](ov://task/pending-p/t3) and after';
+ set(thread,offlineDraft);selectBeforeAfter();
+ const rangeCut=new DataTransfer();warning='';
+ thread.dispatchEvent(new ClipboardEvent('cut',{bubbles:true,cancelable:true,clipboardData:rangeCut}));
+ check(thread.value==='Keep  and after' && !thread.querySelector('[data-task-mention]'),'offline range cut removed wrong text '+thread.value);
+ check(rangeCut.getData('text/plain').includes('before') && rangeCut.getData('text/plain').includes('1+1=') && !rangeCut.getData('text/plain').includes('ov://') && warning.includes('@1+1='),'offline range clipboard '+rangeCut.getData('text/plain')+' '+warning);
+ undo(thread);
+ check(thread.value===offlineDraft && thread.querySelector('[data-task-mention]'),'undo offline range cut lost pending link '+thread.value);
+ undo(thread,true);
+ check(thread.value==='Keep  and after' && !thread.querySelector('[data-task-mention]'),'redo offline range cut kept text '+thread.value);
+ set(thread,offlineDraft);selectBeforeAfter();
+ const offlineCopy=new DataTransfer();warning='';
+ thread.dispatchEvent(new ClipboardEvent('copy',{bubbles:true,cancelable:true,clipboardData:offlineCopy}));
+ check(thread.value===offlineDraft && thread.querySelector('[data-task-mention]'),'offline copy changed draft '+thread.value);
+ check(offlineCopy.getData('text/plain').includes('1+1=') && !offlineCopy.getData('text/plain').includes('ov://') && warning.includes('@1+1='),'offline copy clipboard '+offlineCopy.getData('text/plain')+' '+warning);
+ const mixedDraft='Keep [1+1=](ov://task/pending-p/t3) [Tab](ov://task/t2) end';
+ set(thread,mixedDraft);thread.focus();selection.selectAllChildren(thread);
+ const mixedCopy=new DataTransfer();warning='';
+ thread.dispatchEvent(new ClipboardEvent('copy',{bubbles:true,cancelable:true,clipboardData:mixedCopy}));
+ const mixedLinks=mixedCopy.getData('application/x-openvibely-task-mentions');
+ check(thread.value===mixedDraft && mixedLinks.includes('t2') && !mixedLinks.includes('pending-p') && warning.includes('@1+1='),'mixed copy dropped connected link '+mixedLinks+' '+warning);
+ set(thread,'delete [1+1=](ov://task/pending-p/t3) ');
+ offlineBadge=thread.querySelector('[data-task-mention]');
  window.openVibelySharedProjects.__repo_1234567890abcdef=previousCopies;
  offlineBadge.click();
  check(window.visited==='/tasks/r-1234567890abcdef-t3?project_id=r-1234567890abcdef-p' && send()===cross,'reconnected badge lost remote identity');
+ const restoredCut=new DataTransfer();warning='';
+ thread.focus();selection.selectAllChildren(thread);
+ thread.dispatchEvent(new ClipboardEvent('cut',{bubbles:true,cancelable:true,clipboardData:restoredCut}));
+ check(thread.value==='' && !thread.querySelector('[data-task-mention]'),'reconnected cut left text behind '+thread.value);
+ pasteSent(thread,restoredCut);
+ check(!warning && thread.value==='delete [1+1=](ov://task/r-1234567890abcdef-p/t3) ' && send()===cross,'reconnected cut and paste lost task identity '+warning+' '+thread.value);
  set(thread,cross);
  const xhr={status:400,responseText:'Remote task unavailable in this project'};
  document.dispatchEvent(new CustomEvent('htmx:responseError',{detail:{xhr}}));
@@ -388,7 +482,13 @@ window.SpeechRecognition = class {
 				return
 			}
 			items := []models.BreadcrumbSelectorItem{{ID: "t1", Name: "One"}, {ID: "t2", Name: "Tab expansion"}}
-			if r.FormValue("search") == "One" {
+			if r.FormValue("search") == "Task 8" {
+				items = nil
+			} else if r.FormValue("search") == "Task 1" {
+				items = []models.BreadcrumbSelectorItem{{ID: "t13", Name: "Task 13"}}
+			} else if r.FormValue("search") == "Renamed" {
+				items = []models.BreadcrumbSelectorItem{{ID: "t1", Name: "Renamed"}}
+			} else if r.FormValue("search") == "One" {
 				items = items[:1]
 			} else if r.FormValue("search") == "Tab" {
 				items = items[1:]
@@ -401,7 +501,10 @@ window.SpeechRecognition = class {
 					items = append(items, models.BreadcrumbSelectorItem{ID: fmt.Sprintf("t%d", i), Name: fmt.Sprintf("Task %d", i)})
 				}
 			}
-			_ = BreadcrumbSelectorResults("Task", "", items, false, false, "p").Render(ctx, w)
+			for i := range items {
+				items[i].ProjectID = "p"
+			}
+			_ = BreadcrumbSelectorResults("Task", "", items, false, r.FormValue("search") != "", "p").Render(ctx, w)
 		case "/send":
 			_ = ChatBubble("User", r.FormValue("message")).Render(ctx, w)
 		default:
@@ -423,6 +526,6 @@ func TestTaskMentionTranscript(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, taskMentionText("Ask @alice @lalalla npm install @types/node [alice](ov://user/person1) about [@bob](ov://task/t1) and `@code`").Render(t.Context(), &buf))
 	require.Contains(t, buf.String(), `Ask @alice @lalalla npm install @types/node <span data-user-mention="person1">alice</span> about `)
-	require.Contains(t, buf.String(), `data-task-mention="t1">@bob</button>`)
+	require.Contains(t, buf.String(), `title="@bob" data-task-mention="t1">@bob</button>`)
 	require.Equal(t, 1, bytes.Count(buf.Bytes(), []byte("data-user-mention")))
 }

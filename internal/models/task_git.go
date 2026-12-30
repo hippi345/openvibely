@@ -14,10 +14,24 @@ const (
 	GitGoal       = "goal_achieved"
 )
 
+var ErrAutoPRTargetLocked = errors.New("The target cannot change during publication.")
+
 var ErrGitRequiresMerger = errors.New("Git automation requires the swarm Merger to be enabled.")
 
+// AutoPRTarget is the repository choice shown in the task inspector.
+func (t *Task) AutoPRTarget() string {
+	switch {
+	case t.AutoPRTargetURL == nil:
+		return "inherit"
+	case *t.AutoPRTargetURL == "":
+		return "project"
+	default:
+		return "upstream"
+	}
+}
+
 func (t *Task) SwarmWithoutMerger() bool {
-	if t.SwarmRole != SwarmRoleParent {
+	if !t.LegacySwarmParent() {
 		return false
 	}
 	cfg, err := ParseSwarmConfig(t.SwarmConfig)

@@ -17,6 +17,7 @@ import (
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 func createLifecycleTestAgent(t testing.TB, agentRepo *AgentRepo) *models.Agent {
@@ -29,7 +30,7 @@ func createLifecycleTestAgent(t testing.TB, agentRepo *AgentRepo) *models.Agent 
 		Tools:        []string{"Read"},
 		Enabled:      true,
 	}
-	if err := agentRepo.Create(context.Background(), a); err != nil {
+	if err := agentRepo.Create(persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID), a); err != nil {
 		t.Fatalf("create agent: %v", err)
 	}
 	return a
@@ -39,7 +40,7 @@ func TestLifecycleRepo_HookCRUDAndQueryByWhen(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	agentRepo := NewAgentRepo(db)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 
@@ -74,7 +75,7 @@ func TestLifecycleRepo_HookCRUDAndQueryByWhen(t *testing.T) {
 
 	// Seeded system-agent hooks share the after_complete slot, so assert
 	// the test hook is present rather than expecting a single-row result.
-	byWhen, err := repo.HooksForWhen(ctx, models.LifecycleAfterComplete)
+	byWhen, err := repo.HooksForWhen(ctx, models.LifecycleAfterComplete, "default")
 	if err != nil {
 		t.Fatalf("hooks for when: %v", err)
 	}
@@ -87,7 +88,7 @@ func TestLifecycleRepo_HookCRUDAndQueryByWhen(t *testing.T) {
 	if err := repo.UpdateHook(ctx, h); err != nil {
 		t.Fatalf("update hook: %v", err)
 	}
-	byWhen, err = repo.HooksForWhen(ctx, models.LifecycleAfterComplete)
+	byWhen, err = repo.HooksForWhen(ctx, models.LifecycleAfterComplete, "default")
 	if err != nil {
 		t.Fatalf("hooks for when after disable: %v", err)
 	}
@@ -104,11 +105,79 @@ func TestLifecycleRepo_HookCRUDAndQueryByWhen(t *testing.T) {
 	}
 }
 
+func TestLifecycleRepo_HooksForWhenIsolatesProjectsAndOrganizations(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	agents := NewAgentRepo(db)
+	repo := NewLifecycleRepo(db)
+	ctx := t.Context()
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO organizations VALUES ('second', 'Second');
+		INSERT INTO org_memberships VALUES ('second', 'local-owner', 'owner');
+		INSERT INTO projects(id, name) VALUES ('sibling', 'Sibling'), ('other', 'Other');
+		UPDATE project_organizations SET org_id='second' WHERE project_id='other';
+		INSERT INTO users(id, username) VALUES ('editor', 'editor');
+		INSERT INTO org_memberships VALUES ('default', 'editor', 'member');
+		INSERT INTO project_members VALUES ('default', 'editor', 'editor')`)
+	require.NoError(t, err)
+
+	const when = models.LifecycleBeforeRun
+	makeHook := func(orgID, name, projectID string) string {
+		t.Helper()
+		agent := &models.Agent{Name: name, Enabled: true, Scope: models.AgentScopeGlobal, ProjectID: projectID}
+		if projectID != "" {
+			agent.Scope = models.AgentScopeProject
+		}
+		require.NoError(t, agents.Create(persistence.WithMaintenanceOrg(ctx, orgID), agent))
+		hook := &models.AgentLifecycleHook{AgentID: agent.ID, When: when, Enabled: true, SkillKey: "test", OutputContract: models.OutputContractContextBlock}
+		require.NoError(t, repo.CreateHook(ctx, hook))
+		return hook.ID
+	}
+	orgHook := makeHook(models.DefaultOrgID, "Global", "")
+	projectHook := makeHook(models.DefaultOrgID, "Project", "default")
+	siblingHook := makeHook(models.DefaultOrgID, "Sibling", "sibling")
+	otherHook := makeHook("second", "Other organization", "")
+	fixtureHooks := []string{orgHook, projectHook, siblingHook, otherHook}
+	owner := models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
+	editor := models.WithPrincipal(ctx, models.Principal{UserID: "editor", OrgID: models.DefaultOrgID})
+	second := models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: "second"})
+	check := func(ctx context.Context, projectID string, expected ...string) {
+		t.Helper()
+		hooks, err := repo.HooksForWhen(ctx, when, projectID)
+		require.NoError(t, err)
+		var selected []string
+		for _, id := range fixtureHooks {
+			if containsHookID(hooks, id) {
+				selected = append(selected, id)
+			}
+		}
+		require.ElementsMatch(t, expected, selected)
+		if len(expected) == 0 {
+			require.Empty(t, hooks)
+		}
+	}
+	check(owner, "default", orgHook, projectHook)
+	check(owner, "sibling", orgHook, siblingHook)
+	check(editor, "default", orgHook, projectHook)
+	check(editor, "sibling")
+	check(owner, "other")
+	check(second, "other", otherHook)
+	check(second, "default")
+	check(ctx, "default")
+	check(owner, "missing")
+	check(persistence.WithMaintenanceOrg(ctx, "second"), "other", otherHook)
+	check(persistence.WithMaintenanceOrg(ctx, "second"), "default")
+	check(persistence.WithServerMaintenance(ctx), "default", orgHook, projectHook)
+	check(persistence.WithServerMaintenance(ctx), "other", otherHook)
+	_, err = db.ExecContext(ctx, `DELETE FROM org_memberships WHERE org_id='default' AND user_id='editor'`)
+	require.NoError(t, err)
+	check(editor, "default")
+}
+
 func TestLifecycleRepo_HookListPathsPreserveFiltersOrderingAndValues(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	agentRepo := NewAgentRepo(db)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	otherAgent := &models.Agent{
@@ -118,7 +187,7 @@ func TestLifecycleRepo_HookListPathsPreserveFiltersOrderingAndValues(t *testing.
 		Model:        "inherit",
 		Enabled:      true,
 	}
-	if err := agentRepo.Create(ctx, otherAgent); err != nil {
+	if err := agentRepo.Create(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), otherAgent); err != nil {
 		t.Fatalf("create other agent: %v", err)
 	}
 
@@ -191,7 +260,7 @@ func TestLifecycleRepo_HookListPathsPreserveFiltersOrderingAndValues(t *testing.
 		t.Fatalf("HooksByAgent IDs = %v, want after/disabled/before order", got)
 	}
 
-	forWhen, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun)
+	forWhen, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun, "default")
 	if err != nil {
 		t.Fatalf("hooks for when: %v", err)
 	}
@@ -210,18 +279,12 @@ func TestLifecycleRepo_HookListPathsPreserveFiltersOrderingAndValues(t *testing.
 			break
 		}
 	}
-	if gotBefore == nil {
-		t.Fatalf("HooksForWhen omitted enabled hook %s", before.ID)
-	}
 	var expectedBefore *models.AgentLifecycleHook
 	for i := range byAgent {
 		if byAgent[i].ID == before.ID {
 			expectedBefore = &byAgent[i]
 			break
 		}
-	}
-	if expectedBefore == nil {
-		t.Fatalf("HooksByAgent omitted hook %s", before.ID)
 	}
 	if !reflect.DeepEqual(*gotBefore, *expectedBefore) {
 		t.Fatalf("hook decoded differently across list paths:\nby agent: %+v\nfor when: %+v", *expectedBefore, *gotBefore)
@@ -232,7 +295,7 @@ func TestLifecycleRepo_HookListPathsReturnScanErrorsUnwrapped(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	agentRepo := NewAgentRepo(db)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	hook := &models.AgentLifecycleHook{
@@ -262,7 +325,7 @@ func TestLifecycleRepo_HookListPathsReturnScanErrorsUnwrapped(t *testing.T) {
 		{
 			name: "for when",
 			list: func(ctx context.Context) ([]models.AgentLifecycleHook, error) {
-				return repo.HooksForWhen(ctx, models.LifecycleBeforeRun)
+				return repo.HooksForWhen(ctx, models.LifecycleBeforeRun, "default")
 			},
 		},
 	}
@@ -293,7 +356,7 @@ func TestLifecycleRepo_HookListPathsReturnPostQueryErrorsUnwrapped(t *testing.T)
 		{
 			name: "for when",
 			list: func(repo *LifecycleRepo, ctx context.Context) ([]models.AgentLifecycleHook, error) {
-				return repo.HooksForWhen(ctx, models.LifecycleBeforeRun)
+				return repo.HooksForWhen(ctx, models.LifecycleBeforeRun, "default")
 			},
 		},
 	}
@@ -426,9 +489,6 @@ func (r *lifecycleHookListTestRows) Columns() []string {
 
 func (r *lifecycleHookListTestRows) Close() error {
 	r.closeOnce.Do(func() {
-		if r.closed == nil {
-			r.closed = make(chan struct{})
-		}
 		close(r.closed)
 	})
 	return nil
@@ -492,7 +552,7 @@ func TestLifecycleRepo_HookListPathsPreserveQueryErrorContextAndCancellation(t *
 		{
 			name: "for when",
 			list: func(ctx context.Context) ([]models.AgentLifecycleHook, error) {
-				return repo.HooksForWhen(ctx, models.LifecycleBeforeRun)
+				return repo.HooksForWhen(ctx, models.LifecycleBeforeRun, "default")
 			},
 			queryError: "listing hooks for before_run:",
 		},
@@ -561,13 +621,9 @@ func TestLifecycleRepo_HooksForWhenExcludesArchivedAgentHooks(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	agentRepo := NewAgentRepo(db)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
 
 	live := createLifecycleTestAgent(t, agentRepo)
-	live.Enabled = true
-	if err := agentRepo.Update(ctx, live); err != nil {
-		t.Fatalf("enable live agent: %v", err)
-	}
 	archived := &models.Agent{
 		Name:         "Lifecycle Test Agent (archived)",
 		Description:  "fixture",
@@ -575,7 +631,7 @@ func TestLifecycleRepo_HooksForWhenExcludesArchivedAgentHooks(t *testing.T) {
 		Model:        "inherit",
 		Enabled:      true,
 	}
-	if err := agentRepo.Create(ctx, archived); err != nil {
+	if err := agentRepo.Create(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), archived); err != nil {
 		t.Fatalf("create archived agent: %v", err)
 	}
 
@@ -601,7 +657,7 @@ func TestLifecycleRepo_HooksForWhenExcludesArchivedAgentHooks(t *testing.T) {
 	}
 
 	// Before archive: both hooks are visible.
-	before, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun)
+	before, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun, "default")
 	if err != nil {
 		t.Fatalf("hooks for when (pre-archive): %v", err)
 	}
@@ -609,11 +665,11 @@ func TestLifecycleRepo_HooksForWhenExcludesArchivedAgentHooks(t *testing.T) {
 		t.Fatalf("expected both hooks before archive, got %+v", before)
 	}
 
-	if err := agentRepo.MarkArchived(ctx, archived.ID, live.ID, "duplicate"); err != nil {
+	if err := agentRepo.MarkArchived(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), archived.ID, live.ID, "duplicate"); err != nil {
 		t.Fatalf("mark archived: %v", err)
 	}
 
-	after, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun)
+	after, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun, "default")
 	if err != nil {
 		t.Fatalf("hooks for when (post-archive): %v", err)
 	}
@@ -625,10 +681,10 @@ func TestLifecycleRepo_HooksForWhenExcludesArchivedAgentHooks(t *testing.T) {
 	}
 
 	live.Enabled = false
-	if err := agentRepo.Update(ctx, live); err != nil {
+	if err := agentRepo.Update(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), live); err != nil {
 		t.Fatalf("disable live agent: %v", err)
 	}
-	disabled, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun)
+	disabled, err := repo.HooksForWhen(ctx, models.LifecycleBeforeRun, "default")
 	if err != nil {
 		t.Fatalf("hooks for when (disabled agent): %v", err)
 	}
@@ -642,7 +698,7 @@ func TestLifecycleRepo_ExecutionLifecycle(t *testing.T) {
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 
@@ -727,7 +783,7 @@ func TestLifecycleRepo_TaskRunFreshnessUsesRunHeadNotLateHookRows(t *testing.T) 
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Lifecycle Freshness", Category: models.CategoryActive, Status: models.StatusCompleted, Prompt: "p"}
@@ -772,7 +828,7 @@ func TestLifecycleRepo_IdempotencyKeyLookup(t *testing.T) {
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Idemp", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
@@ -810,7 +866,7 @@ func TestLifecycleRepo_ExecutionEvents(t *testing.T) {
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Trace", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
@@ -849,7 +905,7 @@ func TestLifecycleRepo_ListExecutionEventsForProjectFiltersOwnership(t *testing.
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	projectA := &models.Project{Name: "Lifecycle Repo Project A"}
 	if err := projectRepo.Create(ctx, projectA); err != nil {
@@ -916,7 +972,7 @@ func TestLifecycleRepo_GetExecutionForTaskProjectFiltersOwnership(t *testing.T) 
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	projectA := &models.Project{Name: "Lifecycle Execution Project A"}
 	if err := projectRepo.Create(ctx, projectA); err != nil {
@@ -999,7 +1055,7 @@ func TestLifecycleRepo_ListExecutionsForTask_NewestFirst(t *testing.T) {
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Order Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
@@ -1044,7 +1100,6 @@ func TestLifecycleRepo_ListExecutionsForTask_NewestFirst(t *testing.T) {
 	if len(list) != 3 {
 		t.Fatalf("expected 3 executions, got %d", len(list))
 	}
-	// Newest (summarize_activity) must be first (DESC ordering).
 	if list[0].SkillKey != "summarize_activity" {
 		t.Fatalf("expected newest execution first (summarize_activity), got %s", list[0].SkillKey)
 	}
@@ -1058,7 +1113,7 @@ func TestLifecycleRepo_ListExecutionsForTask_NewestFirst(t *testing.T) {
 
 func TestLifecycleRepo_ListExecutionsForTaskQueryPlanUsesTaskStartedIndex(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	plan := explainLifecycleRepoQueryPlan(t, db, listExecutionsForTaskSQL, "task-plan")
+	plan := explainLifecycleRepoQueryPlan(t, db, fmt.Sprintf(listExecutionsForTaskSQL, taskResourcePredicate(persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID), "lifecycle_executions.task_id", false)), "task-plan")
 	if !strings.Contains(plan, "idx_lifecycle_executions_task_started") {
 		t.Fatalf("lifecycle list plan = %q, want task started index", plan)
 	}
@@ -1072,7 +1127,7 @@ func TestLifecycleRepo_ListExecutionsForTaskPage_BoundedKeysetAndDirection(t *te
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Lifecycle Page Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
@@ -1184,7 +1239,7 @@ func TestLifecycleRepo_ListExecutionsForTaskPage_BoundedKeysetAndDirection(t *te
 
 func TestLifecycleRepo_ListExecutionsForTaskPage_LimitAndQueryPlan(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	plan := explainLifecycleRepoQueryPlan(t, db, listExecutionsForTaskPageSQL, "large-page-task", 51)
+	plan := explainLifecycleRepoQueryPlan(t, db, fmt.Sprintf(listExecutionsForTaskPageSQL, taskResourcePredicate(persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID), "lifecycle_executions.task_id", false)), "large-page-task", 51)
 	if !strings.Contains(plan, "idx_lifecycle_executions_task_started") {
 		t.Fatalf("lifecycle page plan = %q, want task started index", plan)
 	}
@@ -1195,7 +1250,7 @@ func TestLifecycleRepo_ListExecutionsForTaskPage_LimitAndQueryPlan(t *testing.T)
 		"older": listExecutionsForTaskOlderPageSQL,
 		"newer": listExecutionsForTaskNewerPageSQL,
 	} {
-		plan := explainLifecycleRepoQueryPlan(t, db, query, "large-page-task", "large-page-task", "cursor", 51)
+		plan := explainLifecycleRepoQueryPlan(t, db, fmt.Sprintf(query, taskResourcePredicate(persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID), "lifecycle_executions.task_id", false)), "large-page-task", "large-page-task", "cursor", 51)
 		if !strings.Contains(plan, "idx_lifecycle_executions_task_started") || strings.Contains(plan, "USE TEMP B-TREE FOR ORDER BY") {
 			t.Fatalf("lifecycle %s page plan = %q, want task started index without temporary sort", name, plan)
 		}
@@ -1204,7 +1259,7 @@ func TestLifecycleRepo_ListExecutionsForTaskPage_LimitAndQueryPlan(t *testing.T)
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Large Lifecycle Page", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
 	if err := taskRepo.Create(ctx, task); err != nil {
@@ -1264,7 +1319,7 @@ func TestLifecycleRepo_ListExecutionsForTask_DeterministicIDTieBreak(t *testing.
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Tie Order Test", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
@@ -1310,7 +1365,7 @@ func TestLifecycleRepo_IdempotencyAllowsRetryAfterFailure(t *testing.T) {
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Retry", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
@@ -1360,7 +1415,7 @@ func TestLifecycleRepo_HasNewerTaskRunUsesCreationOrderForSameSecondRuns(t *test
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{ProjectID: "default", Title: "Run order", Category: models.CategoryActive, Status: models.StatusPending, Prompt: "p"}
@@ -1471,7 +1526,7 @@ func TestLifecycleRepo_PatchExecutionOutputSkills(t *testing.T) {
 	agentRepo := NewAgentRepo(db)
 	taskRepo := NewTaskRepo(db, nil)
 	repo := NewLifecycleRepo(db)
-	ctx := context.Background()
+	ctx := persistence.WithMaintenanceOrg(context.Background(), models.DefaultOrgID)
 
 	agent := createLifecycleTestAgent(t, agentRepo)
 	task := &models.Task{

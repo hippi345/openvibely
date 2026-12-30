@@ -40,16 +40,16 @@ func TestTaskEditConflict(t *testing.T) {
 	require.Less(t, edit("Alice's edit"), 300)
 	require.Equal(t, http.StatusConflict, edit("Bob's draft"))
 	require.Equal(t, http.StatusConflict, htmxPut(e, path+project, form).Code)
-	got, err := h.taskRepo.GetByID(t.Context(), task.ID)
+	got, err := h.taskRepo.GetByID(targetOwnerContext(t), task.ID)
 	require.NoError(t, err)
 	require.Equal(t, "Alice's edit", got.Prompt)
 	require.Equal(t, 4, got.Priority)
 	form.Set("settings_hash", hash())
 	form.Set("prompt", "Fresh draft")
-	require.NoError(t, h.taskRepo.UpdateStatus(t.Context(), task.ID, models.StatusFailed))
+	require.NoError(t, h.taskRepo.UpdateStatus(targetOwnerContext(t), task.ID, models.StatusFailed))
 	r = htmxPut(e, path+project, form)
 	require.Less(t, r.Code, 400, r.Body.String())
-	got, err = h.taskRepo.GetByID(t.Context(), task.ID)
+	got, err = h.taskRepo.GetByID(targetOwnerContext(t), task.ID)
 	require.NoError(t, err)
 	require.Equal(t, "Fresh draft", got.Prompt)
 	require.Equal(t, models.StatusFailed, got.Status)
@@ -104,4 +104,31 @@ func TestTaskEditGoalConflict(t *testing.T) {
 	_, res = runAction[struct{}](t, e.h, e.ctx, "task.update.checked", args)
 	requireOK(t, res)
 	require.Equal(t, "Updated objective", e.h.loadTaskGoal(e.ctx, task.ID).Objective)
+}
+
+func TestTaskEditAutoPRRepository(t *testing.T) {
+	h, e, _, stores := setupTestHandlerWithStores(t)
+	p := createProject(t, h, "Edit repository")
+	task := createTask(t, h, p.ID, "Fork task", backlog)
+	read := func() *models.Task {
+		current, err := h.taskRepo.GetByID(targetOwnerContext(t), task.ID)
+		require.NoError(t, err)
+		return current
+	}
+	path := "/tasks/" + task.ID + "?project_id=" + p.ID
+	form := url.Values{"title": {task.Title}, "prompt": {task.Prompt}, "priority": {"3"}, "category": {"backlog"}, "settings_hash": {persistence.TaskSettingsFingerprint(read(), nil)}, "git_auto_action": {"create_pr"}, "auto_pr_target": {"project"}}
+	res := htmxPut(e, path, form)
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	require.NotNil(t, read().AutoPRTargetURL)
+	require.Empty(t, *read().AutoPRTargetURL)
+	form.Set("auto_pr_target", "inherit")
+	require.Equal(t, http.StatusConflict, htmxPut(e, path, form).Code)
+	form.Set("settings_hash", persistence.TaskSettingsFingerprint(read(), nil))
+	require.Equal(t, http.StatusOK, htmxPut(e, path, form).Code)
+	require.Nil(t, read().AutoPRTargetURL)
+	require.NoError(t, stores.Stores.TaskPullRequests.Upsert(targetOwnerContext(t), &models.TaskPullRequest{TaskID: task.ID, PRNumber: 7, PRURL: "https://github.com/team/repo/pull/7", PRState: "open"}))
+	form.Set("settings_hash", persistence.TaskSettingsFingerprint(read(), nil))
+	form.Set("auto_pr_target", "project")
+	require.Equal(t, http.StatusOK, htmxPut(e, path, form).Code)
+	require.Empty(t, *read().AutoPRTargetURL)
 }

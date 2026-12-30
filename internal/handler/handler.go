@@ -24,6 +24,7 @@ import (
 	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/remote"
 	"github.com/openvibely/openvibely/internal/service"
+	"github.com/openvibely/openvibely/internal/service/authz"
 	"github.com/openvibely/openvibely/internal/update"
 	"github.com/openvibely/openvibely/pkg/filecontent"
 	"github.com/openvibely/openvibely/web/static"
@@ -33,10 +34,12 @@ import (
 type Handler struct {
 	alertVideoThumbnails       filecontent.VideoThumbnails
 	taskPreferences            taskPreferenceHub
+	serverPreferences          taskPreferenceHub
 	remoteCatalogs             taskPreferenceHub
 	recentMerges               mergeConfirmations
 	providerCatalogFetch       func(context.Context, models.LLMConfig) ([]models.DiscoveredModel, error)
 	providerRefreshMu          sync.Mutex
+	providerKeyPreviews        map[string]providerKeyPreview
 	providerCatalogChanged     chan struct{}
 	providerCatalogRevision    string
 	providerRefresh            map[string]time.Time
@@ -47,6 +50,7 @@ type Handler struct {
 	diffChunks                 diffChunkCache
 	channelOAuthMu             sync.Mutex
 	channelOAuthFlows          map[string]channelOAuthFlow
+	xDesktopFlows              map[string]xDesktopFlow // protected by channelOAuthMu
 	runIdentities              persistence.RunIdentityStore
 	organizationSvc            *service.OrganizationService
 	projectAccessSvc           *service.ProjectAccessService
@@ -98,7 +102,6 @@ type Handler struct {
 	liveLimits                 livelimits.Limits
 	telegramService            *service.TelegramService
 	xAccounts                  *service.XAccounts
-	emailService               EmailServiceProvider
 	telegramAuthRepo           persistence.TelegramAuthStore
 	telegramUserProjectRepo    persistence.TelegramUserProjectStore
 	slackAuthRepo              persistence.SlackAuthStore
@@ -218,24 +221,8 @@ type SlackServiceProvider interface {
 	TestConnection(ctx context.Context) error
 }
 
-type EmailServiceProvider interface {
-	Start() error
-	Stop()
-	IsRunning() bool
-	ReloadFromSettings(ctx context.Context) error
-	TestConnection(ctx context.Context) error
-	GetConnectionStatus(ctx context.Context) service.EmailConnectionStatus
-	SendTaskCompletionToThread(ctx context.Context, to, inboundMessageID, references, subject, taskTitle, output, errMsg string)
-	SendChatResponse(ctx context.Context, task models.Task, output, errMsg string)
-	SendTaskCompletionNotification(ctx context.Context, task models.Task, output, errMsg string)
-}
-
 type channelEmailStatusProviderSetter interface {
-	SetEmailStatusProvider(func(context.Context) service.EmailConnectionStatus)
-}
-
-type channelEmailAuthRepoSetter interface {
-	SetEmailAuthRepo(persistence.EmailAuthStore)
+	SetEmailStatusProvider(func(context.Context, string) service.EmailConnectionStatus)
 }
 
 type channelWebhookRepoSetter interface {
@@ -316,9 +303,9 @@ func New(
 			schedulerSvc.SetSwarmPlannerStarter(swarmSvc)
 		}
 		if workerSvc != nil {
-			workerSvc.SetOnTaskComplete(func(task models.Task, executionErr error) {
+			workerSvc.SetOnTaskComplete(func(ctx context.Context, task models.Task, executionErr error) {
 				if models.IsSwarmChildRole(task.SwarmRole) && swarmSvc != nil {
-					if err := swarmSvc.OnChildCompleted(context.Background(), task.ID); err != nil {
+					if err := swarmSvc.OnChildCompleted(ctx, task.ID); err != nil {
 						applog.Infof("[swarm] completion callback failed task=%s role=%s: %v", task.ID, task.SwarmRole, err)
 					}
 				}
@@ -378,6 +365,9 @@ func New(
 	}
 	if taskSvc != nil {
 		taskSvc.SetBulkDeletionReservation(h.reserveTaskDeletion)
+		taskSvc.SetHiddenTaskStopHooks(func(ctx context.Context, projectID string) error {
+			return h.requireActionProject(ctx, projectID, authz.Edit)
+		}, h.stopHiddenTaskInputs)
 		taskSvc.SetQueuedTaskThreadFollowupHook(h.StartPendingTaskThreadFollowup)
 		taskSvc.SetTaskInputQueuedHook(h.publishTaskInputQueued)
 		taskSvc.SetTaskChainChangedHook(h.publishTaskChainChanged)
@@ -449,21 +439,23 @@ func (h *Handler) SetExecutionStreamHub(hub *events.ExecutionStreamHub) {
 }
 
 func (h *Handler) cancelActiveExecutionsAndPublish(ctx context.Context, taskID, operation string, cutoff int64) {
-	if h == nil || h.execRepo == nil {
-		return
-	}
-	cancelledIDs, err := h.execRepo.CancelActiveByTaskThroughHistoryOrderReturningIDs(ctx, taskID, cutoff)
-	if err != nil {
+	if err := h.stopExecutionsThrough(ctx, taskID, cutoff); err != nil {
 		applog.Infof("[handler] %s error cancelling active executions task=%s: %v", operation, taskID, err)
-		return
 	}
-	if len(cancelledIDs) == 0 {
-		return
+}
+
+func (h *Handler) stopExecutionsThrough(ctx context.Context, taskID string, cutoff int64) error {
+	if h == nil || h.execRepo == nil {
+		return nil
 	}
-	applog.Infof("[handler] %s cancelled %d active executions task=%s", operation, len(cancelledIDs), taskID)
-	for _, id := range cancelledIDs {
+	ids, err := h.execRepo.CancelActiveByTaskThroughHistoryOrderReturningIDs(ctx, taskID, cutoff)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
 		h.publishExecutionTerminal(id, models.ExecCancelled, "cancelled")
 	}
+	return nil
 }
 
 func (h *Handler) publishExecutionTerminal(execID string, status models.ExecutionStatus, errMsg string) {
@@ -494,9 +486,6 @@ func (h *Handler) SetSlackAuthRepo(repo persistence.SlackAuthStore) {
 // SetEmailAuthRepo sets the Email authorization repo for managing authorized senders.
 func (h *Handler) SetEmailAuthRepo(repo persistence.EmailAuthStore) {
 	h.emailAuthRepo = repo
-	h.wireChannelIntegrationSummaryDeps(h.slackSvc)
-	h.wireChannelIntegrationSummaryDeps(h.discordSvc)
-	h.wireChannelIntegrationSummaryDeps(h.telegramService)
 }
 
 // SetDiscordAuthRepo sets the Discord authorization repo for managing authorized users.
@@ -510,13 +499,6 @@ func (h *Handler) SetEmailTaskContextRepo(repo persistence.EmailTaskContextStore
 
 func (h *Handler) SetDiscordTaskContextRepo(repo persistence.DiscordTaskContextStore) {
 	h.discordTaskContextRepo = repo
-}
-
-func (h *Handler) SetEmailService(svc EmailServiceProvider) {
-	h.emailService = svc
-	h.wireChannelIntegrationSummaryDeps(h.slackSvc)
-	h.wireChannelIntegrationSummaryDeps(h.discordSvc)
-	h.wireChannelIntegrationSummaryDeps(h.telegramService)
 }
 
 func (h *Handler) SetSlackTaskContextRepo(repo persistence.SlackTaskContextStore) {
@@ -573,7 +555,7 @@ func (h *Handler) SetTaskCommitStatRepo(repo persistence.TaskCommitStatStore) {
 }
 
 func (h *Handler) newTaskPullRequestService() *service.TaskPullRequestService {
-	return service.NewTaskPullRequestService(h.githubSvc, h.taskPullRequestRepo).SetTaskCommitStatRepo(h.taskCommitStatRepo)
+	return service.NewTaskPullRequestService(h.githubSvc, h.taskPullRequestRepo).SetTaskRepo(h.taskRepo).SetTaskCommitStatRepo(h.taskCommitStatRepo)
 }
 
 func (h *Handler) SetGitHubPRFeedbackRepo(repo persistence.GitHubPRFeedbackStore) {
@@ -612,6 +594,9 @@ func (h *Handler) SetXRepositories(auth persistence.XAuthStore, contexts persist
 
 func (h *Handler) SetChannelMessageRouter(router *service.ChannelMessageRouter) {
 	h.channelMessageRouter = router
+	h.wireChannelIntegrationSummaryDeps(h.slackSvc)
+	h.wireChannelIntegrationSummaryDeps(h.discordSvc)
+	h.wireChannelIntegrationSummaryDeps(h.telegramService)
 }
 
 func (h *Handler) SetChannelTargetRepo(repo persistence.ChannelTargetStore) {
@@ -680,11 +665,8 @@ func (h *Handler) wireChannelIntegrationSummaryDeps(svc any) {
 	if v.Kind() == reflect.Pointer && v.IsNil() {
 		return
 	}
-	if setter, ok := svc.(channelEmailStatusProviderSetter); ok && h.emailService != nil {
-		setter.SetEmailStatusProvider(h.emailService.GetConnectionStatus)
-	}
-	if setter, ok := svc.(channelEmailAuthRepoSetter); ok {
-		setter.SetEmailAuthRepo(h.emailAuthRepo)
+	if setter, ok := svc.(channelEmailStatusProviderSetter); ok {
+		setter.SetEmailStatusProvider(h.channelMessageRouter.EmailProjectStatus)
 	}
 	if setter, ok := svc.(channelWebhookRepoSetter); ok {
 		setter.SetWebhookRepo(h.webhookRepo)
@@ -845,6 +827,8 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 	e.POST("/settings/account", h.AccountSettings)
 	e.GET("/organization", h.OrganizationPage)
 	e.POST("/organization", h.RenameOrganization)
+	e.POST("/organization/create", h.SelectOrganization)
+	e.POST("/organization/switch", h.SelectOrganization)
 	e.POST("/organization/invitations", h.CreateOrgInvitation)
 	e.POST("/organization/invitations/:id/revoke", h.RevokeOrgInvitation)
 	e.POST("/organization/members/:id", h.ChangeOrgMember)
@@ -923,9 +907,17 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 
 	// Tasks (project-scoped via ?project_id= query param)
 	e.GET("/tasks", h.workspacePage(h.ListTasks))
+	e.GET("/tasks/archive", h.workspacePage(h.TaskArchive))
+	for _, action := range []string{"pin", "unpin", "archive", "restore", "trash", "purge"} {
+		e.POST("/tasks/:taskId/"+action, h.taskLifecycle(action, false))
+		if action == "restore" || action == "trash" || action == "purge" {
+			e.POST("/tasks/archive/"+action, h.taskLifecycle(action, true))
+		}
+	}
 	e.GET("/tasks/new", h.NewTask)
 	e.GET("/api/tasks/tags", h.GetTaskTags)
 	e.GET("/api/tasks/git-branches", h.GetGitBranches)
+	e.GET("/api/tasks/git-targets", h.GetGitTargets)
 	e.GET("/tasks/presence", h.TaskTabPresence)
 	e.GET("/tasks/sidebar", h.workspacePage(h.TaskListPanel))
 	e.GET("/api/tasks/reference-catalog", h.GetTaskReferenceCatalog)
@@ -1060,6 +1052,8 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 	e.GET("/models", h.ListProviders) // Old bookmarks now open provider management.
 	e.GET("/providers", h.ListProviders)
 	e.POST("/providers", h.CreateProvider)
+	e.POST("/providers/preview", h.PreviewAPIKeyModels)
+	e.DELETE("/providers/preview", h.CancelProviderPreview)
 	e.GET("/providers/:id/settings", h.GetProviderSettings)
 	e.GET("/providers/:id/reconnect", h.ProviderReconnectModal)
 	e.POST("/providers/:id/settings", h.SaveProviderSettings)
@@ -1085,6 +1079,7 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 	e.POST("/models/oauth/setup", h.BeginModelOAuthSetup)
 	e.DELETE("/models/oauth/setup", h.CancelModelOAuthSetup)
 	e.GET("/models/oauth/setup/status", h.ModelOAuthSetupStatus)
+	e.GET("/models/oauth/setup/models", h.PreviewProviderModels)
 	e.GET("/models/:id/oauth/initiate", h.OAuthInitiate)
 	e.POST("/models/:id/oauth/disconnect", h.DisconnectModelOAuthConnection)
 	e.POST("/models/oauth/manual-complete", h.OAuthManualComplete)
@@ -1122,26 +1117,33 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 	e.GET("/channels", h.handleChannels)
 	e.DELETE("/channels/bulk", h.handleChannelsBulkDelete)
 	e.GET("/channels/github/runtime-settings", h.GitHubRuntimeSettingsFragment)
-	e.POST("/channels/telegram", h.handleTelegramSave)
-	e.POST("/channels/telegram/test", h.handleTelegramTest)
-	e.POST("/channels/telegram/remove", h.handleTelegramRemove)
-	e.POST("/channels/telegram/send-responses", h.handleTelegramSendResponses)
+	if !h.channelMessageRouter.ManagedBots() {
+		e.POST("/channels/telegram", h.handleTelegramSave)
+		e.POST("/channels/telegram/test", h.handleTelegramTest)
+		e.POST("/channels/telegram/remove", h.handleTelegramRemove)
+		e.POST("/channels/telegram/send-responses", h.handleTelegramSendResponses)
+	}
 	e.POST("/channels/github/configure", h.handleGitHubConfigure)
 	e.POST("/channels/github/identity", h.lookupPersonalGitHub)
 	e.GET("/channels/github/connect", h.handleGitHubConnect)
 	e.GET("/channels/github/callback", h.handleGitHubCallback)
 	e.POST("/channels/github/disconnect", h.handleGitHubDisconnect)
 	e.POST("/channels/github/remove", h.handleGitHubRemove)
-	e.POST("/channels/slack/configure", h.handleSlackConfigure)
-	e.GET("/channels/slack/connect", h.handleSlackConnect)
+	if !h.channelMessageRouter.ManagedBots() {
+		e.POST("/channels/slack/configure", h.handleSlackConfigure)
+		e.GET("/channels/slack/connect", h.handleSlackConnect)
+		e.POST("/channels/slack/disconnect", h.handleSlackDisconnect)
+		e.POST("/channels/slack/remove", h.handleSlackRemove)
+		e.POST("/channels/slack/test", h.handleSlackTest)
+		e.POST("/channels/discord/configure", h.handleDiscordConfigure)
+		e.POST("/channels/discord/remove", h.handleDiscordRemove)
+		e.POST("/channels/discord/test", h.handleDiscordTest)
+	}
 	e.GET("/channels/slack/callback", h.handleSlackCallback)
-	e.POST("/channels/slack/disconnect", h.handleSlackDisconnect)
-	e.POST("/channels/slack/remove", h.handleSlackRemove)
-	e.POST("/channels/slack/test", h.handleSlackTest)
-	e.POST("/channels/discord/configure", h.handleDiscordConfigure)
-	e.POST("/channels/discord/remove", h.handleDiscordRemove)
-	e.POST("/channels/discord/test", h.handleDiscordTest)
 	e.POST("/channels/x/oauth/start", h.xAccountsAPI)
+	e.POST("/channels/x/oauth/desktop", h.xAccountsAPI)
+	e.POST("/channels/x/oauth/status", h.xAccountsAPI)
+	e.GET("/channels/x/oauth/continue", h.xAccountsAPI)
 	e.GET("/channels/x/oauth/callback", h.xAccountsAPI)
 	e.GET("/channels/x/accounts", h.xAccountsAPI)
 	e.POST("/channels/x/accounts", h.xAccountsAPI)
@@ -1149,11 +1151,11 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 	e.POST("/channels/x/remove", h.handleXRemove)
 	e.POST("/channels/x/authorized-users", h.AddXAuthorizedUser)
 	e.DELETE("/channels/x/authorized-users/:id", h.RemoveXAuthorizedUser)
-	e.POST("/channels/email/configure", h.handleEmailConfigure)
-	e.POST("/channels/email/remove", h.handleEmailRemove)
-	e.POST("/channels/email/test", h.handleEmailTest)
+	e.GET("/channels/inbound", h.channelInbound)
+	e.POST("/channels/inbound", h.channelInbound)
 	e.GET("/channels/permissions", h.channelPermissions)
 	e.POST("/channels/permissions", h.channelPermissions)
+	e.POST("/channels/account", h.manageNativeChannel)
 	e.GET("/channels/outbound-targets", h.handleOutboundTargetsFragment)
 	e.GET("/channels/outbound-targets/card", h.handleOutboundTargetsCardFragment)
 	e.POST("/channels/outbound-targets/test-draft", h.handleOutboundTargetDraftTest)
@@ -1172,15 +1174,19 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 
 	// Telegram authorized users
 	e.POST("/channels/:channel/senders/:id", h.BindChannelSender)
-	e.GET("/channels/telegram/authorized-users", h.ListTelegramAuthorizedUsers)
-	e.POST("/channels/telegram/authorized-users", h.AddTelegramAuthorizedUser)
-	e.DELETE("/channels/telegram/authorized-users/:id", h.RemoveTelegramAuthorizedUser)
+	if !h.channelMessageRouter.ManagedBots() {
+		e.GET("/channels/telegram/authorized-users", h.ListTelegramAuthorizedUsers)
+		e.POST("/channels/telegram/authorized-users", h.AddTelegramAuthorizedUser)
+		e.DELETE("/channels/telegram/authorized-users/:id", h.RemoveTelegramAuthorizedUser)
+	}
 
 	// Slack authorized users
-	e.GET("/channels/slack/authorized-users", h.ListSlackAuthorizedUsers)
-	e.POST("/channels/slack/authorized-users", h.AddSlackAuthorizedUser)
-	e.POST("/channels/slack/authorized-users/:id/identity", h.BindSlackApplicationUser)
-	e.DELETE("/channels/slack/authorized-users/:id", h.RemoveSlackAuthorizedUser)
+	if !h.channelMessageRouter.ManagedBots() {
+		e.GET("/channels/slack/authorized-users", h.ListSlackAuthorizedUsers)
+		e.POST("/channels/slack/authorized-users", h.AddSlackAuthorizedUser)
+		e.POST("/channels/slack/authorized-users/:id/identity", h.BindSlackApplicationUser)
+		e.DELETE("/channels/slack/authorized-users/:id", h.RemoveSlackAuthorizedUser)
+	}
 
 	// Email authorized senders
 	e.GET("/channels/email/authorized-senders", h.ListEmailAuthorizedSenders)
@@ -1188,10 +1194,12 @@ func (h *Handler) RegisterRoutes(e *echo.Echo) {
 	e.DELETE("/channels/email/authorized-senders/:id", h.RemoveEmailAuthorizedSender)
 
 	// Discord authorized users
-	e.GET("/channels/discord/authorized-users", h.ListDiscordAuthorizedUsers)
-	e.POST("/channels/discord/authorized-users", h.AddDiscordAuthorizedUser)
-	e.POST("/channels/discord/authorized-users/:id/identity", h.BindDiscordApplicationUser)
-	e.DELETE("/channels/discord/authorized-users/:id", h.RemoveDiscordAuthorizedUser)
+	if !h.channelMessageRouter.ManagedBots() {
+		e.GET("/channels/discord/authorized-users", h.ListDiscordAuthorizedUsers)
+		e.POST("/channels/discord/authorized-users", h.AddDiscordAuthorizedUser)
+		e.POST("/channels/discord/authorized-users/:id/identity", h.BindDiscordApplicationUser)
+		e.DELETE("/channels/discord/authorized-users/:id", h.RemoveDiscordAuthorizedUser)
+	}
 
 	// Webhooks
 	e.POST("/channels/webhooks", h.HandleWebhookCreate)

@@ -102,7 +102,6 @@ type channelTaskActionHandlerOptions struct {
 	UploadsDir          string
 	ProjectID           string
 	TaskSvc             *TaskService
-	SwarmSvc            *SwarmService
 	TaskRepo            persistence.TaskStore
 	ExecRepo            persistence.ExecutionStore
 	ThreadInputRepo     persistence.ThreadInputStore
@@ -113,7 +112,6 @@ type channelTaskActionHandlerOptions struct {
 	CreatePreparedTask  func(context.Context, TaskCreationRequest, []models.LLMConfig) ([]models.Task, string, bool, error)
 	PersistTaskCreation TaskCreationPersistence
 	OnTasksCreated      func(context.Context, []TaskCreationRequest, []models.Task) error
-	OnSwarmCreated      func(context.Context, *models.Task) error
 }
 
 type channelGoalActionHandlerOptions struct {
@@ -390,8 +388,7 @@ type channelUtilityActionHandlerOptions struct {
 	DiscordStatus             func(context.Context) (DiscordConnectionStatus, error)
 	DiscordAuthRepo           persistence.DiscordAuthStore
 	XAccounts                 *XAccounts
-	EmailStatus               func(context.Context) EmailConnectionStatus
-	EmailAuthRepo             persistence.EmailAuthStore
+	EmailStatus               func(context.Context, string) EmailConnectionStatus
 	WebhookRepo               persistence.WebhookStore
 	ChannelTargets            channelTargetStore
 	PrepareImplementationTask func(context.Context, *models.AlertImplementationTaskInput) error
@@ -504,11 +501,8 @@ func runChannelCancelTaskAction(ctx context.Context, opts channelTaskActionHandl
 			return "", err
 		}
 	}
-	swarmSvc := opts.SwarmSvc
-	if swarmSvc == nil {
-		swarmSvc = swarmFromTaskService(opts.TaskSvc)
-	}
-	if task.SwarmRole == models.SwarmRoleParent && swarmSvc != nil {
+	swarmSvc := swarmFromTaskService(opts.TaskSvc)
+	if task.LegacySwarmParent() && swarmSvc != nil {
 		var pendingSweep func() error
 		if opts.ThreadInputRepo != nil {
 			pendingSweep = func() error { return opts.ThreadInputRepo.CancelPendingForTask(ctx, task.ID) }
@@ -525,6 +519,11 @@ func runChannelCancelTaskAction(ctx context.Context, opts channelTaskActionHandl
 		cancelErr = opts.TaskSvc.CancelTaskObservedWithPending(ctx, task, cancellationCutoff, pendingSweep)
 		if cancelErr != nil {
 			return "", cancelErr
+		}
+		if task.SharedWorker() && swarmSvc != nil {
+			if err := swarmSvc.OnChildCompleted(ctx, task.ID); err != nil {
+				applog.Infof("[channel-runtime] refresh cancelled worker task=%s: %v", task.ID, err)
+			}
 		}
 	} else {
 		return "", fmt.Errorf("task service not configured")
@@ -570,29 +569,6 @@ func buildChannelTaskActionHandlers(opts channelTaskActionHandlerOptions) map[st
 			})
 			return out, err
 
-		},
-		"create_swarm_task": func(ctx context.Context, input json.RawMessage) (string, error) {
-			var req SwarmTaskRuntimeInput
-			if err := chatcontrol.DecodeRuntimeToolInput(input, &req); err != nil {
-				return "", err
-			}
-			parent, summary, err := ExecuteCreateSwarmTaskRuntime(ctx, CreateSwarmTaskRuntimeOptions{ProjectID: opts.ProjectID, Input: req, SwarmSvc: opts.SwarmSvc, TaskSvc: opts.TaskSvc})
-			if err != nil {
-				return "", err
-			}
-			if opts.OnSwarmCreated != nil {
-				if err := opts.OnSwarmCreated(ctx, parent); err != nil {
-					return "", err
-				}
-			} else if opts.OnTasksCreated != nil {
-				if err := opts.OnTasksCreated(ctx, nil, []models.Task{*parent}); err != nil {
-					return "", err
-				}
-			}
-			if opts.Collector != nil {
-				opts.Collector.addCreated(summary)
-			}
-			return summary, nil
 		},
 		"edit_task": func(ctx context.Context, input json.RawMessage) (string, error) {
 			var req TaskEditRequest
@@ -730,6 +706,9 @@ func runChannelSendToTaskAction(ctx context.Context, opts channelThreadActionHan
 		}
 		return fmt.Sprintf("Error resolving task: %v", err), nil
 	}
+	if req.Mode == DeliveryMessage {
+		return PostTaskMessage(ctx, opts.TaskRepo, opts.ProjectID, task.ID, "", req.Message)
+	}
 	if req.Mode == DeliverySteer {
 		admission, err := opts.ChannelMessageRouter.FollowupContext(ctx, opts.ReplyContext)
 		if err != nil {
@@ -839,6 +818,9 @@ func buildChannelUtilityActionHandlers(opts channelUtilityActionHandlerOptions) 
 	handlers := map[string]chatcontrol.RuntimeActionHandler{
 		"list_tasks": func(ctx context.Context, input json.RawMessage) (string, error) {
 			return ExecuteListTasksTool(ctx, opts.TaskRepo, opts.ProjectID, input)
+		},
+		"wait_for_task": func(ctx context.Context, input json.RawMessage) (string, error) {
+			return WaitForProjectTask(ctx, opts.TaskRepo, opts.ProjectID, input)
 		},
 		"view_swarm": func(ctx context.Context, input json.RawMessage) (string, error) {
 			if opts.CallerTaskID != "" {
@@ -973,7 +955,7 @@ type channelStatusActionResponse struct {
 	Telegram               channelTelegramStatusActionSummary `json:"telegram"`
 	Discord                channelDiscordStatusActionSummary  `json:"discord"`
 	X                      channelXStatusActionSummary        `json:"x"`
-	Email                  channelEmailStatusActionSummary    `json:"email"`
+	Email                  ChannelStatusEmail                 `json:"email"`
 	Webhooks               channelWebhookStatusActionSummary  `json:"webhooks"`
 	OutboundTargets        channelTargetStatusActionSummary   `json:"outbound_message_targets"`
 }
@@ -1031,21 +1013,6 @@ type channelXStatusActionSummary struct {
 	SendResponses       bool   `json:"send_responses"`
 	LastError           string `json:"last_error,omitempty"`
 	AuthorizedUserCount int    `json:"authorized_user_count"`
-}
-
-type channelEmailStatusActionSummary struct {
-	Configured            bool   `json:"configured"`
-	Running               bool   `json:"running"`
-	Status                string `json:"status"`
-	Provider              string `json:"provider,omitempty"`
-	Address               string `json:"address,omitempty"`
-	IMAPHost              string `json:"imap_host,omitempty"`
-	IMAPPort              int    `json:"imap_port,omitempty"`
-	SMTPHost              string `json:"smtp_host,omitempty"`
-	SMTPPort              int    `json:"smtp_port,omitempty"`
-	SendResponses         bool   `json:"send_responses"`
-	SkipAttachments       bool   `json:"skip_attachments"`
-	AuthorizedSenderCount int    `json:"authorized_sender_count"`
 }
 
 type channelWebhookStatusActionSummary struct {
@@ -1122,7 +1089,7 @@ func channelListChannelsResult(ctx context.Context, opts channelUtilityActionHan
 		Discord:                    DiscordConnectionStatus{SendResponses: true},
 	}
 	if provider, ok := opts.GitHubConnection.(automationGitHubConnectionProvider); ok && provider != nil {
-		status, err := provider.GetConnectionStatus(ctx)
+		status, err := ProjectGitHubStatus(ctx, provider, projectID)
 		if err != nil {
 			return "", err
 		}
@@ -1147,8 +1114,7 @@ func channelListChannelsResult(ctx context.Context, opts channelUtilityActionHan
 		}
 		input.X = opts.XAccounts.ProjectStatus(ctx, projectID)
 		if opts.EmailStatus != nil {
-			input.Email = opts.EmailStatus(ctx)
-			input.EmailStatusProvided = true
+			input.Email = opts.EmailStatus(ctx, projectID)
 		}
 
 		if opts.SlackAuthRepo != nil {
@@ -1169,11 +1135,6 @@ func channelListChannelsResult(ctx context.Context, opts channelUtilityActionHan
 		if opts.XAccounts != nil && opts.XAccounts.base.authRepo != nil {
 			if count, err := opts.XAccounts.base.authRepo.CountByProject(ctx, projectID); err == nil {
 				input.AuthorizationCounts.XUsers = count
-			}
-		}
-		if opts.EmailAuthRepo != nil {
-			if count, err := opts.EmailAuthRepo.CountByProject(ctx, projectID); err == nil {
-				input.AuthorizationCounts.EmailSenders = count
 			}
 		}
 		if opts.WebhookRepo != nil {
@@ -1250,20 +1211,7 @@ func channelListChannelsResult(ctx context.Context, opts channelUtilityActionHan
 			LastError:           snapshot.X.LastError,
 			AuthorizedUserCount: snapshot.X.AuthorizedUserCount,
 		},
-		Email: channelEmailStatusActionSummary{
-			Configured:            snapshot.Email.Configured,
-			Running:               snapshot.Email.Running,
-			Status:                snapshot.Email.Status,
-			Provider:              snapshot.Email.Provider,
-			Address:               snapshot.Email.Address,
-			IMAPHost:              snapshot.Email.IMAPHost,
-			IMAPPort:              snapshot.Email.IMAPPort,
-			SMTPHost:              snapshot.Email.SMTPHost,
-			SMTPPort:              snapshot.Email.SMTPPort,
-			SendResponses:         snapshot.Email.SendResponses,
-			SkipAttachments:       snapshot.Email.SkipAttachments,
-			AuthorizedSenderCount: snapshot.Email.AuthorizedSenderCount,
-		},
+		Email: snapshot.Email,
 		Webhooks: channelWebhookStatusActionSummary{
 			Total:      snapshot.Webhooks.Total,
 			Active:     snapshot.Webhooks.Active,

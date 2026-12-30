@@ -49,7 +49,7 @@ func (s *GitHubService) publishTaskHistory(ctx context.Context, repo *GitHubRepo
 		return nil, fmt.Errorf("source repository URL is required")
 	}
 	var response *GitHubPublishBranchResult
-	if managed, err := s.managedOperation(ctx, repo, "publish_pr", "PublishBranch", req, &response); managed {
+	if managed, err := s.managedOperation(&ctx, repo, "publish_branch", "PublishBranch", req, &response); managed {
 		return response, err
 	}
 	token, err := s.createOperationAccessToken(ctx, githubAPIBaseURLForRepo(repo, s.apiBaseURL))
@@ -125,7 +125,7 @@ func (s *GitHubService) publishTaskHistory(ctx context.Context, repo *GitHubRepo
 		// fast-forward is rejected if the branch appeared after our check.
 		args = append(args, "--porcelain", "--force-with-lease="+ref+":")
 	}
-	out, err := s.runGit(ctx, dir, gitHubTokenEnvForURL(token, remote), append(args, remote, sha+":"+ref)...)
+	out, err := s.runGitWithToken(ctx, dir, token, remote, append(args, remote, sha+":"+ref)...)
 	if req.RequireNewBranch {
 		for _, line := range strings.Split(string(out), "\n") {
 			// Git reports an identical existing head as up to date (success).

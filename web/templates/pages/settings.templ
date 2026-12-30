@@ -59,6 +59,7 @@ func XAccountSelection(id string, revision int64) string {
 }
 
 type channelSettingsCard struct {
+	Native service.NativeAccount
 	X XAccountCard
 	Kind    string
 	Name    string
@@ -82,6 +83,10 @@ func channelSettingsCards(view ChannelsSettingsView) []channelSettingsCard {
 	}
 	// Outbound targets gate all outbound sends, so they stay first in every sort order.
 	pinned := len(cards)
+	for _, account := range view.NativeAccounts {
+		name := nativeName(account.Connection.Provider) + " " + account.Connection.DisplayName
+		cards = append(cards, channelSettingsCard{Kind: "native", Name: name, Native: account})
+	}
 	for _, account := range view.XAccounts {
 		cards = append(cards, channelSettingsCard{Kind: "x", Name: "X @" + account.Status.Username, X: account})
 	}
@@ -94,7 +99,6 @@ func channelSettingsCards(view ChannelsSettingsView) []channelSettingsCard {
 		{kind: "slack", name: "Slack", present: view.HasSlackChannel},
 		{kind: "telegram", name: "Telegram Bot", present: view.HasTelegramChannel},
 		{kind: "discord", name: "Discord", present: view.HasDiscordChannel},
-		{kind: "email", name: "Email", present: view.HasEmailChannel},
 	} {
 		if fixed.present {
 			cards = append(cards, channelSettingsCard{Kind: fixed.kind, Name: fixed.name})
@@ -110,8 +114,8 @@ func channelSettingsCards(view ChannelsSettingsView) []channelSettingsCard {
 			left, right = sortable[i].Name, sortable[j].Name
 		}
 		if left == right {
-			left = sortable[i].Kind + sortable[i].Webhook.ID
-			right = sortable[j].Kind + sortable[j].Webhook.ID
+			left = sortable[i].Kind + sortable[i].Webhook.ID + sortable[i].X.Selection
+			right = sortable[j].Kind + sortable[j].Webhook.ID + sortable[j].X.Selection
 		}
 		if view.Sort == "name_desc" {
 			return left > right
@@ -158,7 +162,7 @@ func channelConnectionStatusBadge(configured, connectedOrRunning bool, options c
 }
 
 func githubConnectionBadge(status service.GitHubConnectionStatus) channelStatusBadge {
-	return channelConnectionStatusBadge(status.Configured, status.Connected, channelStatusBadgeOptions{})
+	return channelConnectionStatusBadge(status.Configured, status.Connected, channelStatusBadgeOptions{ConfiguredLabel: status.PersonalStatus})
 }
 
 func githubPrivateKeyPlaceholder(hasPrivateKey bool) string {
@@ -199,14 +203,6 @@ func telegramChannelStatusText(isBotRunning bool) string {
 		return "Running"
 	}
 	return "Not Running"
-}
-
-func emailConnectionBadge(status service.EmailConnectionStatus) channelStatusBadge {
-	return channelConnectionStatusBadge(status.Configured, status.Running, channelStatusBadgeOptions{
-		ConfiguredLabel:    "Configured",
-		NotConfiguredLabel: "Not Connected",
-		NotConfiguredClass: "badge-warning",
-	})
 }
 
 func outboundTargetProjectSummary(targets []models.ChannelTarget) persistence.ChannelTargetProjectSummary {
@@ -295,13 +291,23 @@ templ settingsContent(view ChannelsSettingsView) {
 					@pageCreateIcon()
 				</button>
 				<ul tabindex="0" class="ov-menu ov-menu-actions ov-menu-scroll dropdown-content z-[100] menu w-48">
-					if !view.HasGitHubChannel {
+					if view.NativeAvailable {
+						<li><button type="button" onclick="document.getElementById('add-email').showModal()">Email mailbox</button></li>
+					}
+					if view.GitHubPersonal || !view.HasGitHubChannel {
 						<li>
 							<button type="button" onclick="openGitHubChannelFromMenu(event)">
 								GitHub
 							</button>
 						</li>
 					}
+if view.ManagedBots {
+ if view.NativeAvailable {
+ for _,provider:=range []string{"slack","telegram","discord"}{
+ <li><button type="button" data-add-bot={provider} onclick="closeAllDropdownMenus();document.getElementById('add-'+this.dataset.addBot).showModal()">{nativeName(provider)}</button></li>
+ }
+ }
+ }else{
 					if !view.HasSlackChannel {
 						<li>
 							<button type="button" onclick="openSlackChannelFromMenu(event)">
@@ -323,28 +329,20 @@ templ settingsContent(view ChannelsSettingsView) {
 							</button>
 						</li>
 					}
-					if !view.HasXChannel {
-						<li><button type="button" onclick="openXConfigModal()">X (formerly Twitter)</button></li>
-					}
-					if !view.HasEmailChannel {
-						<li>
-							<button type="button" onclick="openEmailChannelFromMenu(event)">
-								Email
-							</button>
-						</li>
-					}
+}
+					<li><button type="button" onclick="openXConfigModal()">X (formerly Twitter)</button></li>
 					<li>
 						<button type="button" onclick="openWebhookCreateModal(event)">
 							Webhook
 						</button>
 					</li>
-					if view.HasGitHubChannel && view.HasTelegramChannel && view.HasSlackChannel && view.HasDiscordChannel && view.HasXChannel && view.HasEmailChannel {
-						<li class="hidden"></li>
-					}
 				</ul>
 			</div>
 		</div>
-		@CardListToolbar(collectionToolbarConfigWithState("channels", channelCardListState(view)))
+		if view.ManageInbound {
+ @InboundMessages(view.CurrentProjectID,view.Inbound)
+ }
+ @CardListToolbar(collectionToolbarConfigWithState("channels", channelCardListState(view)))
 			<!-- Active Channels -->
 			<div id="channel-card-list" data-card-pagination-list>
 				<div class="grid gap-4">
@@ -352,16 +350,20 @@ templ settingsContent(view ChannelsSettingsView) {
 						if card.Kind == "outbound_targets" {
 							@OutboundTargetsCard(view.CurrentProjectID, outboundTargetProjectSummary(view.ChannelTargets), view.SendMessageExplicitTargets)
 						}
+						if card.Kind == "native" {
+							@nativeCard(view, card.Native)
+						}
 						if card.Kind == "x" {
-					<div class="card bg-base-100 shadow-sm border border-base-300 cursor-pointer hover:border-primary/40" data-channel-type="x" data-card-sort-name={ card.Name } data-card-select-id={ card.X.Selection } data-card-select-eligible="true" data-search-card data-search-text={ "X formerly Twitter mentions posts " + card.X.Status.Username } onclick="if (event.target !== this && event.target.closest('button, a, input, select, textarea, summary, details, label')) return; openXConfigModal()" hidden?={ !channelCardMatchesFilters(view, "x", card.X.Status.Configured, card.X.Status.Connected, "X formerly Twitter mentions posts " + card.X.Status.Username) }>
+					<div class="card bg-base-100 shadow-sm border border-base-300 cursor-pointer hover:border-primary/40" data-channel-type="x" data-card-sort-name={ card.Name } data-card-select-id={ card.X.Selection } data-card-select-eligible="true" data-search-card data-search-text={ "X formerly Twitter mentions posts " + card.X.Status.Username } onclick="if (event.target !== this && event.target.closest('button, a, input, select, textarea, summary, details, label')) return; openXConfigModal(this.dataset.cardSelectId)" hidden?={ !channelCardMatchesFilters(view, "x", card.X.Status.Configured, card.X.Status.Connected, "X formerly Twitter mentions posts " + card.X.Status.Username) }>
 						<div class="card-body p-5">
 							<div class="flex items-start justify-between gap-3">
 								<div><h3 class="card-title">X (formerly Twitter)</h3><p class="text-sm opacity-60">Receive authorized mentions and post replies using X API v2.</p></div>
 								@components.CardActionDropdown(components.CardActionDropdownConfig{Label: "More actions for X (formerly Twitter)", WrapperClass: "dropdown dropdown-end", MenuClass: "z-10 w-32", StopPropagation: true}) {
-										<li><button type="button" class="text-error" data-channel-delete-name={ card.Name } data-channel-delete-method="POST" data-channel-delete-url={ "/channels/x/remove?project_id=" + url.QueryEscape(view.CurrentProjectID) + "&selection=" + url.QueryEscape(card.X.Selection) } onclick="openDeleteChannelConfirmFromButton(this)">Delete</button></li>
+										<li><button type="button" data-selection={ card.X.Selection } onclick="openXConfigModal(this.dataset.selection)">Configure</button></li>
+										<li><button type="button" class="text-error" data-channel-delete-name={ "@" + card.X.Status.Username } data-channel-delete-method="POST" data-channel-delete-url={ "/channels/x/remove?project_id=" + url.QueryEscape(view.CurrentProjectID) + "&selection=" + url.QueryEscape(card.X.Selection) } onclick="openDeleteChannelConfirmFromButton(this)">Delete</button></li>
 									}
 							</div>
-							<div class="mt-3 flex gap-2">
+							<div class="mt-3 flex flex-wrap gap-2">
 								<span class="badge badge-sm badge-outline">Global</span>
 							if card.X.RequiresReconnect {
 								<span class="badge badge-warning">Reconnect required</span>
@@ -427,7 +429,7 @@ templ settingsContent(view ChannelsSettingsView) {
 								if view.GitHubStatus.Connected {
 									<p class="text-sm opacity-60">Connected with personal access token.</p>
 								} else {
-									<p class="text-sm opacity-60">Add a personal access token to import repositories and create pull requests.</p>
+									<p class="text-sm opacity-60">Use a personal access token to import repositories and create pull requests.</p>
 								}
 							} else {
 								if view.GitHubStatus.Connected {
@@ -669,48 +671,6 @@ templ settingsContent(view ChannelsSettingsView) {
 						</div>
 					</div>
 				}
-						if card.Kind == "email" {
-					<div
-						class="card bg-base-100 shadow-sm border border-base-300 cursor-pointer hover:border-primary/40 hover:shadow-md transition-all"
-						data-channel-type="email"
-						data-card-sort-name="Email"
-						data-card-select-id="channel:email"
-						data-card-select-eligible="true"
-						hidden?={ !channelCardMatchesFilters(view, "email", view.EmailStatus.Configured, view.EmailStatus.Running, "Email "+view.EmailStatus.Address) }
-						data-search-card
-						data-search-text={ "Email " + view.EmailStatus.Address }
-						onclick="if (event.target !== this && event.target.closest('button, a, input, select, textarea, summary, details, label')) return; openEmailConfigModal()"
-					>
-						<div class="card-body relative">
-							<div class="absolute top-4 right-4" onclick="event.stopPropagation()">
-								@components.CardActionDropdown(components.CardActionDropdownConfig{Label: "More actions for Email"}) {
-										<li><button type="button" onclick="openEmailConfigModal()">Edit</button></li>
-										<li><button type="button" hx-post="/channels/email/test" hx-target="#test-result-email" hx-swap="innerHTML">Test Connection</button></li>
-										<li><button type="button" class="text-error" onclick="openDeleteChannelConfirm('Email', '/channels/email/remove', 'POST')">Delete</button></li>
-								}
-							</div>
-							<div class="pr-12">
-								<h3 class="font-bold flex items-center gap-2">
-									<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8m-18 8h18a2 2 0 002-2V8a2 2 0 00-2-2H3a2 2 0 00-2 2v6a2 2 0 002 2z"></path></svg>
-									Email
-								</h3>
-								<p class="text-sm opacity-60">Poll a dedicated IMAP inbox and reply by SMTP.</p>
-								if view.EmailStatus.Address != "" {
-									<p class="text-sm opacity-60">Inbox: { view.EmailStatus.Address }</p>
-								}
-								<div class="mt-2 flex items-center gap-2">
-									<span class="text-sm opacity-60">Authorized senders:</span>
-									<span class="badge badge-sm badge-ghost">{ fmt.Sprintf("%d sender(s)", len(view.EmailAuthorizedSenders)) }</span>
-								</div>
-								<div class="mt-3 flex items-center gap-2">
- <span class="badge badge-sm badge-outline">Global</span>
-									<span class={ "badge badge-sm", emailConnectionBadge(view.EmailStatus).Class }>{ emailConnectionBadge(view.EmailStatus).Label }</span>
-								</div>
-								<div id="test-result-email" class="mt-2"></div>
-							</div>
-						</div>
-					</div>
-				}
 						if card.Kind == "webhook" {
 							{{ wh := card.Webhook }}
 							<!-- Webhook Card -->
@@ -790,7 +750,7 @@ templ settingsContent(view ChannelsSettingsView) {
 				</div>
 			</div>
 			@CardPaginationStatusWithBoundary(view.WebhooksHasMore)
-			if !view.HasGitHubChannel && !view.HasTelegramChannel && !view.HasSlackChannel && !view.HasDiscordChannel && !view.HasXChannel && !view.HasEmailChannel && len(view.Webhooks) == 0 && view.WebhooksPageOffset == 0 && view.WebhooksSearch == "" {
+			if !view.HasGitHubChannel && !view.HasTelegramChannel && !view.HasSlackChannel && !view.HasDiscordChannel && !view.HasXChannel && len(view.NativeAccounts) == 0 && len(view.Webhooks) == 0 && view.WebhooksPageOffset == 0 && view.WebhooksSearch == "" {
 					<div class="card bg-base-100 shadow-sm border border-dashed border-base-300" data-search-empty-state data-search-card data-search-text="No channels added yet">
 						<div class="card-body">
 							<h3 class="font-semibold">No channels added yet</h3>
@@ -798,7 +758,20 @@ templ settingsContent(view ChannelsSettingsView) {
 						</div>
 					</div>
 				}
-			@OutboundTargetsModal(view.CurrentProjectID, view.ChannelTargets, view.XAccounts, view.SendMessageExplicitTargets)
+			if view.NativeAvailable {
+				@nativeDialog(view.CurrentProjectID,"email",service.NativeAccount{})
+ if view.ManagedBots {
+ for _,provider:=range []string{"slack","telegram","discord"}{
+ @nativeDialog(view.CurrentProjectID,provider,service.NativeAccount{})
+ }
+ }
+			}
+			for _, account := range view.NativeAccounts {
+				if account.GitHub==nil {
+     @nativeDialog(view.CurrentProjectID,account.Connection.Provider,account)
+    }
+			}
+			@OutboundTargetsModal(view.CurrentProjectID, view.ChannelTargets, view.XAccounts, view.SendMessageExplicitTargets,view.NativeAccounts...)
 			<dialog id="delete_channel_confirm_modal" class="modal">
 				<div class="modal-box">
 					<button data-tooltip-disabled type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" onclick="closeDeleteChannelConfirm()" aria-label="Close delete confirmation">
@@ -806,7 +779,7 @@ templ settingsContent(view ChannelsSettingsView) {
 					</button>
 					<h3 class="font-bold text-lg text-error pr-10">Delete Channel</h3>
 					<p class="py-4">
-						Are you sure you want to delete <span id="delete_channel_name" class="font-semibold">this channel</span>? This action cannot be undone.
+						<span id="delete_channel_prompt">Are you sure you want to delete</span> <span id="delete_channel_name" class="font-semibold">this channel</span><span id="delete_channel_scope"></span>? This action cannot be undone.
 					</p>
 					<div class="modal-action">
 						<button type="button" class="btn" onclick="closeDeleteChannelConfirm()">Cancel</button>
@@ -820,49 +793,15 @@ templ settingsContent(view ChannelsSettingsView) {
 			<dialog id="x_config_modal" class="modal">
 				<div class="modal-box max-w-2xl">
 					<button data-tooltip-disabled type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" onclick="closeXConfigModal()" aria-label="Close X configuration"><svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
-					<h3 class="font-bold text-lg mb-2">Configure X (formerly Twitter)</h3>
-					<div class="alert alert-info text-sm mb-4"><span>X requires OAuth 2.0 with PKCE. Ask an administrator to connect the account using the X OAuth setup API.</span></div>
-					<div class="divider">Authorized mention authors for this project</div>
-<p class="text-sm opacity-70">An administrator must verify the numeric X account ID before binding it to an application user. With login disabled, leave the application user ID blank to use the default local user. Verify the sender on each receiving X account.</p>
-					<form method="post" action="/channels/x/authorized-users" hx-post="/channels/x/authorized-users" hx-swap="none" class="flex gap-2">
-						if models.IsAggregateProject(view.CurrentProjectID) {
- <select name="project_id" class="select select-bordered" required aria-label="Project">
- <option value="">Choose project</option>
- for _, project := range templateui.ProjectOptions(ctx) {
- <option value={ project.ID }>{ project.Name }</option>
- }
- </select>
- } else {
- <input type="hidden" name="project_id" value={ view.CurrentProjectID }/>
- }
- <input class="input input-bordered flex-1" name="x_user_id" inputmode="numeric" placeholder="Numeric X user ID" required/><input class="input input-bordered flex-1" name="x_username" placeholder="Username (optional)"/><input class="input input-bordered flex-1" name="application_user_id" aria-label="Verified application user ID" placeholder="Application user ID (required with authentication)"/><button class="btn btn-secondary" type="submit">Add</button>
-					</form>
-					<div class="mt-3 space-y-2">
-						for _, user := range view.XAuthorizedUsers {
-							<div data-x-authorized-user-id={ user.ID } data-x-authorized-project-id={ user.ProjectID } data-x-user-id={ user.XUserID } data-x-username={ user.Username } class="flex items-center justify-between rounded-box bg-base-200 px-3 py-2">
-								<span>
-								if user.Username != "" {
-									<span>{ "@" + user.Username + " " }</span>
-								}
-								<span class="opacity-60">ID { user.XUserID }</span>
- @components.ProjectBadge(user.ProjectID, true)
- if user.ApplicationUserID != "" {
- <span class="ml-2 text-xs">Application user: { user.ApplicationUserID }</span>
- } else {
- <span class="ml-2 text-xs">Unbound — remove and add again</span>
- }
-							</span>
-							<button class="btn btn-ghost btn-xs text-error" hx-delete={ "/channels/x/authorized-users/" + user.ID + "?project_id=" + user.ProjectID } hx-swap="none">Delete</button>
-						</div>
-					}
-						if len(view.XAuthorizedUsers) == 0 {
-							<p class="text-sm opacity-60">No users authorized. Inbound mentions are denied until a user is added.</p>
-					}
-				</div>
+					<h3 class="font-bold text-lg mb-2 pr-10">Configure X (formerly Twitter)</h3>
+					@xConsentForm(view.CurrentProjectID, view.Projects)
+					@xAuthorizedAuthors(view)
 				</div>
 				<form method="dialog" class="modal-backdrop"><button onclick="closeXConfigModal()">close</button></form>
 			</dialog>
+			@templ.Raw("<script>" + xSettingsJS + "</script>")
 			<!-- Channel Configuration Modal -->
+if !view.ManagedBots {
 		<dialog id="channel_modal" class="modal">
 			<div class="modal-box max-w-2xl">
 				<button data-tooltip-disabled type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" onclick="closeChannelConfigModal('channel_modal')" aria-label="Close channel configuration">
@@ -984,6 +923,7 @@ templ settingsContent(view ChannelsSettingsView) {
 				<button>close</button>
 			</form>
 		</dialog>
+}
 		<dialog id="github_config_modal" class="modal">
 			<div class="modal-box max-w-2xl">
 				<button data-tooltip-disabled type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" onclick="closeChannelConfigModal('github_config_modal')" aria-label="Close GitHub configuration">
@@ -991,6 +931,17 @@ templ settingsContent(view ChannelsSettingsView) {
 				</button>
 				<h3 class="font-bold text-lg mb-4 pr-10">Configure GitHub</h3>
 				<form id="github_config_form" method="post" action={ "/channels/github/configure?project_id=" + view.CurrentProjectID } hx-post={ "/channels/github/configure?project_id=" + view.CurrentProjectID } hx-swap="none">
+     if view.GitHubPersonal {
+      <input type="hidden" name="github_named" value="0"/>
+      <input type="hidden" name="github_original_default" value="off"/>
+      <input type="hidden" name="github_connection_id"/>
+      <div id="github_channel_details" hidden>
+       <label class="form-control mb-3"><span class="label"><span class="label-text">Connection name</span></span>
+        <input class="input input-bordered" name="github_name" maxlength="120" placeholder="Work GitHub"/>
+       </label>
+       <label class="label justify-start gap-2 mb-3"><input type="checkbox" name="github_default" class="checkbox checkbox-sm"/>Default for new projects</label>
+      </div>
+     }
 					<div class="form-control mb-4">
 						<label class="label"><span class="label-text">Authentication</span></label>
 						<select id="github_auth_mode" name="github_auth_mode" class="select select-bordered w-full" onchange="toggleGitHubAuthMode(this.value)">
@@ -1020,7 +971,6 @@ templ settingsContent(view ChannelsSettingsView) {
 							@components.SecretInput(components.SecretInputConfig{
 								ID:           "github_pat",
 								Name:         "github_pat",
-								Value:        view.GitHubPATValue,
 								Class:        "input input-bordered w-full pr-10 font-mono text-xs",
 								Placeholder:  githubPATPlaceholder(view.GitHubHasPAT),
 								AutoComplete: "off",
@@ -1029,7 +979,7 @@ templ settingsContent(view ChannelsSettingsView) {
 						</div>
 					</div>
 					if view.GitHubPersonal {
-						<input type="hidden" name="github_revision" value={ view.GitHubRevision }/>
+						<input type="hidden" name="github_revision" value={ view.GitHubRevision } data-original={ view.GitHubRevision }/>
 						<div id="github_commit_identity" class="mb-4">
 							<div class="form-control mb-3">
 								<label class="label" for="github_author_name"><span class="label-text">Commit author</span></label>
@@ -1043,6 +993,9 @@ templ settingsContent(view ChannelsSettingsView) {
 						</div>
 					}
 					<div id="github_app_section">
+      if view.GitHubPersonal {
+       <label id="github_installation_field" class="form-control mb-3" hidden><span class="label"><span class="label-text">Installation ID</span></span><input name="github_installation" class="input input-bordered" inputmode="numeric"/></label>
+      }
 						<div class="alert mb-3 text-sm">
 							GitHub App mode is for advanced/cloud deployments where one app installation is shared by your deployment.
 						</div>
@@ -1062,7 +1015,7 @@ templ settingsContent(view ChannelsSettingsView) {
 									name="github_app_private_key"
 									class="textarea textarea-bordered h-40 w-full pr-10 font-mono text-xs secret-textarea-masked"
 									placeholder={ githubPrivateKeyPlaceholder(view.GitHubHasPrivateKey) }
-								>{ view.GitHubPrivateKeyValue }</textarea>
+								></textarea>
 								<button
 									type="button"
 									class="password-toggle-btn btn btn-ghost btn-sm absolute right-1 top-2 h-8 min-h-0 px-2"
@@ -1110,6 +1063,9 @@ templ settingsContent(view ChannelsSettingsView) {
 					<div class="modal-action sticky bottom-0 z-10 border-t border-base-300 bg-base-100 py-3">
 						<button type="button" class="btn" onclick="closeChannelConfigModal('github_config_modal')">Cancel</button>
 						<button type="submit" class="btn btn-primary">Save GitHub Settings</button>
+      if view.GitHubPersonal {
+       <button type="submit" name="github_disconnect" value="1" class="btn btn-ghost text-error mr-auto order-first" hidden formnovalidate onclick="return confirm('Disconnect this GitHub channel? Projects using it will lose access.')">Disconnect</button>
+      }
 					</div>
 				</form>
 			</div>
@@ -1117,6 +1073,7 @@ templ settingsContent(view ChannelsSettingsView) {
 				<button>close</button>
 			</form>
 		</dialog>
+if !view.ManagedBots {
 		<dialog id="slack_config_modal" class="modal">
 			<div class="modal-box max-w-2xl">
 				<button data-tooltip-disabled type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" onclick="closeChannelConfigModal('slack_config_modal')" aria-label="Close Slack configuration">
@@ -1297,130 +1254,9 @@ templ settingsContent(view ChannelsSettingsView) {
 			</div>
 			<form method="dialog" class="modal-backdrop"><button onclick="closeChannelConfigModal('discord_config_modal')">close</button></form>
 		</dialog>
-			<dialog id="email_config_modal" class="modal">
-				<div class="modal-box max-w-2xl">
-					<button data-tooltip-disabled type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" onclick="closeChannelConfigModal('email_config_modal')" aria-label="Close Email configuration">
-						<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-					</button>
-					<h3 class="font-bold text-lg mb-4 pr-10">Configure Email</h3>
-					<form id="email_config_form" method="post" action={ "/channels/email/configure?project_id=" + view.CurrentProjectID } hx-post={ "/channels/email/configure?project_id=" + view.CurrentProjectID } hx-swap="none">
-						<div class="alert alert-info mb-4 text-sm">
-							<div>
-								<p class="font-semibold">Use a dedicated inbox</p>
-								<p class="mt-1 opacity-80" id="email_provider_help">Use an app password where your email provider requires one. Inbound messages are accepted only from authorized senders.</p>
-							</div>
-						</div>
-						<div class="form-control mb-3">
-							<label class="label"><span class="label-text">Provider</span></label>
-							<select id="email_provider" name="email_provider" class="select select-bordered w-full" onchange="setEmailProviderPreset(this.value, false)">
-								for _, preset := range service.EmailProviderPresets() {
-								<option
-									value={ preset.Key }
-									data-imap-host={ preset.IMAPHost }
-									data-imap-port={ fmt.Sprintf("%d", preset.IMAPPort) }
-									data-smtp-host={ preset.SMTPHost }
-									data-smtp-port={ fmt.Sprintf("%d", preset.SMTPPort) }
-									data-help={ preset.HelpText }
-									if view.EmailStatus.Provider == preset.Key {
-										selected
-									}
-								>{ preset.Label }</option>
-								}
-							</select>
-						</div>
-						<div class="form-control mb-3">
-							<label class="label"><span class="label-text">Email Address</span></label>
-							<input type="email" name="email_address" class="input input-bordered" value={ view.EmailStatus.Address } placeholder="bot@example.com"/>
-						</div>
-						<div class="form-control mb-3">
-							<label class="label"><span class="label-text">App Password</span></label>
-							@components.SecretInput(components.SecretInputConfig{ID: "email_password", Name: "email_password", Value: view.EmailPasswordValue, Class: "input input-bordered w-full pr-10 font-mono text-xs", Placeholder: slackSecretPlaceholder(view.EmailPasswordValue != "", "App password"), AutoComplete: "off", AriaLabel: "Toggle email password visibility"})
-						</div>
-					<details
-						id="email_advanced_details"
-						class="collapse collapse-arrow bg-base-200 mb-3"
-						if view.EmailStatus.Provider == service.EmailProviderCustom {
-							open
-						}
-					>
-							<summary class="collapse-title text-sm font-medium">Advanced IMAP/SMTP settings</summary>
-							<div class="collapse-content grid grid-cols-1 md:grid-cols-2 gap-3">
-								<div class="form-control">
-									<label class="label"><span class="label-text">IMAP Host</span></label>
-									<input id="email_imap_host" type="text" name="email_imap_host" class="input input-bordered" value={ view.EmailStatus.IMAPHost } oninput="markEmailProviderCustom()"/>
-								</div>
-								<div class="form-control">
-									<label class="label"><span class="label-text">IMAP Port</span></label>
-									<input id="email_imap_port" type="number" name="email_imap_port" class="input input-bordered" value={ fmt.Sprintf("%d", view.EmailStatus.IMAPPort) } oninput="markEmailProviderCustom()"/>
-								</div>
-								<div class="form-control">
-									<label class="label"><span class="label-text">SMTP Host</span></label>
-									<input id="email_smtp_host" type="text" name="email_smtp_host" class="input input-bordered" value={ view.EmailStatus.SMTPHost } oninput="markEmailProviderCustom()"/>
-								</div>
-								<div class="form-control">
-									<label class="label"><span class="label-text">SMTP Port</span></label>
-									<input id="email_smtp_port" type="number" name="email_smtp_port" class="input input-bordered" value={ fmt.Sprintf("%d", view.EmailStatus.SMTPPort) } oninput="markEmailProviderCustom()"/>
-								</div>
-							</div>
-						</details>
-						<div class="form-control mb-3">
-							<label class="label"><span class="label-text">Poll interval seconds</span></label>
-							<input type="number" min="5" name="email_poll_interval_seconds" class="input input-bordered" value={ view.EmailPollIntervalSeconds }/>
-						</div>
-						if view.CurrentProjectID != "" {
-							<div class="divider"></div>
-							<h4 class="font-semibold text-sm mb-2 flex items-center gap-2">Authorized Senders</h4>
-							<p class="text-xs opacity-50 mb-3">Authorized email senders are scoped to this project. If no senders are configured, access is denied until authorized senders are added. Outbound Message Targets remain project-specific.</p>
-							@components.EmailAuthorizedSendersList(view.EmailAuthorizedSenders, view.CurrentProjectID)
-						}
-						<div class="divider"></div>
-						<div class="space-y-2 mb-4">
-							<label class="label cursor-pointer justify-start gap-3">
-							<input
-								type="checkbox"
-								class="toggle toggle-primary"
-								name="email_send_responses"
-								value="true"
-								if view.EmailSendResponses {
-									checked
-								}
-							/>
-								<span class="label-text">Send task completion/failure replies by email</span>
-							</label>
-							<label class="label cursor-pointer justify-start gap-3">
-							<input
-								type="checkbox"
-								class="toggle toggle-primary"
-								name="email_skip_attachments"
-								value="true"
-								if view.EmailSkipAttachments {
-									checked
-								}
-							/>
-								<span class="label-text">Skip incoming attachments</span>
-							</label>
-							<label class="label cursor-pointer justify-start gap-3">
-							<input
-								type="checkbox"
-								class="toggle toggle-primary"
-								name="email_mark_existing_seen_on_start"
-								value="true"
-								if view.EmailMarkExistingSeenOnStart {
-									checked
-								}
-							/>
-								<span class="label-text">Mark existing unread messages seen on start</span>
-							</label>
-						</div>
-						<div class="modal-action">
-							<button type="button" class="btn" onclick="closeChannelConfigModal('email_config_modal')">Cancel</button>
-							<button type="submit" class="btn btn-primary">Save Email Settings</button>
-						</div>
-					</form>
-				</div>
-				<form method="dialog" class="modal-backdrop"><button>close</button></form>
-			</dialog>
+}
 		@webhookEditor(view)
+
 	<style>
 		.secret-textarea-masked {
 			-webkit-text-security: disc;
@@ -1439,6 +1275,9 @@ templ settingsContent(view ChannelsSettingsView) {
                     }
                     pendingDeleteChannelURL = target.pathname + target.search;
 					pendingDeleteChannelMethod = method || 'POST';
+					var isX = target.pathname === '/channels/x/remove';
+					document.getElementById('delete_channel_prompt').textContent = isX ? 'Are you sure you want to disconnect' : 'Are you sure you want to delete';
+					document.getElementById('delete_channel_scope').textContent = isX ? ' from all assigned projects' : '';
 					var nameEl = document.getElementById('delete_channel_name');
 					if (nameEl) nameEl.textContent = name || 'this channel';
 					document.getElementById('delete_channel_confirm_modal')?.showModal();
@@ -1518,7 +1357,7 @@ templ settingsContent(view ChannelsSettingsView) {
 				} else if (type === 'discord') {
 					openDiscordConfigModal();
 				} else if (type === 'email') {
-					openEmailConfigModal();
+					document.getElementById('add-email')?.showModal();
 				}
 			}
 				function closeAllDropdownMenus() {
@@ -1528,9 +1367,10 @@ templ settingsContent(view ChannelsSettingsView) {
 					});
 				}
 
-			function openXConfigModal() {
+			function openXConfigModal(selection) {
+				closeAllDropdownMenus();
 				const modal = document.getElementById('x_config_modal');
-				if (modal) modal.showModal();
+				if (modal) modal.openAccount(selection);
 			}
 			function closeXConfigModal() {
 				const modal = document.getElementById('x_config_modal');
@@ -1550,8 +1390,8 @@ templ settingsContent(view ChannelsSettingsView) {
 
 			function openGitHubChannelFromMenu(event) {
 				if (event) event.stopPropagation();
-				closeAllDropdownMenus();
-				openGitHubConfigModal();
+				window.closeAllDropdownMenus?.();
+				openGitHubConfigModal({});
 			}
 
 				function openSlackChannelFromMenu(event) {
@@ -1566,25 +1406,57 @@ templ settingsContent(view ChannelsSettingsView) {
 					openDiscordConfigModal();
 				}
 
-				function openEmailChannelFromMenu(event) {
-					if (event) event.stopPropagation();
-					closeAllDropdownMenus();
-					openEmailConfigModal();
-				}
 
 			function closeChannelConfigModal(dialogID) {
 				const modal = document.getElementById(dialogID);
 				if (modal && modal.open) modal.close();
 			}
 
-			function openGitHubConfigModal() {
+			function openNativeCard(el) {
+                const card = el.closest('[data-modal]');
+                if (card.dataset.github) openGitHubConfigModal(JSON.parse(card.dataset.github));
+                else document.getElementById(card.dataset.modal).showModal();
+            }
+
+            function openGitHubConfigModal(channel) {
 				const modal = document.getElementById('github_config_modal');
 				if (!modal) return;
-				const modeSelect = document.getElementById('github_auth_mode');
+				const form = document.getElementById('github_config_form');
+                const fields = form.elements;
+                const modeSelect = fields.github_auth_mode;
+                form.reset();
+                if (fields.github_named) {
+                    const editing = !!channel?.ID;
+                    fields.github_named.value = channel ? '1' : '0';
+                    fields.github_connection_id.value = channel?.ID || '';
+                    fields.github_original_default.value = channel?.Default ? 'on' : 'off';
+                    document.getElementById('github_channel_details').hidden = !channel;
+                    document.getElementById('github_installation_field').hidden = !channel;
+                    fields.github_name.required = !!channel;
+                    fields.github_revision.value = channel ? channel.Revision || 0 : fields.github_revision.dataset.original;
+                    fields.github_disconnect.hidden = !editing || !channel.Enabled;
+                    fields.github_api_endpoint.readOnly = editing;
+                    fields.github_app_id.readOnly = fields.github_installation.readOnly = editing;
+                    if (channel) {
+                        fields.github_name.value = channel.Name || '';
+                        fields.github_default.checked = !!channel.Default;
+
+                        fields.github_api_endpoint.value = channel.API || '';
+                        fields.github_author_name.value = channel.AuthorName || '';
+                        fields.github_author_email.value = channel.AuthorEmail || '';
+                        fields.github_app_id.value = channel.AppID || '';
+                        fields.github_app_slug.value = channel.AppSlug || '';
+                        fields.github_installation.value = channel.Installation || '';
+                        modeSelect.value = channel.Mode || 'pat';
+                        fields.github_pat.placeholder = channel.Enabled ? 'Leave blank to keep the existing token' : 'Paste a GitHub personal access token';
+                        fields.github_app_private_key.placeholder = channel.Enabled ? 'Leave blank to keep the existing key' : 'Paste your GitHub App private key (PEM format)';
+                    }
+                    for (const opt of modeSelect.options) opt.disabled = editing && opt.value !== channel.Mode;
+                }
 					if (modeSelect) {
 						toggleGitHubAuthMode(modeSelect.value);
 					}
-					resetSecretInputVisibility('github_pat');
+					if (window.resetSecretInputVisibility) resetSecretInputVisibility('github_pat');
 					resetSecretTextareaVisibility('github_app_private_key');
 					modal.showModal();
 			}
@@ -1615,14 +1487,6 @@ templ settingsContent(view ChannelsSettingsView) {
 					modal.showModal();
 				}
 
-				function openEmailConfigModal() {
-					const modal = document.getElementById('email_config_modal');
-					if (!modal) return;
-					const provider = document.getElementById('email_provider');
-					if (provider) setEmailProviderPreset(provider.value, true);
-					resetSecretInputVisibility('email_password');
-					modal.showModal();
-				}
 
 					function outboundTargetKindOnPlatformChange(platformSel) {
 						const platform = platformSel ? platformSel.value : '';
@@ -1635,6 +1499,12 @@ templ settingsContent(view ChannelsSettingsView) {
 						const targetInput = form ? form.querySelector('input[name="target_id"]') : null;
 						const threadInput = form ? form.querySelector('input[name="thread_id"]') : null;
 						if (targetInput) {
+							const bot=form.elements.bot_account;
+ if(bot){bot.disabled=!['slack','discord','telegram'].includes(platform);bot.required=!bot.disabled;bot.classList.toggle('hidden',bot.disabled);for(const option of bot.options){option.hidden=option.disabled=!!option.value && option.dataset.provider!==platform}if(bot.selectedOptions[0]?.disabled)bot.value='';}
+ const mailbox = form.elements.mailbox;
+							mailbox.disabled = platform !== 'email';
+							mailbox.required = !mailbox.disabled;
+							mailbox.classList.toggle('hidden',mailbox.disabled);
 							const account = form.elements.x_account;
 							account.disabled = platform !== 'x';
 							account.required = platform === 'x';
@@ -1814,6 +1684,8 @@ templ settingsContent(view ChannelsSettingsView) {
 						if (!rowKey || !group) return;
 						form.reset();
 						form.elements.platform.value = outboundTargetsDraftValue(group, 'target_platform');
+						if(form.elements.bot_account&&!form.elements.bot_account.disabled)form.elements.bot_account.value=outboundTargetsDraftValue(group,'target_connection_id');
+ if (form.elements.platform.value === 'email') form.elements.mailbox.value = outboundTargetsDraftValue(group,'target_connection_id');
 						if (form.elements.platform.value === 'x') {
 							const id = outboundTargetsDraftValue(group, 'target_connection_id');
 							if (id && id !== 'legacy:x') {
@@ -1850,9 +1722,9 @@ templ settingsContent(view ChannelsSettingsView) {
 						const threadID = (form.elements.thread_id.value || '').trim();
 						const isHome = !!form.elements.is_home.checked;
 						const defaultSubject = (form.elements.default_subject.value || '').trim();
-						const connectionID = platform === 'x' ? form.elements.x_account.value : '';
-						if (!platform || !targetID || (platform === 'x' && !connectionID)) return false;
-						const targetLabel = connectionID ? form.elements.x_account.selectedOptions[0].textContent : targetID;
+						const connectionID = platform === 'x' ? form.elements.x_account.value : platform === 'email' ? form.elements.mailbox.value : form.elements.bot_account?.value || '';
+						if (!platform || !targetID || ((platform === 'x' || platform === 'email') && !connectionID)) return false;
+						const targetLabel = form.elements.bot_account && !form.elements.bot_account.disabled && connectionID ? targetID+' · '+form.elements.bot_account.selectedOptions[0].textContent : platform === 'email' && connectionID ? targetID+' · '+form.elements.mailbox.selectedOptions[0].textContent : connectionID ? form.elements.x_account.selectedOptions[0].textContent : targetID;
 						if (isHome) {
 							document.querySelectorAll('#outbound-targets-draft-tbody tr[data-platform="' + platform + '"] .outbound-target-home-cell').forEach(function(cell) {
 								cell.innerHTML = '';
@@ -1903,28 +1775,6 @@ templ settingsContent(view ChannelsSettingsView) {
 						}
 					}
 
-				function setEmailProviderPreset(providerKey, preserveValues) {
-					const provider = document.getElementById('email_provider');
-					if (!provider) return;
-					const option = provider.options[provider.selectedIndex];
-					const isCustom = (providerKey || '').toLowerCase() === 'custom';
-					const advanced = document.getElementById('email_advanced_details');
-					if (advanced) advanced.open = isCustom;
-					const help = document.getElementById('email_provider_help');
-					if (help && option) help.textContent = option.getAttribute('data-help') || help.textContent;
-					if (!isCustom && option && !preserveValues) {
-						document.getElementById('email_imap_host').value = option.getAttribute('data-imap-host') || '';
-						document.getElementById('email_imap_port').value = option.getAttribute('data-imap-port') || '993';
-						document.getElementById('email_smtp_host').value = option.getAttribute('data-smtp-host') || '';
-						document.getElementById('email_smtp_port').value = option.getAttribute('data-smtp-port') || '587';
-					}
-				}
-
-				function markEmailProviderCustom() {
-					const provider = document.getElementById('email_provider');
-					if (provider) provider.value = 'custom';
-				}
-
 					function toggleSlackBotTokenMode(mode) {
 						const section = document.getElementById('slack_bot_token_override_section');				if (!section) {
 					return;
@@ -1937,9 +1787,13 @@ templ settingsContent(view ChannelsSettingsView) {
                 const form = document.getElementById('github_config_form');
                 if (!form || !form.querySelector('[name="github_revision"]')) return;
                 try {
-                    const response = await fetch('/channels/github/identity', {method: 'POST', body: new FormData(form)});
+                    if (!form.elements.github_pat.value.trim()) return;
+                    const selected = form.elements.github_connection_id?.value;
+                    const token = form.elements.github_pat.value;
+                    const response = await fetch('/channels/github/identity' , {method: 'POST', body: new FormData(form)});
                     if (!response.ok) throw new Error('Identity lookup failed');
                     const identity = await response.json();
+                    if (form.elements.github_connection_id?.value !== selected || token !== form.elements.github_pat.value) return;
                     for (const [field, value] of [['github_author_name', identity.author_name], ['github_author_email', identity.author_email]]) {
                         const input = form.elements[field];
                         if (input && !input.value.trim()) input.value = value || '';
@@ -1980,7 +1834,6 @@ templ settingsContent(view ChannelsSettingsView) {
 						'/channels/telegram': 'channel_modal',
 						'/channels/github/configure': 'github_config_modal',
 						'/channels/slack/configure': 'slack_config_modal',
-						'/channels/email/configure': 'email_config_modal',
 						'/channels/discord/configure': 'discord_config_modal'
 					};
 					if (detail.successful && Object.prototype.hasOwnProperty.call(channelConfigDialogs, rp)) {
@@ -2014,10 +1867,6 @@ templ settingsContent(view ChannelsSettingsView) {
 					const slackModeSelect = document.getElementById('slack_bot_token_mode');
 					if (slackModeSelect) {
 						toggleSlackBotTokenMode(slackModeSelect.value);
-					}
-					const emailProviderSelect = document.getElementById('email_provider');
-					if (emailProviderSelect) {
-						setEmailProviderPreset(emailProviderSelect.value, true);
 					}
 				}, 0);		</script>
 	</div>
@@ -2064,13 +1913,13 @@ templ OutboundTargetsCard(currentProjectID string, summary persistence.ChannelTa
 	</div>
 }
 
-templ OutboundTargetsModal(currentProjectID string, targets []models.ChannelTarget, xAccounts []XAccountCard, explicitAllowed bool) {
+templ OutboundTargetsModal(currentProjectID string, targets []models.ChannelTarget, xAccounts []XAccountCard, explicitAllowed bool, accounts ...service.NativeAccount) {
 		<dialog id="outbound_targets_modal" data-project-id={ currentProjectID } class="modal" onclose="handleOutboundTargetsModalClose()">
 		<div class="modal-box max-w-5xl">
 			<button data-tooltip-disabled type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" onclick="closeOutboundTargetsModal()" aria-label="Close outbound message targets">
 				<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
 			</button>
-			@OutboundTargetsSection(currentProjectID, targets, xAccounts, explicitAllowed, "")
+			@OutboundTargetsSection(currentProjectID, targets, xAccounts, explicitAllowed, "", accounts...)
 		</div>
 		<form method="dialog" class="modal-backdrop">
 			<button>close</button>
@@ -2078,8 +1927,8 @@ templ OutboundTargetsModal(currentProjectID string, targets []models.ChannelTarg
 	</dialog>
 }
 
-templ OutboundTargetsFragment(currentProjectID string, targets []models.ChannelTarget, xAccounts []XAccountCard, explicitAllowed bool, notice string) {
-	@OutboundTargetsSection(currentProjectID, targets, xAccounts, explicitAllowed, notice)
+templ OutboundTargetsFragment(currentProjectID string, targets []models.ChannelTarget, xAccounts []XAccountCard, explicitAllowed bool, notice string, accounts ...service.NativeAccount) {
+	@OutboundTargetsSection(currentProjectID, targets, xAccounts, explicitAllowed, notice, accounts...)
 }
 
 templ OutboundTargetsCardFragment(currentProjectID string, summary persistence.ChannelTargetProjectSummary, explicitAllowed bool) {
@@ -2096,8 +1945,9 @@ func XTargetNames(accounts []XAccountCard) map[string]string {
 	return names
 }
 
-templ OutboundTargetsSection(currentProjectID string, targets []models.ChannelTarget, xAccounts []XAccountCard, explicitAllowed bool, notice string) {
+templ OutboundTargetsSection(currentProjectID string, targets []models.ChannelTarget, xAccounts []XAccountCard, explicitAllowed bool, notice string, accounts ...service.NativeAccount) {
 		{{ xNames := XTargetNames(xAccounts) }}
+		{{ mailboxes := service.SendingMailboxes(accounts) }}
 		<div id="outbound-targets-section" data-project-id={ currentProjectID }>
 			<div>
 				<div class="pr-10">
@@ -2134,7 +1984,7 @@ templ OutboundTargetsSection(currentProjectID string, targets []models.ChannelTa
 					<select name="platform" id="outbound-target-platform-select" class="select select-bordered select-sm" required onchange="outboundTargetKindOnPlatformChange(this)">
 					<option value="slack">Slack</option>
 					<option value="telegram">Telegram</option>
-					<option value="email">Email</option>
+					<option value="email" disabled?={ len(mailboxes) == 0 }>Email</option>
 					<option value="discord">Discord</option>
 					<option value="x">X</option>
 				</select>
@@ -2146,7 +1996,23 @@ templ OutboundTargetsSection(currentProjectID string, targets []models.ChannelTa
 					<span id="outbound-target-kind-fixed-label" class="hidden select select-bordered select-sm w-full pointer-events-none opacity-60 flex items-center text-sm"></span>
 				</div>
 				<input name="name" class="input input-bordered input-sm" placeholder="name, e.g. ops"/>
-				<select name="x_account" aria-label="X account" class="select select-bordered select-sm md:col-span-2 hidden" disabled>
+				if service.HasBotAccounts(accounts){
+ <select name="bot_account" aria-label="Sending account" class="select select-bordered select-sm hidden" disabled>
+ <option value="">Select account</option>
+ for _,account:=range accounts{
+ if account.Bot!=nil&&account.Connection.Enabled&&account.Assignment.Active{
+ <option data-provider={account.Connection.Provider} value={account.Connection.ID}>{account.Connection.DisplayName}</option>
+ }
+ }
+ </select>
+ }
+ <select name="mailbox" aria-label="Sending mailbox" class="select select-bordered select-sm hidden" disabled>
+					<option value="">Select mailbox</option>
+					for _, mailbox := range mailboxes {
+						<option value={ mailbox.ID }>{ mailbox.DisplayName }</option>
+					}
+				</select>
+ <select name="x_account" aria-label="X account" class="select select-bordered select-sm md:col-span-2 hidden" disabled>
 					if len(xNames) == 0 {
 						<option value="">Connect an X account first</option>
 					} else {
@@ -2205,6 +2071,13 @@ templ OutboundTargetsSection(currentProjectID string, targets []models.ChannelTa
 									<td class="font-mono text-xs break-all">
 										if target.Platform != "x" || models.IsAggregateProject(currentProjectID) {
 											{ target.TargetID }
+											if target.Platform == "email" {
+												for _, account := range accounts {
+													if account.Connection.ID == target.ConnectionID {
+														<span> · {account.Connection.DisplayName}</span>
+													}
+												}
+											}
 										} else if xNames[target.ConnectionID] != "" {
 											{ xNames[target.ConnectionID] }
 										} else {

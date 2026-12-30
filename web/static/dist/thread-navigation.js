@@ -238,17 +238,30 @@
         window.openVibelyTaskTabs?.clearInactive?.();
     };
     document.addEventListener('htmx:historyRestore', () => drop(key(location.href)));
-    document.addEventListener('workspace-task-removed', event => {
-        const task = event.detail?.task_id;
+    // Scope by task path so project, aggregate, pane and origin URLs all
+    // expire together. Keep the mounted editor and its upload session intact.
+    function expireTaskPages(task, project) {
         if (!task) return;
         const path = '/tasks/' + encodeURIComponent(task);
+        const owner = project && cache?.threadKey(project, task);
         for (const id of new Set([...rendered.keys(), ...entries.keys()])) {
             if (new URL(id, location.href).pathname !== path) continue;
+            const saved = entries.get(id) || rendered.get(id);
+            if (owner && saved?.threadKey && owner !== saved.threadKey) continue;
             drop(id);
             entries.delete(id);
         }
         const view = document.getElementById('task-thread-view');
-        if (view?.dataset.taskId === task) invalidatedViews.add(view);
+        if (view?.dataset.taskId === task && (!project || view.dataset.projectId === project)) {
+            invalidatedViews.add(view);
+            view.setAttribute('hx-history', 'false');
+        }
+        if (pending?.cached && (!owner || pending.threadKey === owner) && new URL(pending.url, location.href).pathname === path) pending.superseded = true;
+    }
+    document.addEventListener('workspace-task-removed', event => expireTaskPages(event.detail?.task_id));
+    window.addEventListener('sse-task-event', event => {
+        const data = event.detail;
+        if (data?.type === 'task_board_updated' || data?.type === 'task_deleted') expireTaskPages(data.task_id, data.project_id);
     });
 
     window.openVibelyDisplayedURL = function () {
@@ -274,8 +287,9 @@
     }
 
     function key(url) {
+        if (window.openVibelyWorkspaceURL) url = window.openVibelyWorkspaceURL(url);
         const parsed = new URL(url, location.href);
-        if (parsed.origin !== location.origin) return null;
+        if (parsed.origin !== location.origin || parsed.pathname === '/tasks/archive') return null;
         if (parsed.pathname !== '/chat' && !/^\/tasks\/[^/]+$/.test(parsed.pathname)) return null;
         // Unscoped Chat URLs resolve through server-side current-project state.
         if (parsed.pathname === '/chat' && !parsed.searchParams.get('project_id')) return null;
@@ -704,9 +718,15 @@
                 el.removeAttribute('hx-preserve');
                 el.removeAttribute('data-hx-preserve');
             });
+            const focusedEditor = live.querySelector('ov-editor[name=message]:focus');
+            const selection = window.getSelection();
+            const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
             composers.push({
                 form: live,
-                focusedEditor: live.querySelector('ov-editor[name=message]:focus'),
+                focusedEditor,
+                selection: focusedEditor ? [focusedEditor.selectionStart, focusedEditor.selectionEnd,
+                    !!range && !selection.isCollapsed && selection.focusNode === range.startContainer &&
+                    selection.focusOffset === range.startOffset] : null,
                 regions: ['pending-thread-inputs', id + '-primary-action'].map(regionID => ({
                     id: regionID, html: form.querySelector('#' + regionID)?.outerHTML
                 })),
@@ -859,6 +879,11 @@
                 // the preserved form. Never steal focus from another control.
                 if (update.focusedEditor && document.activeElement === document.body) {
                     update.focusedEditor.focus({preventScroll:true});
+                }
+                // Moving a preserved contenteditable can collapse its native
+                // selection even when Chrome retains focus on the same node.
+                if (update.focusedEditor && document.activeElement === update.focusedEditor) {
+                    update.focusedEditor.setSelectionRange(...update.selection);
                 }
                 const handoff = update.form.querySelector('[data-task-server-switch]');
                 if (handoff) handoff._followingMove = false;

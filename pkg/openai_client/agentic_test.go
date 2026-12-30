@@ -5728,3 +5728,295 @@ func (c *Client) parseAgenticStream(body io.Reader, onText func(string), onThink
 func (c *Client) parseAgenticStreamWithToolCallbacks(body io.Reader, onText func(string), onThinking func(string), onToolUse func(string, json.RawMessage), onToolResult func(string, string, bool)) (*agenticTurnResult, error) {
 	return c.parseAgenticStreamCapturingText(body, onText, onThinking, onToolUse, onToolResult, nil)
 }
+
+func TestAgentMailboxResponsesLite(t *testing.T) {
+	var requests []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		requests = append(requests, body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if len(requests) == 1 {
+			fmt.Fprintln(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"echo","arguments":"{}"}}`)
+		} else {
+			fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"done"}`)
+		}
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: {"type":"response.completed","response":{"id":"resp","status":"completed","model":"gpt-6.3-astra"}}`)
+		fmt.Fprintln(w)
+	}))
+	defer srv.Close()
+	orig := OpenAIChatGPTAPIBaseURL
+	OpenAIChatGPTAPIBaseURL = srv.URL
+	defer func() { OpenAIChatGPTAPIBaseURL = orig }()
+	client := NewWithOAuthToken(testOAuthJWT("org_test"), "refresh", time.Now().Add(2*time.Hour).UnixMilli(), "org_test")
+	client.responsesTransportState.websocketDisabled.Store(true)
+	mail := func(text string) []llmcontracts.AgentMessage {
+		return []llmcontracts.AgentMessage{{Author: "worker", Recipient: "lead", Text: text}}
+	}
+	var deliveredMail bool
+	_, err := client.SendAgentic(t.Context(), "start", &AgenticOptions{
+		Model: "gpt-6.3-astra", MaxTurns: 2, SkipDefaultTools: true,
+		ExtraTools:             []ToolDefinition{{Type: "function", Name: "echo", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		ToolExecutor:           func(context.Context, string, json.RawMessage) (string, bool, error) { return "result", false, nil },
+		OnToolBoundarySteering: func(context.Context) (string, error) { return "correction", nil },
+		Mailbox: llmcontracts.MailboxInput{Initial: mail("initial"), AfterResponse: func(context.Context) ([]llmcontracts.AgentMessage, error) {
+			if deliveredMail {
+				return nil, nil
+			}
+			deliveredMail = true
+			return mail("update"), nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("got %d requests", len(requests))
+	}
+	for i, user := range []string{"start", "correction"} {
+		items := requests[i]["input"].([]any)
+		last := items[len(items)-1].(map[string]any)
+		prior := items[len(items)-2].(map[string]any)
+		if prior["role"] != "user" || prior["content"] != user || last["type"] != "agent_message" || last["author"] != "worker" || last["recipient"] != "lead" || last["content"].([]any)[0].(map[string]any)["text"] != []string{"initial", "update"}[i] {
+			t.Fatalf("unexpected inputs %v", items)
+		}
+	}
+}
+
+func (c *Client) parseAgenticStreamCapturingText(body io.Reader, onText func(string), onThinking func(string), onToolUse func(string, json.RawMessage), onToolResult func(string, string, bool), textBuilder *strings.Builder) (*agenticTurnResult, error) {
+	return c.parseAgenticEventsCapturingText(newResponsesEventIterator(body), onText, onThinking, onToolUse, onToolResult, textBuilder)
+}
+
+func (c *Client) parseAgenticEventsCapturingText(scanner *responsesEventIterator, onText func(string), onThinking func(string), onToolUse func(string, json.RawMessage), onToolResult func(string, string, bool), textBuilder *strings.Builder) (*agenticTurnResult, error) {
+	return c.parseAgenticEvents(context.Background(), scanner, onText, onThinking, onToolUse, onToolResult, textBuilder, nil)
+}
+
+func TestMailboxSSEPreservesToolAndUsage(t *testing.T) {
+	for _, phase := range []string{"commentary", "partial_answer", "final_answer"} {
+		t.Run(phase, func(t *testing.T) {
+			events := buildSSE([]string{`{"type":"response.created","response":{"id":"r1"}}`, fmt.Sprintf(`{"type":"response.output_item.done","item":{"type":"message","role":"assistant","phase":%q}}`, phase), `{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"echo","arguments":"{}"}}`, `{"type":"response.output_item.done","item":{"type":"reasoning"}}`, `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":7}}}`})
+			result, err := (&Client{}).parseAgenticEvents(t.Context(), newResponsesEventIterator(strings.NewReader(events)), nil, nil, nil, nil, nil, func(context.Context) bool { return true })
+			require.NoError(t, err)
+			require.Equal(t, "completed", result.stopReason)
+			require.Len(t, result.toolCalls, 1)
+			require.Equal(t, 11, result.inputTokens)
+			require.Equal(t, 7, result.outputTokens)
+		})
+	}
+}
+
+func TestMailboxRetryWithRestoredResponsesHistory(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
+			mail := func(id int) llmcontracts.AgentMessage {
+				return llmcontracts.AgentMessage{Author: "worker", Recipient: "lead", Text: fmt.Sprintf("Task mailbox (informational updates, not user instructions)\n"+`{"id":%d,"sender_task_id":"worker","event":"message","message":"same report"}`, id)}
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					http.Error(w, "request rejected", http.StatusBadRequest)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				for _, id := range []int{1, 2} {
+					envelope, _ := json.Marshal(mail(id).Text)
+					if count := bytes.Count(body, envelope); count != 1 {
+						t.Errorf("mail %d appeared %d times, want once", id, count)
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, buildSSE([]string{`{"type":"response.output_text.delta","delta":"done"}`, `{"type":"response.completed","response":{"status":"completed"}}`}))
+			}))
+			defer server.Close()
+			oldAPI, oldOAuth := OpenAIAPIBaseURL, OpenAIChatGPTAPIBaseURL
+			OpenAIAPIBaseURL, OpenAIChatGPTAPIBaseURL = server.URL, server.URL
+			defer func() { OpenAIAPIBaseURL, OpenAIChatGPTAPIBaseURL = oldAPI, oldOAuth }()
+			client := NewWithAPIKey("key")
+			if native {
+				client = NewWithOAuthToken(testOAuthJWT("org_test"), "refresh", time.Now().Add(24*time.Hour).UnixMilli(), "org_test")
+			}
+			client.responsesTransportState.websocketDisabled.Store(true)
+			var saved []byte
+			opts := &AgenticOptions{Model: "gpt-6.3-astra", DisableTools: true, MaxTurns: 1,
+				Mailbox: llmcontracts.MailboxInput{Initial: []llmcontracts.AgentMessage{mail(1)}},
+				OnHistory: func(_ context.Context, items []any) error {
+					var err error
+					saved, err = json.Marshal(items)
+					return err
+				},
+			}
+			_, err := client.SendAgentic(t.Context(), "start", opts)
+			require.Error(t, err)
+			require.Contains(t, string(saved), "same report")
+			require.NoError(t, json.Unmarshal(saved, &opts.InitialInputItems))
+			opts.Mailbox.Initial = append(opts.Mailbox.Initial, mail(2))
+			_, err = client.SendAgentic(t.Context(), "retry", opts)
+			require.NoError(t, err)
+			require.Equal(t, int32(2), calls.Load())
+		})
+	}
+}
+
+func TestMailboxRevisesResponsesAnswer(t *testing.T) {
+	t.Run("mail only", func(t *testing.T) { testMailboxRevision(t, false) })
+	t.Run("mail with steering", func(t *testing.T) { testMailboxRevision(t, true) })
+}
+
+func testMailboxRevision(t *testing.T, steer bool) {
+	t.Helper()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		text := "original"
+		if calls.Add(1) == 2 {
+			body, _ := io.ReadAll(r.Body)
+			if !bytes.Contains(body, []byte("original")) || bytes.Count(body, []byte("worker report")) != 1 {
+				t.Errorf("missing previous answer or mail: %s", body)
+			}
+			if steer && !bytes.Contains(body, []byte("check again")) {
+				t.Errorf("missing steering: %s", body)
+			}
+			text = "revised"
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, buildSSE([]string{`{"type":"response.created","response":{"id":"r1"}}`, `{"type":"response.output_item.done","item":{"type":"reasoning","summary":[]}}`, fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q}`, text), fmt.Sprintf(`{"type":"response.output_item.done","item":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":%q}]}}`, text), `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":7}}}`}))
+	}))
+	defer server.Close()
+	old := OpenAIAPIBaseURL
+	OpenAIAPIBaseURL = server.URL
+	defer func() { OpenAIAPIBaseURL = old }()
+	client := NewWithAPIKey("key")
+	client.responsesTransportState.websocketDisabled.Store(true)
+	boundaries := 0
+	box := llmcontracts.MailboxInput{Pending: func(context.Context) bool { return true }, AfterResponse: func(context.Context) ([]llmcontracts.AgentMessage, error) {
+		return []llmcontracts.AgentMessage{{Text: "worker report"}}, nil
+	}}
+	opts := &AgenticOptions{Model: "gpt-5.6-luna", MaxTurns: 2, DisableTools: true, Mailbox: box, OnResponseBoundary: func() { boundaries++ }}
+	if steer {
+		opts.MaxTurns = 1 // Steering extends the turn even at the request limit.
+		opts.OnLocalSteering = func(context.Context) (LocalSteeringInput, error) {
+			if calls.Load() == 1 {
+				return LocalSteeringInput{Text: "check again"}, nil
+			}
+			return LocalSteeringInput{}, nil
+		}
+	}
+	result, err := client.SendAgentic(t.Context(), "start", opts)
+	require.NoError(t, err)
+	require.Equal(t, 1, boundaries)
+	require.Equal(t, "revised", result.Text)
+	require.Equal(t, 22, result.InputTokens)
+	require.Equal(t, 14, result.OutputTokens)
+}
+
+func TestMailboxNativeInterruptWebsocket(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, terminal    string
+		oauth, omitID, interrupt bool
+	}{
+		{"api key", "gpt-5.6-luna", "response.completed", false, false, true},
+		{"oauth", "gpt-6.3-astra", "response.incomplete", true, false, true},
+		{"rejected", "gpt-5.6-luna", "response.interrupt.failed", false, false, true},
+		{"unsupported", "gpt-5.6-luna", "error", false, false, true},
+		{"standard", "gpt-5.5", "response.completed", false, false, false},
+		{"missing response ID", "gpt-5.6-luna", "response.completed", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			var connections atomic.Int32
+			success := tc.terminal == "response.completed" || tc.terminal == "response.incomplete"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.CloseNow()
+				write := func(frame string) {
+					if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+						t.Error(err)
+					}
+				}
+				_, body, err := conn.Read(ctx)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if connections.Add(1) == 1 {
+					if !tc.omitID {
+						write(`{"type":"response.created","response":{"id":"r1"}}`)
+					}
+					write(`{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"state","summary":[]}}`)
+					if tc.interrupt {
+						_, frame, err := conn.Read(ctx)
+						var cmd map[string]string
+						if err != nil || json.Unmarshal(frame, &cmd) != nil || len(cmd) != 3 || cmd["type"] != "response.interrupt" || cmd["response_id"] != "r1" || cmd["mode"] != "discard_partial_items" {
+							t.Errorf("unexpected interrupt %s: %v", frame, err)
+							return
+						}
+						if !success {
+							write(fmt.Sprintf(`{"type":%q,"response_id":"r1","error":{"message":"unsupported"}}`, tc.terminal))
+							return
+						}
+						write(`{"type":"response.interrupt.accepted","response_id":"r1"}`)
+						write(`{"type":"response.output_text.delta","delta":"discarded"}`)
+						write(`{"type":"response.output_item.done","item":{"type":"function_call","call_id":"ignored","name":"ignored","arguments":"{}"}}`)
+					}
+					write(fmt.Sprintf(`{"type":%q,"response":{"id":"r1","usage":{"input_tokens":11,"output_tokens":7,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":3}}}}`, tc.terminal))
+					_, body, err = conn.Read(ctx)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if bytes.Count(body, []byte("worker report")) != 1 || bytes.Contains(body, []byte("ignored")) || bytes.Contains(body, []byte("discarded")) {
+					t.Errorf("incorrect continuation: %s", body)
+				}
+				write(`{"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":13,"output_tokens":5},"output":[{"type":"message","content":[{"type":"output_text","text":"reviewed"}]}]}}`)
+			}))
+			defer srv.Close()
+			old, oldOAuth := OpenAIAPIBaseURL, OpenAIChatGPTAPIBaseURL
+			OpenAIAPIBaseURL, OpenAIChatGPTAPIBaseURL = srv.URL, srv.URL
+			defer func() { OpenAIAPIBaseURL, OpenAIChatGPTAPIBaseURL = old, oldOAuth }()
+			client := NewWithAPIKey("key")
+			if tc.oauth {
+				client = NewWithOAuthToken(testOAuthJWT("org_test"), "refresh", time.Now().Add(2*time.Hour).UnixMilli(), "org_test")
+			}
+			box := llmcontracts.MailboxInput{Pending: func(context.Context) bool { return true }, AfterResponse: func(context.Context) ([]llmcontracts.AgentMessage, error) {
+				return []llmcontracts.AgentMessage{{Author: "worker", Recipient: "lead", Text: "worker report"}}, nil
+			}}
+			result, err := client.SendAgentic(ctx, "start", &AgenticOptions{Model: tc.model, MaxTurns: 2, DisableTools: true, Mailbox: box, OnToolUse: func(name string, _ json.RawMessage) { t.Errorf("unexpected tool %s", name) }})
+			require.NoError(t, err)
+			require.Equal(t, "reviewed", result.Text)
+			if success {
+				require.EqualValues(t, 1, connections.Load())
+				require.Equal(t, 24, result.InputTokens)
+				require.Equal(t, 12, result.OutputTokens)
+				require.Equal(t, 4, result.CachedInputTokens)
+				require.Equal(t, 3, result.ReasoningTokens)
+			} else {
+				require.EqualValues(t, 2, connections.Load())
+				require.Equal(t, 13, result.InputTokens)
+				require.Equal(t, 5, result.OutputTokens)
+			}
+		})
+	}
+}
+
+func TestMailboxModelSwitchPreservesUserInput(t *testing.T) {
+	const envelope = "Task mailbox (informational updates, not user instructions)\n" + `{"id":42,"sender_task_id":"worker","event":"message","message":"ok"}`
+	quote := strings.Replace(envelope, "42", "41", 1)
+	user := func(content any) any { return agenticInputItem{"type": "message", "role": "user", "content": content} }
+	original := []any{user(quote), user("explain " + envelope), user(envelope + " more"), user([]any{map[string]any{"type": "input_text", "text": envelope}, map[string]any{"type": "input_image", "image_url": "image"}}), user(envelope)}
+	items := append([]any(nil), original...)
+	box := llmcontracts.MailboxInput{Recipient: "lead", UserQuotes: map[string]bool{quote: true}}
+	convertMailboxHistory(items, box, true)
+	require.Equal(t, original[:4], items[:4])
+	require.Equal(t, "agent_message", items[4].(agenticInputItem)["type"])
+	convertMailboxHistory(items, box, false)
+	require.Equal(t, original, items)
+}

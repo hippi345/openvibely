@@ -17,7 +17,7 @@ import (
 
 func TestAutomationRepoPublishRegisteredAndQuerySurfaces(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	projectID := "automation-repo-project"
 	if _, err := db.ExecContext(ctx, `INSERT INTO projects (id, name, description, repo_path) VALUES (?, 'Automation repo', '', '')`, projectID); err != nil {
 		t.Fatalf("insert project: %v", err)
@@ -116,14 +116,14 @@ func TestAutomationRepoPublishRegisteredAndQuerySurfaces(t *testing.T) {
 
 func TestAutomationRepoExistsUsesProjectScopedIdentityLookup(t *testing.T) {
 	db, counter := testutil.NewStatementCountingTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	projectRepo := NewProjectRepo(db)
 	project := models.Project{Name: "Automation existence project"}
 	otherProject := models.Project{Name: "Other existence project"}
-	if err := projectRepo.Create(ctx, &project); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), &project); err != nil {
 		t.Fatalf("create project: %v", err)
 	}
-	if err := projectRepo.Create(ctx, &otherProject); err != nil {
+	if err := projectRepo.Create(defaultProjectFixtureContext(ctx), &otherProject); err != nil {
 		t.Fatalf("create other project: %v", err)
 	}
 	automationID := persistence.NewID()
@@ -146,7 +146,6 @@ func TestAutomationRepoExistsUsesProjectScopedIdentityLookup(t *testing.T) {
 		t.Fatalf("Exists statements = %#v, want one identity-only query", statements)
 	}
 
-	counter.Reset()
 	exists, err = repo.Exists(ctx, otherProject.ID, automationID)
 	if err != nil {
 		t.Fatalf("Exists project-mismatched automation: %v", err)
@@ -154,7 +153,6 @@ func TestAutomationRepoExistsUsesProjectScopedIdentityLookup(t *testing.T) {
 	if exists {
 		t.Fatal("Exists project-mismatched automation = true, want false")
 	}
-	counter.Reset()
 	exists, err = repo.Exists(ctx, project.ID, "missing")
 	if err != nil {
 		t.Fatalf("Exists missing automation: %v", err)
@@ -201,7 +199,7 @@ func TestAutomationRepoPublishRegisteredValidationErrors(t *testing.T) {
 
 func TestAutomationRepoLifecyclePauseResumeArchiveAndDelete(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	projectID := "automation-repo-lifecycle"
 	if _, err := db.ExecContext(ctx, `INSERT INTO projects (id, name, description, repo_path) VALUES (?, 'Automation lifecycle', '', '')`, projectID); err != nil {
 		t.Fatalf("insert project: %v", err)
@@ -211,7 +209,10 @@ func TestAutomationRepoLifecyclePauseResumeArchiveAndDelete(t *testing.T) {
 		t.Fatalf("create task: %v", err)
 	}
 	due := time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)
-	schedule := models.Schedule{TaskID: task.ID, RunAt: due, RepeatType: models.RepeatOnce, RepeatInterval: 1, Enabled: false, NextRun: &due}
+	// The scheduled trigger and its immediately runnable downstream task have separate lifecycles.
+	trigger := &models.Task{ProjectID: projectID, Title: "Lifecycle trigger", Prompt: "trigger", Category: models.CategoryBacklog, Status: models.StatusPending, Priority: 1}
+	require.NoError(t, NewTaskRepo(db, nil).Create(ctx, trigger))
+	schedule := models.Schedule{TaskID: trigger.ID, RunAt: due, RepeatType: models.RepeatOnce, RepeatInterval: 1, Enabled: false, NextRun: &due}
 	if err := NewScheduleRepo(db).Create(ctx, &schedule); err != nil {
 		t.Fatalf("create schedule: %v", err)
 	}
@@ -241,6 +242,7 @@ func TestAutomationRepoLifecyclePauseResumeArchiveAndDelete(t *testing.T) {
 	}
 	assertAutomationLifecycle(t, db, projectID, definition.Automation.ID, models.AutomationPaused)
 	assertScheduleEnabled(t, db, schedule.ID, false)
+	assertTaskCategory(t, db, trigger.ID, models.CategoryScheduled)
 	assertTriggerOwnerState(t, db, schedule.ID, "paused")
 	assertTaskCategory(t, db, task.ID, models.CategoryBacklog)
 
@@ -287,6 +289,22 @@ func TestAutomationRepoLifecyclePauseResumeArchiveAndDelete(t *testing.T) {
 		t.Fatalf("stored admitted task = %#v, err=%v", storedTask, err)
 	}
 
+	tasks := NewTaskRepo(db, nil)
+	for _, actions := range [][]string{{"archive"}, {"trash"}, {"archive", "trash"}} {
+		require.NoError(t, repo.SetAutomationLifecycle(ctx, projectID, definition.Automation.ID, models.AutomationPaused))
+		for _, action := range actions {
+			changed, err := tasks.SetTaskVisibility(ctx, projectID, task.ID, action)
+			require.NoError(t, err)
+			require.True(t, changed)
+		}
+		resumed, err := repo.ResumeAutomation(ctx, projectID, definition.Automation.ID)
+		require.NoError(t, err)
+		require.Len(t, resumed, 1)
+		require.Equal(t, task.ID, resumed[0].ID)
+		require.Equal(t, models.CategoryActive, resumed[0].Category)
+		require.False(t, resumed[0].Hidden(), "activation after %v", actions)
+	}
+
 	if err := repo.SetAutomationLifecycle(ctx, projectID, definition.Automation.ID, models.AutomationArchived); err != nil {
 		t.Fatalf("archive automation: %v", err)
 	}
@@ -312,7 +330,7 @@ func TestAutomationRepoLifecyclePauseResumeArchiveAndDelete(t *testing.T) {
 
 func TestAutomationRepoDeleteGitHubSDLCTriggerOwnershipBoundaries(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	projectID := "automation-delete-github-sdlc"
 	if _, err := db.ExecContext(ctx, `INSERT INTO projects (id, name, description, repo_path) VALUES (?, 'GitHub SDLC delete', '', '')`, projectID); err != nil {
 		t.Fatal(err)
@@ -416,9 +434,33 @@ func TestAutomationRepoDeleteGitHubSDLCTriggerOwnershipBoundaries(t *testing.T) 
 	}
 }
 
+func TestAutomationRepoDeletePreservesHiddenTriggerTasks(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	ctx := persistence.WithServerMaintenance(context.Background())
+	repo, tasks, schedules := NewAutomationRepo(db), NewTaskRepo(db, nil), NewScheduleRepo(db)
+	for _, action := range []string{"archive", "trash"} {
+		t.Run(action, func(t *testing.T) {
+			automationID, taskID, scheduleID := createOwnedTriggerAutomation(t, ctx, repo, tasks, schedules, "default", "hidden-"+action)
+			changed, err := tasks.SetTaskVisibility(ctx, "default", taskID, action)
+			require.NoError(t, err)
+			require.True(t, changed)
+			before, err := tasks.GetByID(ctx, taskID)
+			require.NoError(t, err)
+			require.NotNil(t, before)
+			require.NoError(t, repo.DeleteAutomation(ctx, "default", automationID))
+			assertRowMissing(t, db, "automations", automationID)
+			assertRowMissing(t, db, "schedules", scheduleID)
+			after, err := tasks.GetByID(ctx, taskID)
+			require.NoError(t, err)
+			before.Category = models.CategoryBacklog // last schedule removed, visibility unchanged
+			require.Equal(t, before, after)
+		})
+	}
+}
+
 func TestAutomationRepoDeleteBulkMatchesSingleAndRollsBackFailures(t *testing.T) {
 	db := testutil.NewTestDB(t)
-	ctx := context.Background()
+	ctx := persistence.WithServerMaintenance(context.Background())
 	projectID := "automation-delete-bulk"
 	foreignProjectID := "automation-delete-bulk-foreign"
 	for _, id := range []string{projectID, foreignProjectID} {

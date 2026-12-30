@@ -5,13 +5,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/remote"
 	"github.com/openvibely/openvibely/internal/remoteid"
 	"github.com/openvibely/openvibely/internal/service"
@@ -22,7 +25,7 @@ import (
 // A desktop uses Remote 1's project computer: settings, status, buttons, live
 // status and the screen all come from Remote 1.
 func TestRemoteProjectComputerRunsOnRemote(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(targetOwnerContext(t), 20*time.Second)
 	defer cancel()
 	screen := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{"binary"}})
@@ -122,7 +125,7 @@ func TestRemoteProjectComputerRunsOnRemote(t *testing.T) {
 // When the sign-in to Remote 1 expires, every computer request asks the user
 // to sign in again instead of failing with a generic error.
 func TestRemoteProjectComputerAsksToReconnectWhenSignedOut(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(targetOwnerContext(t), 20*time.Second)
 	defer cancel()
 	h, e := setupHubHandler(t)
 	srv, revoked, owner := fakeRemoteOV(t, "secret")
@@ -154,7 +157,7 @@ func TestRemoteProjectComputerAsksToReconnectWhenSignedOut(t *testing.T) {
 		serversRequest(http.MethodPost, "/projects/"+remoteProject+"/computer/start", url.Values{}),
 	} {
 		rec = httptest.NewRecorder()
-		e.ServeHTTP(rec, req)
+		e.ServeHTTP(rec, bootstrapRequest(req))
 		require.Equal(t, http.StatusUnauthorized, rec.Code, req.URL.Path)
 		require.Equal(t, reconnect, rec.Header().Get("HX-Redirect"), req.URL.Path)
 	}
@@ -204,7 +207,7 @@ func TestComputerSettingsIgnoresRemoteNavigationButRejectsRemoteSave(t *testing.
 			}
 		}
 	}
-	require.NoError(t, h.settingsRepo.Set(t.Context(), uiPreferenceSelectedProjectIDKey, remoteProject))
+	require.NoError(t, h.settingsRepo.Set(targetOwnerContext(t), uiPreferenceSelectedProjectIDKey, remoteProject))
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, serversRequest(http.MethodGet, "/settings/computer", nil))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -213,7 +216,7 @@ func TestComputerSettingsIgnoresRemoteNavigationButRejectsRemoteSave(t *testing.
 }
 
 func TestRemoteProjectEditUsesOwningServerPermissions(t *testing.T) {
-	ctx := t.Context()
+	ctx := targetOwnerContext(t)
 	hub, app := setupHubHandler(t)
 	srv, _, owner := fakeRemoteOV(t, "secret")
 	owner.computerSvc = service.NewProjectComputerService(owner.projectRepo, liveComputerFixture{})
@@ -229,12 +232,12 @@ func TestRemoteProjectEditUsesOwningServerPermissions(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, org.Store.SetServerAdmin(ctx, alice, bob.UserID, true))
 	project := createProject(t, owner, "Original")
-	policy, err := stores.ProjectAccess.Get(ctx, project.ID)
+	policy, err := stores.ProjectAccess.Get(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), project.ID)
 	require.NoError(t, err)
 	policy.OwnerUserID = bob.UserID
-	require.NoError(t, stores.ProjectAccess.Update(ctx, alice, *policy))
-	require.NoError(t, stores.ProjectAccess.SetMember(ctx, bob.UserID, project.ID, alice, "maintainer"))
-	require.NoError(t, owner.workerRepo.SetMaxWorkers(ctx, 7))
+	require.NoError(t, stores.ProjectAccess.Update(testOrgContext(t), alice, *policy))
+	require.NoError(t, stores.ProjectAccess.SetMember(models.WithPrincipal(ctx, bob.Principal), bob.UserID, project.ID, alice, "maintainer"))
+	require.NoError(t, owner.workerRepo.SetMaxWorkers(testOrgContext(t), 7))
 	rec := httptest.NewRecorder()
 	app.ServeHTTP(rec, serversRequest(http.MethodPost, "/servers", url.Values{"name": {"Remote"}, "url": {srv.URL}, "username": {"alice"}, "password": {"secret"}}))
 	require.Equal(t, 200, rec.Code, rec.Body.String())
@@ -281,4 +284,183 @@ func TestRemoteProjectEditUsesOwningServerPermissions(t *testing.T) {
 	require.Equal(t, "Renamed", updated.Name)
 	require.NotNil(t, updated.MaxWorkers)
 	require.Equal(t, 3, *updated.MaxWorkers)
+}
+
+func TestRemoteProjectGitHubSelection(t *testing.T) {
+	ctx := targetOwnerContext(t)
+	hub, app := setupHubHandler(t)
+	srv, _, host := fakeRemoteOV(t, "secret")
+	stores := host.remoteExecutor.Stores
+	db := stores.ChannelConnections.(interface {
+		persistence.ChannelStore
+		SaveGitHubCredential(context.Context, persistence.GitHubCredential) error
+		SelectedGitHub(context.Context, string) (string, error)
+	})
+	github := service.NewGitHubService(stores.Settings, "", "", "", "")
+	router := service.NewChannelMessageRouter(stores.ChannelTargets, stores.Settings)
+	router.ConfigureConnections(db, nil, db.Authorize)
+	router.OpenNative(nil, github, "")
+	github.SetChannelMessageRouter(router)
+	host.SetPersonalGitHubService(github)
+	host.SetGitHubService(github)
+	project := createProject(t, host, "Hosted project")
+	project.RepoURL = "https://github.com/team/backend"
+	for _, c := range []channel.Connection{
+		{ID: persistence.NewID(), DisplayName: "Host token", Scope: "github.com", Config: `{"Named":1,"API":"https://api.github.com"}`},
+		{ID: persistence.NewID(), DisplayName: "Host enterprise", Scope: "git.example.org", Config: `{"Named":1,"API":"https://git.example.org/api/v3"}`},
+	} {
+		c.OwnerKind, c.OwnerID, c.Enabled, c.Account = "user", models.BootstrapUserID, true, c.ID
+		require.NoError(t, db.SaveGitHubCredential(ctx, persistence.GitHubCredential{Connection: c, Secret: "host-only-secret", AuthorEmail: "private@example.org", Default: c.Scope != "github.com"}))
+	}
+	var selected, other string
+	for _, c := range github.GitHubChannels(ctx, project.ID) {
+		if c.Default {
+			other = c.ID
+		} else {
+			selected = c.ID
+		}
+	}
+	require.NotEmpty(t, selected)
+	require.NotEmpty(t, other)
+	bound, err := github.SelectGitHubChannel(ctx, project.ID, "", selected, "")
+	require.NoError(t, err)
+	require.NoError(t, host.projectRepo.UpdateSettings(bound, project))
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("POST", "/servers", url.Values{"name": {"Remote"}, "url": {srv.URL}, "username": {"alice"}, "password": {"secret"}}))
+	require.Equal(t, 200, rec.Code)
+	server := savedServerID(t, hub)
+	require.Eventually(t, func() bool { return hub.remoteSignedIn(ctx, server) && !hub.remoteDown(ctx, server) }, 5*time.Second, 50*time.Millisecond)
+	path := "/projects/" + remoteid.ID(server, project.ID)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("GET", path+"/edit", nil).WithContext(ctx))
+	require.Equal(t, 200, rec.Code)
+	body := rec.Body.String()
+	require.Contains(t, body, `name="github_connection_id"`)
+	require.Contains(t, body, `value="`+selected+`" selected`)
+	require.Contains(t, body, `value="`+other+`"`)
+	require.Contains(t, body, "Host enterprise")
+	require.NotContains(t, body, "host-only-secret")
+	require.NotContains(t, body, "private@example.org")
+	form := url.Values{"name": {"Edited"}, "repo_source": {"github"}, "repo_url": {project.RepoURL}, "github_original_id": {selected}, "github_connection_id": {other}}
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Equal(t, 204, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Header().Get("HX-Trigger"), "different server")
+
+	// Another tab saves a new selection while the original dialog stays open.
+	newer := channel.Connection{ID: persistence.NewID(), DisplayName: "New token", Scope: "github.com", Config: `{"Named":1,"API":"https://api.github.com"}`, OwnerKind: "user", OwnerID: models.BootstrapUserID, Enabled: true}
+	newer.Account = newer.ID
+	require.NoError(t, db.SaveGitHubCredential(ctx, persistence.GitHubCredential{Connection: newer, Secret: "new-secret"}))
+	changed, err := github.SelectGitHubChannel(ctx, project.ID, "", newer.ID, selected)
+	require.NoError(t, err)
+	require.NoError(t, host.projectRepo.UpdateSettings(changed, project))
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Equal(t, 204, rec.Code)
+	require.Contains(t, rec.Header().Get("HX-Trigger"), "Reopen Project Settings")
+
+	// Editing only the name should leave the newer selection alone.
+	form.Set("github_connection_id", selected)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Equal(t, 200, rec.Code, rec.Body.String())
+	saved, err := db.SelectedGitHub(ctx, project.ID)
+	require.NoError(t, err)
+	require.Equal(t, newer.ID, saved)
+
+	// Clearing a connection on a local checkout is an explicit, stale-checked edit.
+	host.SetLocalRepoPathEnabled(true)
+	form.Set("repo_source", "local")
+	form.Set("repo_path", t.TempDir())
+	form.Set("github_connection_id", "")
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Equal(t, 204, rec.Code)
+	require.Contains(t, rec.Header().Get("HX-Trigger"), "Reopen Project Settings")
+	form.Set("github_original_id", newer.ID)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Equal(t, 200, rec.Code, rec.Header().Get("HX-Trigger"))
+	saved, err = db.SelectedGitHub(ctx, project.ID)
+	require.NoError(t, err)
+	require.Empty(t, saved)
+	local, err := host.projectRepo.GetByID(ctx, project.ID)
+	require.NoError(t, err)
+	require.Empty(t, local.RepoURL)
+	require.Equal(t, form.Get("repo_path"), local.RepoPath)
+
+	// A dialog opened with None must not carry a newly assigned token to a different checkout.
+	form.Set("github_original_id", "")
+	changed, err = github.SelectGitHubChannel(ctx, project.ID, "", newer.ID, "")
+	require.NoError(t, err)
+	require.NoError(t, host.projectRepo.UpdateSettings(changed, local))
+	form.Set("repo_path", t.TempDir())
+	for _, picker := range []bool{true, false} {
+		if !picker {
+			form.Del("github_connection_id") // No connections were available when the form opened.
+		}
+		rec = httptest.NewRecorder()
+		app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+		require.Equal(t, 204, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Header().Get("HX-Trigger"), "Reopen Project Settings")
+	}
+	current, err := host.projectRepo.GetByID(ctx, project.ID)
+	require.NoError(t, err)
+	require.Equal(t, local.RepoPath, current.RepoPath)
+	saved, err = db.SelectedGitHub(ctx, project.ID)
+	require.NoError(t, err)
+	require.Equal(t, newer.ID, saved)
+
+	// A different user's private token is represented by the OV owner alone.
+	org := service.NewOrganizationService(stores.Organizations, "secret")
+	invite, err := org.Invite(ctx, models.BootstrapUserID, "member")
+	require.NoError(t, err)
+	bob, err := org.Accept(ctx, invite, "bob", "bob-long-password", "")
+	require.NoError(t, err)
+	require.NoError(t, stores.ProjectAccess.SetMember(ctx, models.BootstrapUserID, project.ID, bob.UserID, "maintainer"))
+	bobCtx := models.WithPrincipal(ctx, bob.Principal)
+	private := newer
+	private.ID = persistence.NewID()
+	private.Account, private.OwnerID, private.DisplayName = private.ID, bob.UserID, "Private token name"
+	require.NoError(t, db.SaveGitHubCredential(bobCtx, persistence.GitHubCredential{Connection: private, Secret: "bob-private-secret"}))
+	var previous string
+	for _, option := range github.GitHubChannels(bobCtx, project.ID) {
+		if option.Selected {
+			previous = option.ID
+		}
+	}
+	changed, err = github.SelectGitHubChannel(bobCtx, project.ID, "", private.ID, previous)
+	require.NoError(t, err)
+	require.NoError(t, host.projectRepo.UpdateSettings(changed, current))
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("GET", path+"/edit", nil).WithContext(ctx))
+	require.Equal(t, 200, rec.Code)
+	body = rec.Body.String()
+	require.Contains(t, body, "@bob")
+	for _, hidden := range []string{private.ID, private.DisplayName, "bob-private-secret", "(disconnected)"} {
+		require.NotContains(t, body, hidden)
+	}
+	match := regexp.MustCompile(`name="github_original_id" value="([^"]+)"`).FindStringSubmatch(body)
+	require.Len(t, match, 2)
+	require.Contains(t, body, `value="`+match[1]+`" selected disabled`)
+	form.Set("github_original_id", match[1])
+	form.Set("repo_path", current.RepoPath)
+	form.Set("name", "Unrelated edit")
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Equal(t, 200, rec.Code, rec.Header().Get("HX-Trigger"))
+	saved, err = db.SelectedGitHub(ctx, project.ID)
+	require.NoError(t, err)
+	require.Equal(t, private.ID, saved)
+	// Explicitly selecting None clears the private assignment, but cannot replay the stale edit.
+	form.Set("github_connection_id", "")
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Equal(t, 200, rec.Code, rec.Header().Get("HX-Trigger"))
+	saved, err = db.SelectedGitHub(ctx, project.ID)
+	require.NoError(t, err)
+	require.Empty(t, saved)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, serversRequest("PUT", path, form).WithContext(ctx))
+	require.Contains(t, rec.Header().Get("HX-Trigger"), "Reopen Project Settings")
 }

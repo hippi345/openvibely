@@ -102,6 +102,7 @@ func IsSwarmChildRole(role SwarmRole) bool {
 }
 
 type SwarmConfig struct {
+	WorkerBatchFailed                bool     `json:"worker_batch_failed,omitempty"`
 	Mode                             string   `json:"mode,omitempty"`
 	DefaultWorkerIsolation           string   `json:"default_worker_isolation,omitempty"`
 	MaxWorkers                       int      `json:"max_workers,omitempty"`
@@ -240,8 +241,10 @@ type Task struct {
 	SwarmRole                SwarmRole    `json:"swarm_role"`
 	SwarmExecutionActive     bool         `json:"swarm_execution_active,omitempty"`
 	SwarmInputPending        bool         `json:"swarm_input_pending,omitempty"`
+	WorkerEffort             string       `json:"-"` // Applied during worker creation only.
 	SwarmStatus              string       `json:"swarm_status"`
 	SwarmConfig              string       `json:"swarm_config"`
+	SwarmLimit               int          `json:"-"`
 	SwarmSequence            int          `json:"swarm_sequence"`
 	SwarmChildren            []Task       `json:"swarm_children,omitempty"`
 	SwarmParent              *Task        `json:"swarm_parent,omitempty"` // Read-only parent summary for child detail pages
@@ -249,6 +252,7 @@ type Task struct {
 	WorktreeBranch           string       `json:"worktree_branch"`
 	GitAutoAction            string       `json:"git_auto_action,omitempty" enums:"off,merge,create_pr"`
 	GitAutoTrigger           string       `json:"git_auto_trigger,omitempty" enums:"completion,goal_achieved"`
+	AutoPRTargetURL          *string      `json:"auto_pr_target_url,omitempty"` // Nil inherits, empty selects the project repository.
 	GitAutoRun               string       `json:"git_auto_run,omitempty" swaggerignore:"true"`
 	GitAutoError             string       `json:"git_auto_error,omitempty"`
 	AutoMerge                bool         `json:"auto_merge"`
@@ -269,6 +273,10 @@ type Task struct {
 	StartsNewContext         bool         `json:"-"`                               // Runtime-only: this dispatch starts a new model replay context
 	CreatedAt                time.Time    `json:"created_at"`
 	UpdatedAt                time.Time    `json:"updated_at"`
+	ArchivedAt               *time.Time   `json:"archived_at,omitempty"`
+	TrashedAt                *time.Time   `json:"trashed_at,omitempty"`
+	RestoredActive           bool         `json:"restored_active,omitempty"`
+	Pinned                   bool         `json:"pinned,omitempty"`
 	CompletedAt              *time.Time   `json:"completed_at,omitempty"`
 }
 
@@ -291,7 +299,10 @@ func TaskIsUserCancellable(task *Task) bool {
 	if task == nil {
 		return false
 	}
-	return task.Status == StatusRunning || task.Status == StatusQueued || (task.Status == StatusPending && task.Category == CategoryActive) || (task.SwarmRole == SwarmRoleParent && task.Status == StatusBlocked && task.Category == CategoryActive)
+	if task.Status == StatusPending {
+		return task.Category == CategoryActive || (task.Category == CategoryScheduled && (task.WorkerCapacityQueued || task.AutomationCapacityQueued))
+	}
+	return task.Status == StatusRunning || task.Status == StatusQueued || (task.SwarmRole == SwarmRoleParent && task.Status == StatusBlocked && task.Category == CategoryActive)
 }
 
 // ChainConfiguration defines the chaining behavior for tasks
@@ -332,4 +343,61 @@ func (t *Task) SetChainConfig(config *ChainConfiguration) error {
 	}
 	t.ChainConfig = string(data)
 	return nil
+}
+
+// DynamicSwarm distinguishes lead-directed work from persisted planner stages.
+const DynamicSwarm = "dynamic"
+
+// Dynamic leads and workers select models like ordinary conversations.
+func (t Task) UsesStandardTaskModel() bool {
+	return t.SwarmRole == SwarmRoleNone || t.SwarmStatus == DynamicSwarm
+}
+
+// Hold automatic Git actions for an incomplete shared batch. Invalid state
+// must never authorize a commit of a potentially unfinished checkout.
+func (t Task) HoldSharedGit() bool {
+	if t.SwarmRole != SwarmRoleParent || t.SwarmStatus != DynamicSwarm {
+		return false
+	}
+	cfg, err := ParseSwarmConfig(t.SwarmConfig)
+	return err != nil || cfg.WorkerBatchFailed
+}
+
+func (t Task) SharedWorker() bool {
+	return t.SwarmRole == SwarmRoleWorker && t.SwarmStatus == DynamicSwarm && t.ParentTaskID != nil
+}
+func (t Task) LegacySwarmParent() bool {
+	return t.SwarmRole == SwarmRoleParent && t.SwarmStatus != DynamicSwarm
+}
+func (t Task) ReservesWorkerSlot() bool {
+	return t.Status == StatusRunning || t.Status == StatusQueued || (t.Status == StatusPending && t.Category == CategoryActive)
+}
+
+func (t Task) Hidden() bool { return t.ArchivedAt != nil || t.TrashedAt != nil }
+
+// These locations are derived from timestamps and never stored in category.
+const (
+	LocationArchive TaskCategory = "archive"
+	LocationTrash   TaskCategory = "trash"
+)
+
+func (t *Task) Location() TaskCategory {
+	if t.TrashedAt != nil {
+		return LocationTrash
+	}
+	if t.ArchivedAt != nil {
+		return LocationArchive
+	}
+	return t.Category
+}
+
+func (t *Task) DetailCategories(hasSchedule bool) []TaskCategory {
+	if t.ID == "" {
+		return SelectableCategories
+	}
+	categories := []TaskCategory{CategoryActive, CategoryBacklog, CategoryCompleted}
+	if hasSchedule {
+		categories = []TaskCategory{CategoryScheduled}
+	}
+	return append(categories, LocationArchive, LocationTrash)
 }

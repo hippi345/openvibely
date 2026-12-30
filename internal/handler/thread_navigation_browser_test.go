@@ -30,7 +30,7 @@ func TestHandler_GetTaskCachedRefreshIncludesBoundedThread(t *testing.T) {
 			ex.PromptSent = fmt.Sprintf("prompt-%d", i)
 			ex.StartedAt = time.Unix(int64(i+1), 0)
 		})
-		require.NoError(t, h.execRepo.Complete(t.Context(), ex.ID, models.ExecCompleted, fmt.Sprintf("output-%d", i), "", 0, 0))
+		require.NoError(t, h.execRepo.Complete(targetOwnerContext(t), ex.ID, models.ExecCompleted, fmt.Sprintf("output-%d", i), "", 0, 0))
 	}
 	cold := htmxGet(e, "/tasks/"+task.ID)
 	assertCode(t, cold, http.StatusOK)
@@ -96,7 +96,7 @@ func testTaskCachedNavigationRefresh(t *testing.T, large bool, modes ...string) 
 	if large {
 		output = strings.Repeat("**Earlier message**\n"+output, 180)
 	}
-	require.NoError(t, h.execRepo.Complete(t.Context(), ex.ID, models.ExecCompleted, output, "", 0, 0))
+	require.NoError(t, h.execRepo.Complete(testOrgContext(t), ex.ID, models.ExecCompleted, output, "", 0, 0))
 	path := "/tasks/" + task.ID
 	runner := fmt.Sprintf(`<script>
 window.addEventListener('DOMContentLoaded',function(){
@@ -167,11 +167,13 @@ window.addEventListener('DOMContentLoaded',function(){
    await checkToggle();
    assert(document.querySelectorAll('.stream-tool').length<40,'initial task page rendered offscreen tools');
    await window.materializeVirtualChatRows(view(),{renderLazy:false});
+   const initialURL=location.pathname+location.search;
    const originalPrompt=document.querySelector('.chat-bubble-user-msg').textContent;
    await openVibelyNavigateProject(%q);
    await until(()=>view()?.dataset.taskId===%q,'other thread');
    await fetch('/advance');
-   let warmURL=%q;
+   // Reuse the actual standalone URL, including any restored project and tab.
+   let warmURL=initialURL;
    for(let round=0;round<2;round++){
      document.documentElement.dataset.threadWidth=round===0?'focused':'full';
      // Hold the cached page's delayed initializer until the user has scrolled.
@@ -188,7 +190,7 @@ window.addEventListener('DOMContentLoaded',function(){
      if(round===1) window.releaseStandaloneThread(new URL(warmURL,location.href).pathname.split("/").pop());
      const beforeWarmParses=parsedSources;
      let done=false;
-     const warm=openVibelyNavigateProject(warmURL).then(()=>{done=true});
+     const warm=openVibelyNavigate(warmURL,warmURL).then(()=>{done=true});
      await until(()=>view()?.dataset.taskId===%q,'cached preview');
      assert(!done,'preview waited for network');
      await checkToggle();
@@ -257,7 +259,7 @@ window.addEventListener('DOMContentLoaded',function(){
    assert(document.querySelectorAll('.stream-tool').length<40,'history restoration rendered offscreen tools');
    await fetch('/browser-result?status=pass');
  })().catch(e=>fetch('/browser-result?status='+encodeURIComponent(e.stack||String(e))));
-});</script>`, "/tasks/"+other.ID, other.ID, path, large, task.ID, "/tasks/"+other.ID, other.ID)
+});</script>`, "/tasks/"+other.ID, other.ID, large, task.ID, "/tasks/"+other.ID, other.ID)
 	var threadRequests atomic.Int32
 	var warmRequests atomic.Int32
 	results := make(chan string, 1)
@@ -274,7 +276,7 @@ window.addEventListener('DOMContentLoaded',function(){
 			return
 		}
 		if r.URL.Path == "/advance" {
-			if err := h.execRepo.Complete(r.Context(), ex.ID, models.ExecCompleted, output+"\nauthoritative-update", "", 0, 0); err != nil {
+			if err := h.execRepo.Complete(bootstrapRequest(r).Context(), ex.ID, models.ExecCompleted, output+"\nauthoritative-update", "", 0, 0); err != nil {
 				t.Error(err)
 			}
 			pending := &models.ThreadInput{
@@ -283,7 +285,7 @@ window.addEventListener('DOMContentLoaded',function(){
 				InputMode: models.ThreadInputModeQueued, InputStatus: models.ThreadInputPending,
 				Content: "queued-while-away",
 			}
-			if err := h.threadInputRepo.CreateQueued(r.Context(), pending); err != nil {
+			if err := h.threadInputRepo.CreateQueued(bootstrapRequest(r).Context(), pending); err != nil {
 				t.Error(err)
 			}
 			w.WriteHeader(http.StatusNoContent)

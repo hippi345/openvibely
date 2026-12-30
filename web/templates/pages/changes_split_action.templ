@@ -25,21 +25,23 @@ templ changesPickerButton(id, label, shortLabel string) {
 
 templ changesSplitActionView(task *models.Task, taskPR *models.TaskPullRequest, localUnavailable, composer bool) {
  {{ prefix := "changes"; if composer { prefix = "composer-changes" } }}
- @templates.MenuStyles()
+ if task.ID != "OV_TASK" {
+  @templates.MenuStyles()
+ }
+ if !composer {
+  @components.PickerLoadingStyles()
+ }
  @components.InspectorStyles()
  <div data-changes-split data-composer-action={ fmt.Sprint(composer) } data-task-id={ task.ID } data-project-id={ task.ProjectID } data-local-available={ fmt.Sprint(!localUnavailable && task.MergeStatus != models.MergeStatusMerged) } data-task-merged={ fmt.Sprint(task.MergeStatus == models.MergeStatusMerged) } data-linked-pr={ fmt.Sprint(taskPR != nil) } data-task-running={ fmt.Sprint(task.Status == models.StatusRunning) } data-primary-disabled="true">
   <div class="join ov-changes-split">
-   if taskPR != nil {
-    <a class={ "btn join-item btn-disabled", templ.KV("ov-changes-action-btn btn-sm", !composer), templ.KV("btn-ghost btn-xs h-6 min-h-0 text-xs font-normal px-2", composer) } data-linked-pr-action aria-disabled="true" tabindex="-1" href={ templ.SafeURL(taskPR.PRURL) } target="_blank" rel="noopener noreferrer">View PR #{ fmt.Sprint(taskPR.PRNumber) }</a>
+   if taskPR != nil || task.ID == "OV_TASK" {
+    {{ link := taskPR; if link == nil { link = &models.TaskPullRequest{} } }}
+    <a class={ "btn join-item btn-disabled", templ.KV("ov-changes-action-btn btn-sm", !composer), templ.KV("btn-ghost btn-xs h-6 min-h-0 text-xs font-normal px-2", composer) } data-linked-pr-action aria-disabled="true" tabindex="-1" href={ templ.SafeURL(link.PRURL) } target="_blank" rel="noopener noreferrer">View PR #{ fmt.Sprint(link.PRNumber) }</a>
    }
    <button type="button" class={ "btn join-item", templ.KV("ov-changes-action-btn btn-sm", !composer), templ.KV("btn-ghost btn-xs h-6 min-h-0 text-xs font-normal px-2", composer) } data-changes-primary disabled aria-disabled="true" aria-busy="true" hidden?={ taskPR != nil }>
-    if composer {
-     <span class="composer-action-skeleton" role="status" aria-label="Loading Git action"></span>
-    } else {
-     Loading…
-    }
+    <span class="composer-action-skeleton" role="status" aria-label="Loading Git action"></span>
    </button>
-   <button type="button" class={ "btn join-item", templ.KV("ov-changes-action-btn btn-sm", !composer), templ.KV("btn-ghost btn-xs h-6 min-h-0 text-xs font-normal px-2", composer) } data-changes-settings-toggle disabled popovertarget={ prefix + "-split-settings" } aria-label="Action settings" aria-expanded="false">
+   <button type="button" class={ "btn join-item", templ.KV("ov-changes-action-btn btn-sm", !composer), templ.KV("btn-ghost btn-xs h-6 min-h-0 text-xs font-normal px-2", composer) } data-changes-settings-toggle data-picker-skeleton?={ taskPR == nil } disabled popovertarget={ prefix + "-split-settings" } aria-label="Action settings" aria-expanded="false">
     if composer {
      @components.ComposerActionChevron()
     } else {
@@ -57,7 +59,7 @@ templ changesSplitActionView(task *models.Task, taskPR *models.TaskPullRequest, 
     <select hidden data-changes-repo></select>
     @changesPickerButton(prefix + "-target-branch", "Target branch", "Branch")
     <select hidden data-changes-branch></select>
-    <p class="text-xs opacity-60 mt-2" data-changes-linked-note hidden>The linked PR keeps its original destination.</p>
+    <p class="text-xs opacity-60 mt-2" data-changes-linked-note hidden>Choose a repository or branch to publish another PR.</p>
    </div>
    <div class="inspector-section" role="tabpanel" id={ prefix + "-local-fields" } aria-labelledby={ prefix + "-local-tab" } data-changes-local-fields hidden>
     @changesPickerButton(prefix + "-local-branch", "Target branch", "Branch")
@@ -75,7 +77,6 @@ templ changesSplitActionView(task *models.Task, taskPR *models.TaskPullRequest, 
     <div role="status" class="px-3 py-2 text-xs"></div>
     <button type="button" class="ov-menu-option" data-branch-retry hidden>Retry loading branches</button>
    </div>
-   <p class="text-xs opacity-60 mt-4" data-changes-save-state role="status" hidden>Preferences were not saved. Change a setting to retry.</p>
    <p class="text-xs text-error mt-2" data-changes-error role="alert" hidden></p>
    <button type="button" class="btn btn-ghost btn-xs mt-2" data-changes-retry hidden>Retry loading</button>
   </div>
@@ -85,9 +86,7 @@ templ changesSplitActionView(task *models.Task, taskPR *models.TaskPullRequest, 
       @components.TaskWorktreeMergeActionItem(task, action)
     }
    }
-   if taskPR == nil {
-    <button type="button" data-changes-pr-transport hx-post={ fmt.Sprintf("/tasks/%s/worktree/pull-request", task.ID) } hx-target={ "#" + components.TaskPaneDOMID(ctx, task.ID, "changes-content") } hx-swap="innerHTML" hx-disabled-elt="[data-changes-split] button">Create PR</button>
-   }
+   <button type="button" data-changes-pr-transport hx-post={ fmt.Sprintf("/tasks/%s/worktree/pull-request", task.ID) } hx-target={ "#" + components.TaskPaneDOMID(ctx, task.ID, "changes-content") } hx-swap="innerHTML" hx-disabled-elt="[data-changes-split] button">Create PR</button>
   </div>
  </div>
  <style>
@@ -178,6 +177,40 @@ templ changesSplitActionScript() {
    button.textContent=label;
    button.removeAttribute('aria-label');
   }
+  function mountComposer(pane,summary){
+   const host=pane.querySelector('[data-composer-changes-action]');
+   if(!host)return;
+   const action=summary.files>0&&summary.merge_status!=='merged'&&summary.composer_action;
+   const key=JSON.stringify([summary.action_revision,action]);
+   if(host._actionKey===key&&host.childElementCount)return;
+   host._actionKey=key;
+   host.hidden=true;host.replaceChildren();
+   if(!action)return;
+   const template=document.getElementById('ov-task-pane-template').content.querySelector('#ov-pane-git');
+   const root=template.content.querySelector('[data-changes-split]').cloneNode(true);
+   const {taskId,projectId,taskPaneSuffix}=pane.dataset;
+   const linked=!!action.pr_number;
+   Object.assign(root.dataset,{taskId,projectId,linkedPr:linked,taskRunning:summary.status==='running',localAvailable:action.local_available});
+   root._gitPreview=action.preferences;
+   for(const el of root.querySelectorAll('[id],[aria-controls],[aria-labelledby],[popovertarget]')){
+    for(const attr of ['id','aria-controls','aria-labelledby','popovertarget']){
+     if(el.hasAttribute(attr))el.setAttribute(attr,el.getAttribute(attr).replace(/OV_SUFFIX$/, '')+taskPaneSuffix);
+    }
+   }
+   const link=root.querySelector('[data-linked-pr-action]');
+   if(linked){
+    if(!/^https?:\/\//i.test(action.pr_url))return;
+    link.href=action.pr_url;link.textContent='View PR #'+action.pr_number;
+    root.querySelector('[data-changes-pr-transport]').remove();
+   }else link.remove();
+   if(!action.local_available)root.querySelectorAll('[data-merge-type]').forEach(el=>el.remove());
+   for(const el of root.querySelectorAll('[hx-post]')){
+    el.setAttribute('hx-post',el.getAttribute('hx-post').replace('OV_TASK',encodeURIComponent(taskId)));
+    el.setAttribute('hx-target','#changes-content'+taskPaneSuffix);
+    el.setAttribute('hx-disabled-elt','#'+host.id+' button');
+   }
+   host.append(root);host.hidden=false;init();
+  }
   function init(){
    document.querySelectorAll('[data-composer-changes-action] > button[aria-busy="true"]').forEach(button=>{
     restoreLabel(button,button.closest('[data-task-change-activity]')?.dataset.taskId);
@@ -185,9 +218,9 @@ templ changesSplitActionScript() {
    document.querySelectorAll('[data-changes-split]').forEach(root=>{
    if(states.has(root))return;
    const find=s=>root.querySelector(s),primary=find('[data-changes-primary]'),toggle=find('[data-changes-settings-toggle]'),panel=find('[data-changes-settings]');
-   const repo=find('[data-changes-repo]'),branch=find('[data-changes-branch]'),localBranch=find('[data-changes-local-branch]'),method=find('[data-changes-method]'),error=find('[data-changes-error]'),saveState=find('[data-changes-save-state]'),retry=find('[data-changes-retry]');
+   const repo=find('[data-changes-repo]'),branch=find('[data-changes-branch]'),localBranch=find('[data-changes-local-branch]'),method=find('[data-changes-method]'),error=find('[data-changes-error]'),retry=find('[data-changes-retry]');
    const endpoint='/tasks/'+encodeURIComponent(root.dataset.taskId)+'/worktree/';
-   let settingsLoading=true,prefs=null,linkedTarget=null,choices=[],pending=Promise.resolve(),saveFailed=false,busy=false,saveCount=0,page=0,branchVersion=0,githubError='',localError='',localVersion=0,localChecked='',localLoading=false,mergeAllowed=false,rebaseAllowed=false;
+   let settingsLoading=true,prefs=null,choices=[],saveFailed=false,busy=false,saving=false,page=0,branchVersion=0,githubError='',localError='',localVersion=0,localChecked='',localLoading=false,mergeAllowed=false,rebaseAllowed=false;
    const linked=root.dataset.linkedPr==='true',canLocal=root.dataset.localAvailable==='true';
    const composer=root.dataset.composerAction==='true';
    // The settings half already tracks its open state with aria-expanded.
@@ -230,7 +263,7 @@ templ changesSplitActionScript() {
     if(label){primary.textContent=label;primary.removeAttribute('aria-label');}
     else restoreLabel(primary,root.dataset.taskId);
    }
-   let loadVersion=0;
+   let loadVersion=0,preview=root._gitPreview;
    function showError(message){error.textContent=message||'';error.hidden=!message;}
    function scopedURL(path){const url=new URL(path,location.origin);url.searchParams.set('project_id',root.dataset.projectId);return url.pathname+url.search;}
    async function request(mode,url,options={}){
@@ -251,7 +284,7 @@ templ changesSplitActionScript() {
     positionOptions();
    }
    const controller=window.ovMenuController.create({trigger:()=>toggle,panels:[panel],isOpen,escape:()=>{if(active){closeOptions(true);return false;}},open:()=>{if(toggle.disabled)return;panel.hidden=false;if(nativePopover)panel.showPopover();else panel.setAttribute('data-menu-open','true');toggle.setAttribute('aria-expanded','true');position();},close:()=>{closeOptions();if(nativePopover)panel.hidePopover();panel.hidden=true;panel.removeAttribute('data-menu-open');toggle.setAttribute('aria-expanded','false');}});
-   toggle.addEventListener('click',event=>{event.preventDefault();if(!toggle.disabled)controller.toggle(event);});
+   toggle.addEventListener('click',async event=>{event.preventDefault();if(preview)await load();if(root.isConnected&&!root.closest('[hidden]')&&!toggle.disabled)controller.toggle(event);});
    panel.addEventListener('toggle',position);
    // Scope the echo to this control, even when another picker shows the same task.
    const pickerID=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -268,19 +301,44 @@ templ changesSplitActionScript() {
     }else render();
    }};states.set(root,state);
    const linkedAction=find('[data-linked-pr-action]');
+   let viewLatest=linked;
    if(linkedAction)linkedAction.addEventListener('click',event=>{if(linkedAction.getAttribute('aria-disabled')==='true')event.preventDefault();});
-   function setGroupDisabled(disabled){toggle.disabled=disabled||(root.dataset.taskMerged==='true'&&prefs?.mode==='local');if(linkedAction){linkedAction.classList.toggle('btn-disabled',disabled);linkedAction.setAttribute('aria-disabled',String(disabled));if(disabled)linkedAction.setAttribute('tabindex','-1');else linkedAction.removeAttribute('tabindex');}if(disabled)root.dataset.primaryDisabled='true';if(toggle.disabled&&isOpen())controller.close(false);}
+   function updateGroup(locked=false){
+    window.ovMenuController.updatePickerLoading(toggle,{
+     loading:settingsLoading,
+     known:primary.hidden||!!primary.textContent.trim(),
+     locked:locked||(root.dataset.taskMerged==='true'&&prefs?.mode==='local')
+    });
+    const disabled=settingsLoading||locked;
+    if(linkedAction){
+     linkedAction.classList.toggle('btn-disabled',disabled);
+     linkedAction.setAttribute('aria-disabled',String(disabled));
+     if(disabled)linkedAction.setAttribute('tabindex','-1');else linkedAction.removeAttribute('tabindex');
+    }
+    if(disabled)root.dataset.primaryDisabled='true';
+    if(toggle.disabled&&isOpen())controller.close(false);
+   }
    function render(){
-    const merging=prefs?.mode==='local'&&window.isTaskMergePending?.(root.dataset.taskId)===true;
-    setGroupDisabled(settingsLoading||busy||merging);
-    saveState.hidden=!saveFailed||saveCount>0;
-    if(settingsLoading||!prefs)return;
+    const merging=(preview||prefs)?.mode==='local'&&window.isTaskMergePending?.(root.dataset.taskId)===true;
+    updateGroup(busy||merging);
+    if(settingsLoading)return;
+    if(preview){
+     primary.textContent=actionName(preview);primary.hidden=linked;
+     primary.removeAttribute('aria-label');primary.setAttribute('aria-busy','false');
+     primary.disabled=busy||root.dataset.taskRunning==='true'||(preview.mode==='local'&&(!canLocal||merging||root.dataset.taskMerged==='true'));
+     primary.setAttribute('aria-disabled',String(primary.disabled));
+     root.dataset.primaryDisabled=String(!linked&&primary.disabled);
+     return;
+    }
+    if(!prefs)return;
     const rebaseOption=method.querySelector('[value="rebase"]');if(rebaseOption){rebaseOption.disabled=localChecked!==prefs.local_branch||!rebaseAllowed;rebaseOption.hidden=rebaseOption.disabled;}
     const pr=prefs.mode==='pr',choice=choices.find(c=>c.url===prefs.repository),localValid=Array.from(localBranch.options).some(o=>o.value===prefs.local_branch),methodValid=Array.from(method.options).some(o=>o.value===prefs.method&&!o.disabled);
     find('[data-changes-pr-fields]').hidden=!pr;find('[data-changes-local-fields]').hidden=pr;
     root.querySelectorAll('[data-changes-mode]').forEach(button=>{const selected=button.dataset.changesMode===prefs.mode;button.tabIndex=selected?0:-1;button.setAttribute('aria-selected',String(selected));});
-    repo.value=linkedTarget?.repository||prefs.repository;const selectedBranch=linkedTarget?linkedTarget.branch:prefs.branch;if(!Array.from(branch.options).some(o=>o.value===selectedBranch)){const option=document.createElement('option');option.value=selectedBranch;option.textContent=selectedBranch||(linkedTarget?'See linked PR':'Select a branch');branch.append(option);}branch.value=selectedBranch;localBranch.value=prefs.local_branch;method.value=prefs.method;
-    repo.disabled=linked;branch.disabled=linked;find('[data-changes-linked-note]').hidden=!linked;
+    repo.value=prefs.repository;
+    if(!Array.from(branch.options).some(o=>o.value===prefs.branch))branch.add(new Option(prefs.branch||'Select a branch',prefs.branch));
+    branch.value=prefs.branch;localBranch.value=prefs.local_branch;method.value=prefs.method;
+    find('[data-changes-linked-note]').hidden=!viewLatest;
     for(const select of selects){
      const button=select.previousElementSibling;
      const text=select.selectedOptions[0]?.textContent||'Select '+button.dataset.changesPicker.toLowerCase();
@@ -290,46 +348,47 @@ templ changesSplitActionScript() {
      button.disabled=select.disabled||!select.options.length;
     }
     if(active===method)renderOptions();
-    const view=find('[data-linked-pr-action]');if(view)view.hidden=!pr;primary.hidden=pr&&linked;
+    const showLink=pr&&viewLatest;
+    if(linkedAction)linkedAction.hidden=!showLink;primary.hidden=showLink;
     const destinations={merge:'Merge into ',ff:'Fast-forward ',rebase:'Rebase onto ',squash:'Squash merge into '};
     primary.textContent=actionName(prefs);
-    if(composer&&root.isConnected&&root.dataset.taskMerged!=='true'&&!saveFailed&&!saveCount){
-     labels.set(root.dataset.taskId,pr&&linked?view.textContent:primary.textContent);
+    if(composer&&root.isConnected&&root.dataset.taskMerged!=='true'&&!saveFailed&&!saving){
+     labels.set(root.dataset.taskId,showLink?linkedAction.textContent:primary.textContent);
      if(labels.size>100)labels.delete(labels.keys().next().value);
     }
     primary.title=pr?(choice?choice.name+':'+prefs.branch:'Select a PR destination'):(destinations[prefs.method]||'Merge into ')+prefs.local_branch;
     primary.setAttribute('aria-label',pr?primary.textContent+' ('+primary.title+')':primary.title);
     if(root.dataset.taskRunning==='true')primary.title='Wait for the task to finish before '+(pr?'creating a pull request.':'merging or rebasing.');
-    const checkingLocal=!pr&&localLoading,waiting=saveCount>0||checkingLocal;
+    const checkingLocal=!pr&&localLoading,waiting=saving||checkingLocal;
     primary.disabled=root.dataset.taskRunning==='true'||busy||merging||saveFailed||(pr?(!choice||!prefs.branch):(root.dataset.taskMerged==='true'||!canLocal||!localValid||(!checkingLocal&&(!methodValid||localChecked!==prefs.local_branch||!mergeAllowed))));
-    root.dataset.primaryDisabled=String(pr&&linked?(linkedAction?.getAttribute('aria-disabled')==='true'):primary.disabled);
+    root.dataset.primaryDisabled=String(showLink?(linkedAction?.getAttribute('aria-disabled')==='true'):primary.disabled);
     primary.setAttribute('aria-busy',String(waiting||busy||merging));
     primary.setAttribute('aria-disabled',String(primary.disabled||waiting));
     if(!checkingLocal)delete root.dataset.revalidating;
-    if(root.isConnected&&!busy&&!merging&&!saveCount&&!saveFailed&&!checkingLocal&&root.dataset.taskMerged!=='true'){
+    if(root.isConnected&&!busy&&!merging&&!saving&&!saveFailed&&!checkingLocal&&root.dataset.taskMerged!=='true'){
      cache(snapshots,cacheKey,{label:primary.textContent,disabled:root.dataset.primaryDisabled==='true'});
     }
     position();
    }
-   function save(){
-    const snapshot={...prefs};saveCount++;render();
-    pending=pending.catch(()=>{}).then(()=>request('git_save',endpoint+'action-settings',{
-     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...snapshot,picker_id:pickerID})
-    })).then(()=>{
+   const saves=window.ovPreferenceController(({snapshot})=>request('git_save',endpoint+'action-settings',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...snapshot,picker_id:pickerID})
+   }),(event,{snapshot})=>{
+    saving=event==='change';saveFailed=event==='error';
+    if(event==='saved'){
      cache(remembered,projectKey,{task:root.dataset.taskId,label:actionName(snapshot)});
      if(!root.isConnected)snapshots.delete(cacheKey);
-     saveFailed=false;
      showError(prefs.mode==='pr'?githubError:localError);
-    }).catch(err=>{
-     saveFailed=true;showError(err.message);
-    }).finally(()=>{saveCount--;render();});
-   }
+    }
+    render();
+   });
+   function save(){viewLatest=false;saves.change(cacheKey,{snapshot:{...prefs}});}
    // Keep the selects as the source of values and change events. The nested
    // popover shares the settings controller so Escape dismisses one level.
    const selects=[repo,branch,localBranch,method];
    const options=find('.ov-changes-options'),search=options.querySelector('input'),list=options.querySelector('[data-options]');
    const status=options.querySelector('[role="status"]'),branchRetry=find('[data-branch-retry]');
    let active=null,hasMore=true,loading=false,branchError='';
+   const picker=window.ovMenuController.searchable({search,list,options:()=>list.children,fallback:()=>active?.previousElementSibling});
    if(!nativePopover)options.removeAttribute('popover');
    function positionOptions(){
     if(!active)return;
@@ -355,11 +414,11 @@ templ changesSplitActionScript() {
     if(exact.value!==previous)window.openVibelyScrollIntoPanel(exact,{container:list});
    }
    search.addEventListener('focus',()=>highlightExact());
+   search.addEventListener('blur',()=>list.querySelector('[data-active]')?.removeAttribute('data-active'));
    function renderOptions(added=null){
     const query=search.value.trim(),remote=active===branch;
     const contains=window.ovMenuController.searchPattern(query);
     const rows=document.createDocumentFragment();
-    const focused=document.activeElement;
     for(const option of added||active.options){
      if(!option.value||option.hidden||!contains.test(option.textContent))continue;
      const row=document.createElement('button');
@@ -368,11 +427,9 @@ templ changesSplitActionScript() {
      row.setAttribute('aria-pressed',String(option.selected));
      rows.append(row);
     }
-    const restore=!added&&list.contains(focused);
     const previous=list.querySelector('[data-active]')?.value;
-    if(added)list.append(rows);else list.replaceChildren(rows);
-    if(restore)Array.from(list.children).find(row=>row.value===focused.value)?.focus({preventScroll:true});
-    if(focused===search)highlightExact(previous);
+    if(added)list.append(rows);else picker.refresh(()=>list.replaceChildren(rows));
+    if(document.activeElement===search)highlightExact(previous);
     branchRetry.hidden=!remote||!branchError;
     status.textContent=remote&&branchError?branchError:remote&&loading?'Loading branches…':list.childElementCount?'':'No matches';
     positionOptions();
@@ -386,12 +443,12 @@ templ changesSplitActionScript() {
      button.setAttribute('aria-expanded','true');
      options.setAttribute('aria-label',button.dataset.changesPicker);
      search.parentElement.hidden=select!==branch&&select!==localBranch;
-     search.value='';options.hidden=false;
+     options.hidden=false;
      if(nativePopover)options.showPopover();
-     list.scrollTop=0;renderOptions();
+     picker.open();renderOptions();
      const selected=list.querySelector('[aria-pressed="true"]:enabled');
      window.openVibelyScrollIntoPanel(selected,{container:list});
-     (search.parentElement.hidden?selected||list.querySelector(':enabled'):search)?.focus({preventScroll:true});
+     if(search.parentElement.hidden)(selected||picker.items()[0])?.focus({preventScroll:true});
     });
    }
    panel.addEventListener('click',event=>{
@@ -401,28 +458,33 @@ templ changesSplitActionScript() {
    list.addEventListener('click',event=>{
     const row=event.target.closest('button');if(!row||!active)return;
     const select=active;closeOptions(true);
-    if(row.value===select.value)return;
+    if(row.value===select.value){
+     if(viewLatest && (select===repo||select===branch)){viewLatest=false;render();}
+     return;
+    }
     select.value=row.value;select.dispatchEvent(new Event('change',{bubbles:true}));
    });
    search.addEventListener('input',()=>{list.scrollTop=0;renderOptions();});
+   // The shared menu backdrop moves Tab focus during capture. Observe where
+   // focus lands, leaving clicks on the picker triggers to their own toggles.
+   options.addEventListener('focusout',event=>{
+    const next=event.relatedTarget;
+    if(next && !options.contains(next) && !next.closest('[data-changes-picker]')) closeOptions();
+   });
    options.addEventListener('keydown',event=>{
     if(event.isComposing)return;
-    if(event.key==='Tab'){closeOptions(true);return;}
-    const exact=list.querySelector('[data-active]');
+    const exact=event.target===search&&list.querySelector('[data-active]');
     if(event.key==='Enter'&&event.target===search){
-     event.preventDefault();
-     if(!exact&&active===branch&&hasMore&&search.value.trim())return;
-     (exact||options.querySelector('button:enabled:not([hidden])'))?.click();
+     // A later page can contain a case-sensitive exact match.
+     if(!exact&&active===branch&&hasMore&&search.value.trim()){event.preventDefault();return;}
+     picker.keydown(event,{current:exact||search});
      return;
     }
     if(!['ArrowDown','ArrowUp'].includes(event.key))return;
-    event.preventDefault();
-    const rows=Array.from(list.querySelectorAll(':enabled'));
-    if(!search.parentElement.hidden)rows.unshift(search);
-    if(!branchRetry.hidden)rows.push(branchRetry);
-    const start=event.target===search&&exact?exact:event.target;
-    const index=rows.indexOf(start)+(event.key==='ArrowDown'?1:-1);
-    if(rows[index]){exact?.removeAttribute('data-active');rows[index].focus();}
+    const items=picker.items();
+    if(!search.parentElement.hidden)items.unshift(search);
+    if(!branchRetry.hidden)items.push(branchRetry);
+    picker.keydown(event,{items,current:exact||event.target});
    });
    function resetBranches(){
     closeOptions();page=0;branchVersion++;hasMore=true;loading=false;branchError='';
@@ -430,7 +492,7 @@ templ changesSplitActionScript() {
    }
    branchRetry.addEventListener('click',loadBranches);
    async function loadBranches(){
-    if(!root.isConnected||active!==branch||!hasMore||loading||linked||!prefs?.repository)return;
+    if(!root.isConnected||active!==branch||!hasMore||loading||!prefs?.repository)return;
     const version=branchVersion,next=page+1,added=[];
     if(document.activeElement===branchRetry)search.focus({preventScroll:true});
     loading=true;branchError='';branchRetry.hidden=true;status.textContent='Loading branches…';
@@ -476,9 +538,16 @@ templ changesSplitActionScript() {
    branch.addEventListener('change',()=>{prefs.branch=branch.value.trim();render();save();});
    localBranch.addEventListener('change',()=>{prefs.local_branch=localBranch.value;loadLocalEligibility();save();});
    method.addEventListener('change',()=>{prefs.method=method.value;render();save();});
-   primary.addEventListener('click',async()=>{
+   primary.addEventListener('click',async ()=>{
+    if(preview){
+     const before=preview;
+     await load();
+     if(!root.isConnected||root.closest('[hidden]')||!prefs||actionName(before)!==actionName(prefs)||
+        (before.mode==='local'?before.local_branch&&before.local_branch!==prefs.local_branch:
+          (before.repository&&before.repository!==prefs.repository)||(before.branch&&before.branch!==prefs.branch)))return;
+    }
+    if(saving)saves.flush();
     if(primary.disabled||primary.getAttribute('aria-disabled')==='true'||!prefs)return;
-    await pending;if(primary.disabled||primary.getAttribute('aria-disabled')==='true'||!prefs)return;
     let transport,values;
     if(prefs.mode==='pr'){transport=find('[data-changes-pr-transport]');values={target_repo:prefs.repository,base:prefs.branch};}
     else{transport=Array.from(root.querySelectorAll('[data-merge-type]')).find(el=>el.dataset.mergeType===prefs.method);values={merge_type:prefs.method,merge_source:'changes_tab',changes_target:prefs.local_branch};}
@@ -491,36 +560,38 @@ templ changesSplitActionScript() {
     else render();
    });
    async function load(){
-    if(saveCount||busy)return;
+    if(saving||saveFailed||busy)return;
+    preview=null;
     const version=++loadVersion;
     localVersion++;branchVersion++;
     const previous=snapshots.get(cacheKey);
     if(composer && previous && !previous.disabled && !root.hidden && root.dataset.taskRunning!=='true')root.dataset.revalidating='true';
-    settingsLoading=true;setGroupDisabled(true);retry.hidden=true;primary.disabled=true;primary.setAttribute('aria-disabled','true');primary.setAttribute('aria-busy','true');try{
+    settingsLoading=true;updateGroup();retry.hidden=true;primary.disabled=true;primary.setAttribute('aria-disabled','true');primary.setAttribute('aria-busy','true');try{
     const data=await request('git_settings',endpoint+'action-settings');
     if(version!==loadVersion||!root.isConnected)return;
-    saveFailed=false;prefs=data.preferences;choices=data.repositories||[];linkedTarget=data.linked_pr||null;githubError=data.github_error||'';
+    saveFailed=false;prefs=data.preferences;choices=data.repositories||[];githubError=data.github_error||'';
     if(linked)prefs.mode='pr';
-    if(linkedTarget&&!choices.some(c=>c.url===linkedTarget.repository))choices.push({url:linkedTarget.repository,name:linkedTarget.repository.replace(/^https:\/\//,''),default_branch:linkedTarget.branch});
     fill(repo,choices.map(c=>({value:c.url,label:c.name})));
     if(prefs.repository&&!choices.some(c=>c.url===prefs.repository)){const option=document.createElement('option');option.value=prefs.repository;option.textContent=prefs.repository.replace(/^https:\/\//,'')+' · Unavailable';option.disabled=true;repo.append(option);}
     fill(localBranch,data.local_branches.map(name=>({value:name,label:name})));
-    showError(prefs.mode==='pr'?githubError:localError);retry.hidden=!githubError;settingsLoading=false;loadLocalEligibility();if(prefs.mode==='pr')resetBranches();
+    showError(prefs.mode==='pr'?githubError:localError);retry.hidden=!githubError;settingsLoading=false;const checked=loadLocalEligibility();if(prefs.mode==='pr')resetBranches();else await checked;
    }catch(err){
     if(version!==loadVersion||!root.isConnected)return;
     delete root.dataset.revalidating;snapshots.delete(cacheKey);labels.delete(root.dataset.taskId);
-    prefs=null;settingsLoading=false;setGroupDisabled(false);primary.disabled=true;
+    prefs=null;settingsLoading=false;updateGroup();primary.disabled=true;
     root.dataset.primaryDisabled=String(!(linked&&linkedAction&&!linkedAction.hidden&&linkedAction.getAttribute('aria-disabled')!=='true'));primary.setAttribute('aria-disabled','true');primary.setAttribute('aria-busy','false');showError(err.message);primary.textContent='Action unavailable';primary.setAttribute('aria-label','Action unavailable');retry.hidden=false;
    }}
    // Reuse the loaded choices when a sibling picker saves a known target.
    // A new repository or local branch needs a fresh list from its owner.
    state.update=next=>{
-    if(saveCount||busy)return;
-    if(!next||!prefs||settingsLoading||linked||
+    if(preview){if(next&&!linked){preview=next;render();}return;}
+    if(saving||saveFailed||busy)return;
+    if(!next||!prefs||settingsLoading||
        (next.mode==='pr'&&!choices.some(c=>c.url===next.repository))||
        (next.mode==='local'&&!Array.from(localBranch.options).some(o=>o.value===next.local_branch)))return load();
     closeOptions();
     const previous=prefs;
+    viewLatest=false;
     prefs={...prefs,mode:next.mode,method:next.method};
     if(next.mode==='local')prefs.local_branch=next.local_branch;
     else {prefs.repository=next.repository;prefs.branch=next.branch;}
@@ -529,7 +600,8 @@ templ changesSplitActionScript() {
     else if(prefs.mode==='pr'&&(previous.repository!==prefs.repository||previous.mode!=='pr'))resetBranches();
     render();
    };
-   retry.addEventListener('click',load);state.load=load;load();
+   retry.addEventListener('click',load);state.load=load;
+   if(preview){settingsLoading=false;render();}else load();
   });}
   // Refresh only the affected task, including the other view of that task.
   function refreshTask(event){
@@ -558,7 +630,7 @@ templ changesSplitActionScript() {
   function syncMerged(container){
    container.querySelectorAll('[data-changes-split]:not([data-task-merged="true"])').forEach(root=>states.get(root)?.merged(true));
   }
-  window.ovChangesSplit={init,renderTask,syncMerged,refresh:container=>container.querySelectorAll('[data-changes-split]').forEach(root=>states.get(root)?.load())};
+  window.ovChangesSplit={init,mountComposer,renderTask,syncMerged,refresh:container=>container.querySelectorAll('[data-changes-split]').forEach(root=>states.get(root)?.load())};
   document.addEventListener('htmx:afterSwap',init);
   window.addEventListener('resize',()=>document.querySelectorAll('[data-changes-split]').forEach(root=>states.get(root)?.position()));
   document.addEventListener('scroll',()=>document.querySelectorAll('[data-changes-split]').forEach(root=>states.get(root)?.position()),true);

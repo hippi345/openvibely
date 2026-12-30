@@ -27,7 +27,7 @@ func createAutomationHistoryBenchDefinition(tb testing.TB, db *sql.DB, name, aut
 	ctx := context.Background()
 	projectRepo := sqlite.NewStores(db, nil).Projects
 	project := models.Project{Name: name}
-	require.NoError(tb, projectRepo.Create(ctx, &project))
+	require.NoError(tb, projectRepo.Create(persistence.WithMaintenanceOrg(ctx, models.DefaultOrgID), &project))
 	_, err := db.ExecContext(ctx, `INSERT INTO automations
 		(id, project_id, stable_key, name, automation_type, lifecycle_state, created_via)
 		VALUES (?, ?, ?, ?, 'custom', 'active', 'web')`, automationID, project.ID, automationID, name)
@@ -43,9 +43,6 @@ func createAutomationHistoryBenchDefinition(tb testing.TB, db *sql.DB, name, aut
 
 func seedAutomationWorkItemHistoryRows(tb testing.TB, db *sql.DB, projectID, automationID, versionID string, rowCount int) {
 	tb.Helper()
-	if rowCount == 0 {
-		return
-	}
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(tb, err)

@@ -68,6 +68,11 @@ func TestBrowserFunctional_WorkspaceTabSplitMenu(t *testing.T) {
 	runWorkspaceTabBar(t, "split-menu")
 }
 
+func TestBrowserFunctional_WorkspaceTabOffline(t *testing.T) {
+	t.Run("restore", func(t *testing.T) { runWorkspaceTabBar(t, "offline") })
+	t.Run("close", func(t *testing.T) { runWorkspaceTabBar(t, "offline-close") })
+}
+
 func TestBrowserFunctional_WorkspaceTabStructure(t *testing.T) {
 	runWorkspaceTabBar(t, "structure")
 }
@@ -289,7 +294,7 @@ func TestBrowserFunctional_WorkspaceTabMoveAlreadyOpen(t *testing.T) {
 }
 
 func TestBrowserFunctional_WorkspaceTabExternalMove(t *testing.T) {
-	for _, mode := range []string{"external-import", "external-retirement", "external-reconnect", "external-inactive", "external-inactive-existing", "external-missed"} {
+	for _, mode := range []string{"external-import", "external-roundtrip", "external-retirement", "external-reconnect", "external-inactive", "external-inactive-existing", "external-missed"} {
 		t.Run(mode, func(t *testing.T) { runWorkspaceTabBar(t, mode) })
 	}
 }
@@ -461,6 +466,31 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 	sidebarDeletion := strings.HasPrefix(deletedSide, "sidebar-delete-")
 	sidebarHandoff := strings.HasPrefix(deletedSide, "sidebar-handoff")
 	var catalogReady bool
+	offline := deletedSide == "offline" || deletedSide == "offline-close"
+	if offline {
+		pinned = append(pinned, remoteProject)
+		tasks[1].ProjectID, tasks[2].ProjectID = remoteProject, remoteProject
+		for _, id := range []string{"four", "five"} {
+			tasks = append(tasks, models.Task{ID: id, ProjectID: remoteProject, Title: id, Category: models.CategoryActive, Status: models.StatusCompleted})
+		}
+		startURL = "/tasks?project_id=p1&workspace_tab=pair&workspace_task=right"
+		saved = fmt.Sprintf(`{"version":1,"selected":"pair","tabs":[
+			{"id":"project:p1","kind":"project","project_id":"p1"},
+			{"id":"single","kind":"task","tasks":[{"task_id":"third","project_id":%[1]q}]},
+			{"id":"pair","kind":"split","focused_task_id":"right","tasks":[{"task_id":"right","project_id":%[1]q},{"task_id":"left","project_id":"p1"}]},
+			{"id":"both","kind":"split","tasks":[{"task_id":"four","project_id":%[1]q},{"task_id":"five","project_id":%[1]q}]},
+			{"id":"project:p2","kind":"project","project_id":"p2"},
+			{"id":"remote","kind":"project","project_id":%[1]q}]}`, remoteProject)
+		if deletedSide == "offline-close" {
+			saved = fmt.Sprintf(`{"version":1,"selected":"pair","tabs":[
+				{"id":"project:p1","kind":"project","project_id":"p1"},
+				{"id":"pair","kind":"split","focused_task_id":"right","tasks":[{"task_id":"right","project_id":%[1]q},{"task_id":"left","project_id":"p1"}]},
+				{"id":"single","kind":"task","tasks":[{"task_id":"third","project_id":%[1]q}]},
+				{"id":"remote","kind":"project","project_id":%[1]q},
+				{"id":"both","kind":"split","tasks":[{"task_id":"four","project_id":%[1]q},{"task_id":"five","project_id":%[1]q}]},
+				{"id":"project:p2","kind":"project","project_id":"p2"}]}`, remoteProject)
+		}
+	}
 	if sidebarHandoff {
 		tasks[1].ProjectID = "p1"
 		if deletedSide == "sidebar-handoff" {
@@ -553,7 +583,29 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if sidebarHandoff && r.URL.Path == "/ui/project-catalog" {
+		if offline && r.URL.Query().Get("task_pane") == "1" && r.URL.Query().Get("project_id") == remoteProject {
+			mu.Lock()
+			ready := catalogReady
+			mu.Unlock()
+			if !ready {
+				if err := layout.ServerWaitingContent("Remote").Render(r.Context(), w); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+		}
+		if offline && r.URL.Path == "/tasks/presence" && r.URL.Query().Get("project_id") == remoteProject {
+			mu.Lock()
+			missing := retired
+			mu.Unlock()
+			if missing {
+				fmt.Fprint(w, `{"missing":["third"]}`)
+			} else {
+				fmt.Fprint(w, `{"missing":[]}`)
+			}
+			return
+		}
+		if (sidebarHandoff || offline) && r.URL.Path == "/ui/project-catalog" {
 			mu.Lock()
 			ready := catalogReady
 			mu.Unlock()
@@ -788,6 +840,10 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 			}
 			thread := components.TaskThreadView(task, executions, nil, nil, nil, nil, false, 30)
 			content = TaskDetailContent(task, goal, nil, schedules, nil, nil, nil, "chat", nil, thread)
+		} else if offline && r.URL.Path == "/automations/auto1/builder" {
+			page := models.AutomationBuilderPage{AutomationID: "auto1", Source: "blank", YAML: "schema_version: 1\nname: Original\n"}
+			page.Result.Candidate = models.AutomationDraftCandidate{SchemaVersion: 1, Name: "Original", AutomationType: "custom", AdapterKey: "custom"}
+			content = AutomationBuilderContent(page, remoteProject)
 		} else if r.URL.Path == "/tasks/new" {
 			ctx = layout.WithDesktopMode(ctx, desktop)
 			content = NewTaskContent(&projects[0], nil, nil, projects...)
@@ -810,7 +866,15 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 		mu.Lock()
 		state, pinnedIDs := saved, pinned
 		mu.Unlock()
-		ctx = layout.WithUIPreferences(ctx, layout.UIPreferences{PinnedProjectIDs: pinnedIDs, WorkspaceTabs: state})
+		prefs := layout.UIPreferences{PinnedProjectIDs: pinnedIDs, WorkspaceTabs: state}
+		if offline {
+			prefs.WorkspaceAvailability = &layout.WorkspaceAvailability{LocalProjects: []models.ProjectAPIItem{{ID: "p1"}, {ID: "p2"}}, WaitingServers: []string{"bbbbbbbbbbbbbbbb"}}
+		}
+		ctx = layout.WithUIPreferences(ctx, prefs)
+		if (external || settingsMove || deletedSide == "handoff") && strings.Contains(state, remoteProject) {
+			// Reload after a successful move includes the connected destination.
+			ctx = layout.WithRemoteServers(ctx, []layout.RemoteServer{{ID: "bbbbbbbbbbbbbbbb", Name: "Remote", Projects: []layout.RemoteProject{{ID: remoteProject, Name: "Remote project"}}}})
+		}
 		if deletedSide == "split-mention" {
 			ctx = layout.WithSharedProjects(ctx, []layout.SharedProject{{ID: currentProject, Name: "Project one", Members: []layout.SharedMember{
 				{ID: "p1", Name: "Project one", Machine: "Local"}, {ID: "r-1234567890abcdef-p1", Name: "Project one", Machine: "Remote"},
@@ -824,9 +888,121 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 	runComposerFocusCDP(t, chrome, server.URL+startURL, "workspace-tab-bar", func(b *composerFocusCDP) {
 		b.call("Emulation.setDeviceMetricsOverride", map[string]any{"width": 1800, "height": 1000, "deviceScaleFactor": 1, "mobile": false}, nil)
 		b.waitFor("sidebar and typed strip ready", fmt.Sprintf(`String(!!window.openVibelyTaskTabs && document.querySelectorAll('[data-task-list-row]').length===%d)`, len(tasks)), "true")
+		if offline {
+			refresh := func(connected bool) {
+				mu.Lock()
+				catalogReady = connected
+				mu.Unlock()
+				b.evaluate(`window.dispatchEvent(new Event('openvibely-servers-changed'));'refresh'`)
+			}
+			b.evaluate(`sessionStorage.setItem('openvibely.project-location.p1','/tasks?project_id=p1');
+				window.strip=()=>Array.from(document.querySelectorAll('#desktop-project-titlebar [role=tab]'), t=>t.dataset.workspaceTab||t.dataset.projectTab).join(',');
+				window.panes=()=>Array.from(document.querySelectorAll('[data-task-pane-slot]:not([hidden]) [data-task-pane]'), p=>p.dataset.taskId).join(',');'watch'`)
+			if deletedSide == "offline-close" {
+				b.evaluate(`sessionStorage.setItem('openvibely.project-location.p2','/tasks?project_id=p2');'ready'`)
+				refresh(true)
+				b.waitFor("remote tasks available", `strip()`, "p1,pair,single,"+remoteProject+",both,p2")
+				b.click(`[data-workspace-tab=single]`)
+				b.waitFor("remote task active", `panes()`, "third")
+				refresh(false)
+				b.waitFor("hidden project and split to the right", `strip()`, "p1,pair,single,p2")
+				b.click(`[data-close-workspace-task=third]`)
+				b.waitFor("skip hidden neighbors to the right", `strip()+'|'+openVibelyTaskTabs.snapshot().selected+'|'+location.search`, "p1,pair,p2|project:p2|?project_id=p2")
+				refresh(true)
+				b.waitFor("restore skipped tabs in place", `strip()`, "p1,pair,"+remoteProject+",both,p2")
+				b.click(`[data-workspace-tab=both]`)
+				b.waitFor("remote split active", `panes()`, "four,five")
+				b.evaluate(`document.querySelector('[data-close-project=p2]').click();'close'`)
+				refresh(false)
+				b.waitFor("no visible tab to the right", `strip()`, "p1,pair,both")
+				b.click(`[data-close-workspace-task=four]`)
+				b.waitFor("keep remaining side selected", `panes()`, "five")
+				b.click(`[data-close-workspace-task=five]`)
+				b.waitFor("go left to the visible side of the mixed split", `strip()+'|'+new URL(location.href).searchParams.get('workspace_task')`, "p1,pair|left")
+				return
+			}
+			const local = "p1,pair,p2"
+			const connected = "p1,single,pair,both,p2,r-bbbbbbbbbbbbbbbb-p2"
+			b.waitFor("offline owners hidden at launch", `strip()`, local)
+			b.waitFor("offline focused pane offers retry beside local editor", `String(panes()==='left' && !!document.querySelector('[data-task-pane-slot=right] [role=alert]') && !!document.querySelector('.workspace-paired-tab[aria-selected=true]') && new URL(location.href).searchParams.get('workspace_task')==='right')`, "true")
+			b.evaluate(`window.draft=document.querySelector('[data-task-pane-slot=left] [name=message]');draft.value='keep this draft';'ready'`)
+			refresh(true)
+			b.waitFor("restore saved order", `strip()`, connected)
+			b.waitFor("restore pair", `panes()`, "right,left")
+			b.evaluate(`window.remoteDraft=document.querySelector('[data-task-pane-slot=right] [name=message]');remoteDraft.focus();remoteDraft.value='keep remote';'focus'`)
+			refresh(false)
+			b.waitFor("hide inactive remote tasks again", `strip()`, local)
+			require.Equal(t, "true", b.evaluate(`String(panes()==='right,left' && draft.offsetWidth>0 && draft.value==='keep this draft' && remoteDraft.offsetWidth>0 && remoteDraft.value==='keep remote' && !!document.querySelector('.workspace-paired-tab[aria-selected=true]'))`))
+			refresh(true)
+			b.waitFor("restore inactive remote tasks", `strip()`, connected)
+			b.click(`[data-workspace-tab=single]`)
+			b.waitFor("single remote selected", `panes()`, "third")
+			b.evaluate(`window.singleEditor=document.querySelector('[data-task-pane-slot=third] [name=message]');window.singleURL=location.href;'ready'`)
+			refresh(false)
+			b.waitFor("keep active remote task and hide inactive offline sides", `strip()`, "p1,single,pair,p2")
+			require.Equal(t, "true", b.evaluate(`String(singleEditor.offsetWidth>0 && location.href===singleURL && !!document.querySelector('[data-workspace-tab=single][aria-selected=true]') && !document.querySelector('.workspace-paired-tab'))`))
+			b.click(`[data-project-tab=p1]`)
+			b.waitFor("hide remote task once inactive", `String(!!document.querySelector('[data-project-page]') && strip()==='p1,pair,p2' && openVibelyTaskTabs.snapshot().selected==='project:p1')`, "true")
+			b.click(`[data-workspace-tab=pair]`)
+			b.waitFor("selecting remaining side focuses local editor and shows both drafts", `String(panes()==='right,left' && draft.value==='keep this draft' && remoteDraft.value==='keep remote' && new URL(location.href).searchParams.get('workspace_task')==='left' && !!document.querySelector('.workspace-paired-tab[aria-selected=true]'))`, "true")
+			b.click(`[data-project-tab=p1]`)
+			b.waitFor("mixed split hides offline side again", `String(!!document.querySelector('[data-project-page]') && !document.querySelector('.workspace-paired-tab'))`, "true")
+			refresh(true)
+			b.waitFor("return without stealing selection", `String(!!document.querySelector('[data-project-page]') && strip()==='`+connected+`')`, "true")
+			b.evaluate(`sessionStorage.setItem('openvibely.project-location.` + remoteProject + `','/automations/auto1/builder?project_id=` + remoteProject + `');'ready'`)
+			b.click(`[data-project-tab="` + remoteProject + `"]`)
+			b.waitFor("remote editor open", `String(!!document.querySelector('#automation-builder')?.hasUnsavedAutomationChanges && !openVibelyNavigationSelectionURL())`, "true")
+			b.evaluate(`window.editor=document.getElementById('automation-builder');window.editorURL=location.href;
+				const field=editor.querySelector('[data-automation-name]');field.value='Unsaved';field.dispatchEvent(new Event('input',{bubbles:true}));'edited'`)
+			require.Equal(t, "true", b.evaluate(`String(editor.hasUnsavedAutomationChanges())`))
+			edited := `String(editor.isConnected && editor.querySelector('[data-automation-name]').value==='Unsaved' && location.href===editorURL && !!document.querySelector('[data-project-tab="` + remoteProject + `"][aria-selected=true]'))`
+			refresh(false)
+			b.waitFor("only active remote project remains", `strip()`, local+","+remoteProject)
+			require.Equal(t, "true", b.evaluate(edited))
+			// The active project's subscription stays open while a background task is deleted offline.
+			require.Equal(t, "true", b.evaluate(`String(openVibelyTaskTabs.hasTask('third'))`))
+			mu.Lock()
+			retired = true
+			mu.Unlock()
+			const afterDeletion = "p1,pair,both,p2,r-bbbbbbbbbbbbbbbb-p2"
+			refresh(true)
+			b.waitFor("only surviving remote tasks return", `strip()`, afterDeletion)
+			require.Equal(t, "false", b.evaluate(`String(openVibelyTaskTabs.hasTask('third'))`))
+			require.Equal(t, "true", b.evaluate(edited))
+			refresh(false)
+			b.waitFor("remote project still selected", `strip()`, local+","+remoteProject)
+			b.evaluate(`document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',metaKey:true,shiftKey:true,bubbles:true,cancelable:true}));'next'`)
+			b.waitFor("leaving prompts before discarding", `String(document.getElementById('app_confirm_modal').open)`, "true")
+			b.click(`#app_confirm_modal [data-confirm-accept]`)
+			b.waitFor("offline project hidden once inactive", `String(strip()==='p1,pair,p2' && location.search==='?project_id=p1' && !!document.querySelector('[data-project-tab=p1][aria-selected=true]'))`, "true")
+			refresh(true)
+			b.waitFor("reconnected project stays in the background", `String(strip()==='`+afterDeletion+`' && openVibelyTaskTabs.snapshot().selected==='project:p1')`, "true")
+			// Leave just one local project. Explicitly closing the offline project must unpin it.
+			b.evaluate(`document.querySelector('[data-close-project=p2]').click();'close'`)
+			b.click(`[data-project-tab="` + remoteProject + `"]`)
+			b.waitFor("remote project active", `String(!!document.querySelector('[data-project-tab="`+remoteProject+`"][aria-selected=true]') && !openVibelyNavigationSelectionURL())`, "true")
+			refresh(false)
+			b.waitFor("active offline project and one local project", `strip()`, "p1,pair,"+remoteProject)
+			b.click(`[data-close-project="` + remoteProject + `"]`)
+			b.waitFor("local project active after close", `String(location.search==='?project_id=p1' && !openVibelyNavigationSelectionURL())`, "true")
+			refresh(true)
+			b.waitFor("remote tasks return without the closed project tab", `strip()`, "p1,pair,both")
+			require.Equal(t, "true", b.evaluate(`String(document.querySelector('[data-close-project=p1]').disabled)`))
+			b.click(`[data-workspace-tab=both]`)
+			b.waitFor("both remote conversations loaded", `panes()`, "four,five")
+			refresh(false)
+			b.waitFor("fully offline split remains selected", `String(panes()==='four,five' && strip()==='p1,pair,both' && !!document.querySelector('[data-workspace-tab=both][aria-selected=true]') && !openVibelyTaskTabs.liveProjects().has('`+remoteProject+`'))`, "true")
+			b.reload()
+			b.waitFor("offline reload keeps both retry panes selected", `String(typeof strip==='undefined' && !!document.querySelector('[data-workspace-tab=both][aria-selected=true]') && document.querySelectorAll('[data-task-pane-slot] [role=alert]').length===2)`, "true")
+			b.click(`[data-project-tab=p1]`)
+			b.waitFor("fully offline split hides once inactive", `String(!!document.querySelector('[data-project-tab=p1][aria-selected=true]') && !document.querySelector('[data-workspace-tab=both]'))`, "true")
+			refresh(true)
+			b.waitFor("inactive split returns without stealing focus", `String(!!document.querySelector('[data-workspace-tab=both].workspace-paired-tab[aria-selected=false]') && !!document.querySelector('[data-project-tab=p1][aria-selected=true]'))`, "true")
+			return
+		}
 		if deletedSide == "split-mention" {
 			b.click(`[data-workspace-tab="task:left"]`)
-			b.waitFor("shared project split with a task mention", `String(document.getElementById('project-selector').value==='`+currentProject+`' && document.querySelectorAll('[data-task-pane]').length===2 && !!document.querySelector('[data-task-thread-view] [data-task-mention=right]'))`, "true")
+			b.waitFor("shared project split with a task mention", `String(document.getElementById('project-selector').value==='`+currentProject+`' && document.querySelectorAll('[data-task-pane]').length===2 && document.querySelector('[data-task-thread-view] [data-task-mention=right]')?.checkVisibility({visibilityProperty:true}))`, "true")
 			require.Equal(t, "false", b.evaluate(`String(openVibelyTaskTabs.openTaskLink('/tasks/right?project_id=p2'))`))
 			b.evaluate(`window.originalPanes=[...document.querySelectorAll('[data-task-pane]')];'ready'`)
 			b.click(`[data-task-thread-view] [data-task-mention=right]`)
@@ -847,6 +1023,8 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 			b.waitFor("second project loading", `String(openVibelyNavigationSelectionURL()?.includes('project_id=p2'))`, "true")
 			b.evaluate(`stepTab('ArrowLeft');'interrupt'`)
 			b.waitFor("split selected", `String(openVibelyTaskTabs.snapshot().selected==='task:right' && !!document.querySelector('[data-task-pane][data-task-id=right]') && !window.openVibelyProtectedProjectID)`, "true")
+			const focusedComposer = `document.activeElement.matches('[name=message]') ? document.activeElement.closest('[data-task-pane-slot]')?.dataset.taskPaneSlot : ''`
+			b.waitFor("initial split composer focus", focusedComposer, "right")
 			close(releaseSwitch)
 			for _, id := range []string{"project:p2", "task:five", "project:p1", "task:left", "task:four", "task:right"} {
 				b.evaluate(`stepTab('ArrowRight');'next'`)
@@ -858,6 +1036,11 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 					b.waitFor("first project remembers Analytics", `location.pathname+location.search`, "/analytics?project_id=p1")
 				}
 			}
+			b.waitFor("return to cached split composer", focusedComposer, "right")
+			b.click(`[data-workspace-tab="task:left"]`)
+			b.waitFor("single task composer focus", focusedComposer, "left")
+			b.click(`[data-workspace-tab="task:right"]`)
+			b.waitFor("click back to cached split composer", focusedComposer, "right")
 			// The last selection can still be uploading when Chrome is torn down.
 			b.waitFor("final project preferences acknowledged", `String(!Object.keys(localStorage).some(key => key.includes(".project-preference-outbox.")))`, "true")
 			require.Equal(t, "[]", b.evaluate(`JSON.stringify(switchErrors)`))
@@ -969,10 +1152,18 @@ func runWorkspaceTabBar(t *testing.T, deletedSide string) {
 		}
 		if deletedSide == "sidebar-hover" {
 			const hidden = `String(document.querySelector('.task-list-hovercard').hidden)`
-			// A quick click must cancel the 450ms preview even if the pointer stays put.
+			// A quick click must dismiss the preview even if the pointer stays put.
 			b.click(`[data-task-list-row=left]`)
 			b.waitFor("left task", `location.pathname`, "/tasks/left")
 			require.Equal(t, "true", b.evaluateAwait(`new Promise(resolve => setTimeout(() => resolve(`+hidden+`), 650))`))
+
+			const editor = `[data-task-pane-slot=left] [name=message]`
+			b.waitFor("first sidebar task focus", `String(document.activeElement === document.querySelector('`+editor+`'))`, "true")
+			b.typeText("hello")
+			b.waitFor("sidebar task typing", `document.querySelector('`+editor+`').value`, "hello")
+
+			b.click(`[data-task-list-row=left]`)
+			b.waitFor("reselected sidebar task focus", `String(document.activeElement === document.querySelector('`+editor+`'))`, "true")
 
 			// Let the next preview open before clicking the same spot.
 			var center struct{ X, Y float64 }
@@ -1257,6 +1448,7 @@ htmx.ajax('POST','/tasks/right/thread',{source:form,target:form,swap:'none'});'m
 			b.waitFor("project tab restored", `openVibelyTaskTabs.snapshot().selected`, "project:p1")
 			require.Equal(t, "/tasks/third", b.evaluate(`location.pathname`))
 			b.waitFor("original editor restored", `String(!!projectEditor.offsetWidth && document.querySelector('#project-selector').value==='p1')`, "true")
+			b.waitFor("project tab restores sidebar focus", `String(document.activeElement === projectEditor)`, "true")
 			b.waitFor("initial sidebar transcript ready", `String(document.querySelector('[data-task-pane-slot=third]:not([hidden]) [data-chat-transcript]:not([data-transcript-hydrating])')?.innerText.includes('Answer for third'))`, "true")
 			b.click(`[data-workspace-tab="task:left"]`)
 			b.waitFor("task tab", tab, "true")
@@ -2065,6 +2257,10 @@ window.tabVisible=id=>{
 			b.click(`[data-workspace-tab="task:right"]`)
 			b.waitFor("right task active", `String(!!document.querySelector('[data-task-pane-slot=right]:not([hidden]) [data-task-pane]'))`, "true")
 			checkSelection("task:right")
+			const rightEditor = `document.querySelector('[data-task-pane-slot=right] [name=message]')`
+			b.waitFor("first open of saved tab focuses composer", `String(document.activeElement === `+rightEditor+`)`, "true")
+			b.typeText("hello")
+			b.waitFor("typing without clicking the composer", rightEditor+`.value`, "hello")
 			b.click(`[data-workspace-tab="task:left"]`)
 			b.waitFor("left task active", `String(!!document.querySelector('[data-task-pane-slot=left]:not([hidden]) [data-task-pane]'))`, "true")
 			checkSelection("task:left")
@@ -2163,13 +2359,9 @@ sessionStorage.setItem('openvibely-task-thread-attachments-` + movedID + `-paste
 			if deletedSide == "external-inactive-existing" {
 				want = "destination draft"
 			}
-			wantText := want
-			if deletedSide == "external-missed" {
-				wantText = "" // Typed drafts are memory-only. Pasted attachments survive reload.
-			}
-			b.waitFor("moved draft text", `document.querySelector('[data-task-pane] [name=message]')?.value`, wantText)
+			b.waitFor("moved draft text", `document.querySelector('[data-task-pane] [name=message]')?.value`, want)
 			b.waitFor("moved pasted text", `String(document.querySelector('[data-task-pane] .ov-paste-title')?.textContent.startsWith('`+want+`'))`, "true")
-			if deletedSide == "external-inactive" && b.evaluate(`String(!Object.hasOwn(_taskThreadDrafts,sourceKey) && !_ovPasteDrafts[pasteKey] && !sessionStorage.getItem(pasteKey))`) != "true" {
+			if deletedSide == "external-inactive" && b.evaluate(`String(!Object.hasOwn(_taskThreadDrafts,sourceKey) && !sessionStorage.getItem('openvibely-'+sourceKey) && !_ovPasteDrafts[pasteKey] && !sessionStorage.getItem(pasteKey))`) != "true" {
 				t.Fatal("transferred draft still stored under old task ID")
 			}
 			return
@@ -2470,6 +2662,7 @@ openVibelyLive.computer=(project,task,...args)=>{
 			b.waitFor("left selected", `openVibelyTaskTabs.snapshot().selected`, "task:left")
 			b.evaluate(`openVibelyTaskTabs.moveTask('right','` + remoteID + `','` + remoteProject + `');document.querySelector('[data-close-workspace-task="` + remoteID + `"]').click();'closed'`)
 			b.waitFor("closed remote tab", `String(openVibelyTaskTabs.movedTask('right')?.task_id==='`+remoteID+`' && !document.querySelector('[data-close-workspace-task="`+remoteID+`"]'))`, "true")
+			b.evaluate(`sessionStorage.setItem('openvibely-task-thread-draft-` + remoteID + `','edited while remote');'stored'`)
 			if deletedSide == "return-live" {
 				b.evaluate(`window.dispatchEvent(new CustomEvent('live-task-state',{detail:{tasks:{right:{project_id:'p2'}}}}));'returned'`)
 			} else {
@@ -2482,6 +2675,7 @@ openVibelyLive.computer=(project,task,...args)=>{
 			b.waitFor("left restored", `String(!!window.openVibelyTaskTabs?.currentConversation() && !!document.querySelector('[data-task-list-row=right]'))`, "true")
 			drag(`[data-task-list-row=right]`, `#main-content`)
 			b.waitFor("returned task can split after reload", `String(!!document.querySelector('.workspace-paired-tab') && !!document.querySelector('[data-task-pane][data-task-id=right]'))`, "true")
+			b.waitFor("closed task draft follows the return", `document.querySelector('[data-task-pane][data-task-id=right] [name=message]')?.value || ''`, "edited while remote")
 			return
 		}
 		if deletedSide == "last-visited" {
@@ -2769,12 +2963,16 @@ window.oldTask='` + rightID + `';window.newTask='` + movedID + `';'ready'`)
 			if external {
 				b.evaluate(`const input=document.querySelector('[data-task-server-switch][data-task-id="'+oldTask+'"]').closest('form').querySelector('[name=message]');
 input.value='external draft';input.dispatchEvent(new Event('input',{bubbles:true}));
+if (` + fmt.Sprint(deletedSide == "external-roundtrip") + `) {
+ const clipboard=new DataTransfer();clipboard.setData('text/plain','original log '.repeat(600));
+ input.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:clipboard}));
+}
 if (` + fmt.Sprint(deletedSide == "external-reconnect") + `) {
  const originalFetch=window.fetch;
  window.fetch=(url,opts)=>originalFetch(url,{...opts,headers:{...opts?.headers,'X-Test-Reconnect':'1'}});
  openVibelyTaskTabs.revalidateProject('p2').finally(()=>window.fetch=originalFetch);
 } else {
-const imported=` + fmt.Sprint(deletedSide == "external-import") + `;
+const imported=` + fmt.Sprint(deletedSide == "external-import" || deletedSide == "external-roundtrip") + `;
 window.dispatchEvent(new CustomEvent('sse-task-event',{detail:{type:'task_board_updated',task_moved:true,task_id:imported?newTask:oldTask,project_id:imported?'r-bbbbbbbbbbbbbbbb-p2':'p2'}}));}
 'external move'`)
 			} else {
@@ -2798,6 +2996,26 @@ lastVisited(movedInput);'previous task'`)
 			b.waitFor("shortcut returns to the new server", `String(document.activeElement===movedInput && `+movedPair+`)`, "true")
 			b.reload()
 			b.waitFor("moved pair restored", `String(typeof leftPane==='undefined' && `+movedPair+`)`, "true")
+			if deletedSide == "external-roundtrip" {
+				b.evaluate(`const reply=document.querySelector('[data-task-pane][data-task-id="` + movedID + `"] [name=message]');
+reply.form.querySelector('[aria-label="Edit pasted text"]').click();
+const dialog=document.querySelector('dialog[open]');
+dialog.querySelector('textarea').value='updated log';
+Array.from(dialog.querySelectorAll('button')).find(button=>button.textContent==='Save').click();
+reply.value='edited on second server';reply.dispatchEvent(new Event('input',{bubbles:true}));
+document.querySelector('a[data-nav-base="/tasks"]').click();'leave'`)
+				b.waitFor("composer unmounted before return", `String(!!document.querySelector('[data-project-page]') && !document.querySelector('[data-task-pane]'))`, "true")
+				b.evaluate(`openVibelyTaskTabs.moveTask('` + movedID + `','` + rightID + `','p2');'returned'`)
+				b.waitFor("latest draft follows return move", `sessionStorage.getItem('openvibely-task-thread-draft-`+rightID+`') || ''`, "edited on second server")
+				require.Equal(t, "true", b.evaluate(`String(!sessionStorage.getItem('openvibely-task-thread-draft-`+movedID+`'))`))
+				require.Equal(t, "updated log", b.evaluate(`JSON.parse(sessionStorage.getItem('openvibely-task-thread-attachments-`+rightID+`-pasted-text'))?.[0]?.text.slice(0,20)`))
+				require.Equal(t, "true", b.evaluate(`String(!sessionStorage.getItem('openvibely-task-thread-attachments-`+movedID+`-pasted-text'))`))
+				require.Eventually(t, func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return strings.Contains(saved, `"task_id":"`+rightID+`"`) && !strings.Contains(saved, `"task_id":"`+movedID+`"`)
+				}, 5*time.Second, 20*time.Millisecond, "returned task saved on original server")
+			}
 			return
 		}
 		if side, ok := strings.CutPrefix(deletedSide, "keyboard-"); ok {
@@ -3040,10 +3258,23 @@ lastVisited(movedInput);'previous task'`)
 		}
 		return
 	}
+	if offline {
+		require.NotContains(t, saved, `"task_id":"third"`)
+		if deletedSide == "offline-close" {
+			require.Contains(t, saved, `"id":"remote"`)
+			require.NotContains(t, saved, `"id":"both"`)
+			return
+		}
+		require.Equal(t, 2, strings.Count(saved, `"kind":"split"`))
+		return
+	}
 	if deletedSide == "structure" || rapidSwitch || taskMenu || deletedSide == "swarm-diff-reload" || deletedSide == "evicted-pane" || deletedSide == "project-visit" || deletedSide == "single-sidebar" || sidebarHandoff || sidebarDeletion || deletedSide == "sidebar-edit" || deletedSide == "sidebar-hover" || deletedSide == "panel-retry" || shortcutDuringSwitch || strings.HasPrefix(deletedSide, "delayed-title") || deletedSide == "new-task-drop" || deletedSide == "last-visited" || deletedSide == "navigation" || strings.HasPrefix(deletedSide, "settings-") {
 		return
 	}
 	if deletedSide == "handoff" || external {
+		if deletedSide == "external-roundtrip" {
+			movedID, rightID = rightID, movedID
+		}
 		if !strings.Contains(saved, `"task_id":"`+movedID+`"`) || strings.Contains(saved, `"task_id":"`+rightID+`"`) {
 			t.Fatal("incorrect handoff state", saved)
 		}

@@ -11,6 +11,7 @@ import (
 	"github.com/openvibely/openvibely/internal/events"
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
+	"github.com/openvibely/openvibely/internal/remote"
 	"github.com/openvibely/openvibely/internal/remoteid"
 	"github.com/openvibely/openvibely/internal/taskmention"
 
@@ -23,10 +24,16 @@ import (
 // serialize the underlying model (it also contains private execution fields).
 // Fields excluded from JSON still participate in change detection.
 type liveTask struct {
+	RestoredActive bool                `json:"restored_active,omitempty"`
+	Pinned         bool                `json:"pinned,omitempty"`
+	TrashedAt      int64               `json:"trashed_at,omitempty"`
+	ArchivedAt     int64               `json:"archived_at,omitempty"`
 	ActorUserID    string              `json:"actor_user_id,omitempty"`
 	Target         string              `json:"merge_target_branch"`
 	GitAutoAction  string              `json:"git_auto_action"`
 	GitAutoTrigger string              `json:"git_auto_trigger"`
+	AutoPRTarget   string              `json:"auto_pr_target"`
+	AutoPRURL      string              `json:"auto_pr_target_url,omitempty"`
 	GitAutoError   string              `json:"git_auto_error"`
 	Branch         string              `json:"worktree_branch"`
 	AutoMerge      bool                `json:"auto_merge"`
@@ -48,6 +55,7 @@ type liveTask struct {
 	Updated        int64               `json:"updated"`
 	Completed      int64               `json:"completed"`
 	ModelID        string              `json:"model_id,omitempty"`
+	ModelAuto      bool                `json:"model_auto,omitempty"`
 	ModelEffort    string              `json:"reasoning_effort,omitempty"`
 	ModelTier      string              `json:"service_tier,omitempty"`
 	AgentID        string              `json:"agent_id,omitempty"`
@@ -64,6 +72,7 @@ type liveTask struct {
 	Capacity       bool                `json:"capacity,omitempty"`
 	WorkerQueued   bool                `json:"worker_queued,omitempty"`
 	Swarm          string              `json:"swarm,omitempty"`
+	SharedWorker   bool                `json:"shared_worker,omitempty"`
 	SwarmIndex     int                 `json:"swarm_index,omitempty"`
 	Machine        string              `json:"machine,omitempty"`
 	ProjectName    string              `json:"project_name,omitempty"`
@@ -106,7 +115,7 @@ type taskPatch struct {
 // baseline (initial subscription, membership change or missed events).
 func (h *Handler) readTaskChanges(ctx context.Context, scope string, sorts taskSortPreferences, dirty map[string]string, previous map[string]liveTask) (taskPatch, error) {
 	p := taskPatch{Scope: scope, Snapshot: previous == nil, Tasks: map[string]liveTask{}}
-	ctx = withProjectLookups(ctx)
+	ctx = persistence.WithSidebarTasks(withProjectLookups(ctx))
 	if !isValidBacklogSort(sorts.Backlog) {
 		sorts.Backlog = defaultBacklogSort
 	}
@@ -196,6 +205,7 @@ func (h *Handler) readTaskChanges(ctx context.Context, scope string, sorts taskS
 			Target:         t.MergeTargetBranch,
 			GitAutoAction:  t.GitAutoAction,
 			GitAutoTrigger: t.GitAutoTrigger,
+			AutoPRTarget:   t.AutoPRTarget(),
 			GitAutoError:   t.GitAutoError,
 			Branch:         t.WorktreeBranch,
 			Merge:          t.MergeStatus,
@@ -219,7 +229,19 @@ func (h *Handler) readTaskChanges(ctx context.Context, scope string, sorts taskS
 			WorkerQueued:   t.WorkerCapacityQueued,
 			Swarm:          string(t.SwarmRole),
 			SwarmIndex:     t.SwarmSequence,
+			SharedWorker:   t.SharedWorker(),
 			ProjectName:    names[t.ProjectID],
+		}
+		if t.AutoPRTargetURL != nil {
+			v.AutoPRURL = *t.AutoPRTargetURL
+		}
+		v.RestoredActive = t.RestoredActive
+		v.Pinned = t.Pinned
+		if t.TrashedAt != nil {
+			v.TrashedAt = t.TrashedAt.Unix()
+		}
+		if t.ArchivedAt != nil {
+			v.ArchivedAt = t.ArchivedAt.Unix()
 		}
 		if t.CompletedAt != nil {
 			v.Completed = t.CompletedAt.UnixMicro()
@@ -237,7 +259,11 @@ func (h *Handler) readTaskChanges(ctx context.Context, scope string, sorts taskS
 		// Equal display names can still represent different inspector selections.
 		if t.AgentID != nil {
 			v.ModelID = *t.AgentID
-		} else if t.ModelSelection == models.TaskModelDefault && t.SwarmRole == "" {
+		} else if !t.UsesStandardTaskModel() {
+			// Swarm defaults and Auto both omit model_id. A cached composer needs
+			// to distinguish an explicit reset from an inherited model.
+			v.ModelAuto = t.ModelSelection == models.TaskModelAuto
+		} else if t.ModelSelection == models.TaskModelDefault {
 			v.ModelID = models.TaskModelDefault
 		}
 		if v.ModelID != "" {
@@ -283,14 +309,15 @@ func (cmd liveCommand) paneInspector() bool {
 }
 
 func (h *Handler) streamTasks(ctx context.Context, cmd liveCommand, send func(liveFrame) bool) {
-	if server, remote := remoteid.ServerOf(cmd.ProjectID); remote || models.IsAggregateProject(cmd.ProjectID) {
+	if server, isRemote := remoteid.ServerOf(cmd.ProjectID); isRemote || models.IsAggregateProject(cmd.ProjectID) {
 		if hub := h.remoteHub(); hub != nil && !cmd.LocalOnly {
-			defer hub.WatchReconcile(principalUserID(ctx), server, cmd.changed)()
+			defer hub.WatchReconcile(remote.SessionOwner(ctx), server, cmd.changed)()
 		}
 	}
 	var last map[string]liveTask
 	var dirty map[string]string
 	var seq uint64
+	var lastBatch time.Time
 	pending := map[string]events.TaskEvent{}
 	actors := map[string]string{}
 	sorts := taskSortPreferences{Backlog: cmd.BacklogSort, Completed: cmd.CompletedSort}
@@ -299,6 +326,7 @@ func (h *Handler) streamTasks(ctx context.Context, cmd liveCommand, send func(li
 		// Pane subscriptions always read just the authorized task, even on recovery.
 		targets := dirty
 		if cmd.paneInspector() {
+			readCtx = persistence.WithTaskInventory(readCtx)
 			targets = map[string]string{cmd.TaskID: cmd.ProjectID}
 		}
 		p, err := h.readTaskChanges(readCtx, cmd.ProjectID, sorts, targets, last)
@@ -359,11 +387,13 @@ func (h *Handler) streamTasks(ctx context.Context, cmd liveCommand, send func(li
 			if t, ok := last[cmd.TaskID]; ok && len(p.Tasks)+len(p.Positions) > 0 {
 				fields := map[string]any{
 					"task_id": cmd.TaskID, "project_id": t.Project, "status": t.Status, "category": t.Category, "priority": t.Priority,
-					"model_id": t.ModelID, "model": t.Model, "agent_id": t.AgentID, "agent": t.Agent,
+					"archived_at": t.ArchivedAt, "trashed_at": t.TrashedAt,
+					"model_id": t.ModelID, "model_auto": t.ModelAuto, "model": t.Model, "agent_id": t.AgentID, "agent": t.Agent,
 					"reasoning_effort": t.ModelEffort, "service_tier": t.ModelTier,
 					"tag_value": t.TagValue, "tag": t.Tag, "tag_class": t.TagClass,
 					"prompt": t.Prompt, "prompt_preview": t.PreviewOnly,
 					"git_auto_action": t.GitAutoAction, "git_auto_trigger": t.GitAutoTrigger,
+					"auto_pr_target": t.AutoPRTarget, "auto_pr_target_url": t.AutoPRURL,
 					"merge_target_branch": t.Target, "git_auto_error": t.GitAutoError,
 					"auto_merge": t.AutoMerge, "auto_merge_on_goal_achieved": t.GoalMerge,
 				}
@@ -410,6 +440,8 @@ func (h *Handler) streamTasks(ctx context.Context, cmd liveCommand, send func(li
 				dirty[ev.TaskID] = ev.ProjectID
 			}
 		}
+		const batchWindow = 65 * time.Millisecond
+		immediate := false
 		select {
 		case <-ctx.Done():
 			return
@@ -420,14 +452,20 @@ func (h *Handler) streamTasks(ctx context.Context, cmd liveCommand, send func(li
 			dirty = nil
 		case ev := <-cmd.updates:
 			record(ev)
+			// Publish an isolated priority edit without waiting for a burst.
+			// Still drain queued changes together, including mixed actors.
+			immediate = ev.PriorityChanged && dirty != nil && time.Since(lastBatch) >= batchWindow
 		case <-cmd.changed:
 			dirty = nil
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(65 * time.Millisecond):
+		if !immediate {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(batchWindow):
+			}
 		}
+		lastBatch = time.Now()
 	drain:
 		for {
 			select {

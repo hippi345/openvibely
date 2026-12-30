@@ -7,6 +7,7 @@ import (
 
 	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/testutil/automationfixture"
 	"github.com/stretchr/testify/require"
 )
@@ -245,8 +246,8 @@ func TestChannelPermissionPublication(t *testing.T) {
 func testManagedPublication(t *testing.T, discord bool) {
 	h := newAutomationSaveStoreHarness(t, "Managed publication")
 	project := h.project.ID
-	ctx := context.Background()
-	human := models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID})
+	ctx := persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID)
+	human := models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
 	s := h.stores.ChannelConnections
 	c := channel.Connection{ID: "mail", Provider: "email", Scope: "fixture", Account: "sender@example.org", OwnerKind: "organization", OwnerID: "default", CredentialRef: "fixture", Enabled: true}
 	if discord {
@@ -277,7 +278,7 @@ func testManagedPublication(t *testing.T, discord bool) {
 	if discord {
 		target.Platform, target.TargetKind, target.TargetID = "discord", "channel", "111"
 	}
-	require.NoError(t, h.stores.ChannelTargets.ReplaceProjectTargets(ctx, project, []models.ChannelTarget{target}))
+	require.NoError(t, h.stores.ChannelTargets.ReplaceProjectTargets(human, project, []models.ChannelTarget{target}))
 	h.drafts.SetPublicationTargets(h.stores.ChannelTargets)
 	candidate := automationfixture.Publication()
 	for i, n := range candidate.Nodes {
@@ -310,7 +311,7 @@ func testManagedPublication(t *testing.T, discord bool) {
 	r := NewChannelMessageRouter(h.stores.ChannelTargets, h.stores.Settings)
 	r.ConfigureConnections(s, m, s.Authorize)
 	svc.SetChannelMessageRouter(r)
-	require.NoError(t, r.ReloadConnections(ctx))
+	require.NoError(t, r.ReloadConnections(human))
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -379,7 +380,7 @@ func testManagedPublication(t *testing.T, discord bool) {
 }
 
 func TestChannelPermissionLegacyRecipientCutover(t *testing.T) {
-	ctx, env, _, _, _, auth, _, project, r, _, _, email, _ := setupChannelMessageRouterTest(t)
+	ctx, env, _, _, _, auth, _, project, r, _, _, _, _ := setupChannelMessageRouterTest(t)
 	require.NoError(t, auth.Create(ctx, &models.EmailAuthorizedSender{ProjectID: project.ID, EmailAddress: "recipient@example.org", AddedBy: "fixture"}))
 	ctx = models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID})
 	s := env.ChannelConnections
@@ -390,8 +391,7 @@ func TestChannelPermissionLegacyRecipientCutover(t *testing.T) {
 	send := func(id string) SendMessageResult {
 		return r.Send(ctx, project.ID, SendMessageRequest{Target: "email:" + id, Message: "hello"})
 	}
-	require.True(t, send("recipient@example.org").OK)
-	email.to = ""
+	require.False(t, send("recipient@example.org").OK)
 	require.False(t, send("other@example.org").OK)
 	c := channel.Connection{ID: "managed", Account: "bot@example.org", Provider: "email", Scope: "fixture", OwnerKind: "organization", OwnerID: "default", Enabled: true, CredentialRef: "fixture"}
 	require.NoError(t, s.Save(ctx, c, 0))
@@ -411,7 +411,6 @@ func TestChannelPermissionLegacyRecipientCutover(t *testing.T) {
 	}
 	require.False(t, send("recipient@example.org").OK)
 	require.Empty(t, writes)
-	require.Empty(t, email.to)
 	key := "outbound.email"
 	other := channel.Member{ID: "other@example.org"}
 	require.NoError(t, s.RecordMember(ctx, o, key, other, false))
@@ -425,14 +424,23 @@ func TestChannelPermissionLegacyRecipientCutover(t *testing.T) {
 	require.False(t, send("recipient@example.org").OK)
 	require.True(t, send(other.ID).OK)
 	require.Len(t, writes, 1)
-	require.Equal(t, other.ID, (<-writes).Target)
+	sent := <-writes
+	require.Equal(t, other.ID, sent.Target)
+	require.Equal(t, c.ID, sent.Origin.ConnectionID)
+
+	req := SendMessageRequest{Target: "email:" + other.ID, Message: "hello"}
+	require.False(t, r.Send(t.Context(), project.ID, req).OK)
+	r.SetProjectAuthorization(NewProjectAccessService(env.ProjectAccess), true)
+	require.True(t, r.Send(t.Context(), project.ID, req).OK)
+	require.Len(t, writes, 1)
+	require.Equal(t, c.ID, (<-writes).Origin.ConnectionID)
+
 	changes[0].Version = snap[0].Version
 	changes[0].Edits = []channel.Edit{{IDs: []string{c.ID}, Field: key, Op: "replace", Members: []channel.Member{}}}
 	_, err = s.Permissions(ctx, project.ID, changes, true)
 	require.NoError(t, err)
 	require.False(t, send(other.ID).OK)
 	require.Empty(t, writes)
-	require.Empty(t, email.to)
 }
 
 func TestChannelPermissionWebhookEndpoint(t *testing.T) {

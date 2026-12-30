@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
 )
@@ -36,6 +37,18 @@ func (r *RunIdentityRepo) TaskUser(ctx context.Context, taskID string) (string, 
 	return userID, nil
 }
 
+func requireTaskRunRole(ctx context.Context, tx sqlExecutor, userID, projectID, createdVia string, manageRequired bool) error {
+	role, err := projectRole(ctx, tx, userID, projectID)
+	if err != nil {
+		return err
+	}
+	manageRequired = manageRequired || createdVia == models.TaskOriginWebhook || persistence.IsAutomationTaskCreatedVia(createdVia)
+	if role != "maintainer" && role != "owner" && (role != "editor" || manageRequired) {
+		return persistence.ErrProjectDenied
+	}
+	return nil
+}
+
 func (r *RunIdentityRepo) BindTask(ctx context.Context, taskID string) error {
 	p, ok := models.PrincipalFromContext(ctx)
 	if !ok || p.UserID == "" {
@@ -53,19 +66,14 @@ func (r *RunIdentityRepo) BindTask(ctx context.Context, taskID string) error {
 		}
 		var projectID, createdVia string
 		var manageRequired bool
-		if err := tx.QueryRowContext(ctx, `SELECT project_id,created_via,((auto_merge OR git_auto_action='create_pr') OR auto_merge_on_goal_achieved) FROM tasks WHERE id=?`, taskID).Scan(&projectID, &createdVia, &manageRequired); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT project_id,created_via,((auto_merge OR git_auto_action IN ('merge','create_pr')) OR auto_merge_on_goal_achieved) FROM tasks WHERE id=?`, taskID).Scan(&projectID, &createdVia, &manageRequired); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return persistence.ErrProjectDenied
 			}
 			return err
 		}
-		role, err := projectRole(ctx, tx, p.UserID, projectID)
-		if err != nil {
+		if err := requireTaskRunRole(ctx, tx, p.UserID, projectID, createdVia, manageRequired); err != nil {
 			return err
-		}
-		manageRequired = manageRequired || createdVia == models.TaskOriginWebhook || persistence.IsAutomationTaskCreatedVia(createdVia)
-		if role != "maintainer" && role != "owner" && (role != "editor" || manageRequired) {
-			return persistence.ErrProjectDenied
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_run_identities(task_id,user_id) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET user_id=excluded.user_id,updated_at=datetime('now')`, taskID, p.UserID); err != nil {
 			return err
@@ -112,6 +120,22 @@ func (r *RunIdentityRepo) RequireChannelTaskProvenance(ctx context.Context, task
 	if err != nil {
 		return err
 	}
+	if channel.IsBot(origin) {
+		o, err := readChannelOrigin(ctx, r.db, "task", taskID)
+		if err != nil {
+			return err
+		}
+		if o.Assignment != 0 && o.Provider == origin && managedBotOrigin(ctx, r.db, o) {
+			return requireBotDelegation(ctx, r.db, o)
+		}
+	}
+	if origin == models.TaskOriginEmail {
+		o, err := readChannelOrigin(ctx, r.db, "task", taskID)
+		if err != nil {
+			return err
+		}
+		return requireEmailDelegation(ctx, r.db, o)
+	}
 	if origin == models.TaskOriginTelegram {
 		return requireTelegramTaskProvenance(ctx, r.db, taskID)
 	}
@@ -145,6 +169,17 @@ func checkExecutionGoal(ctx context.Context, tx sqlExecutor, executionID, taskID
 	if !valid {
 		return persistence.ErrProjectDenied
 	}
+	if o, err := readChannelOrigin(ctx, tx, "execution", executionID); err != nil {
+		return err
+	} else if channel.IsBot(o.Provider) && o.Assignment != 0 && o.Sender != "" && managedBotOrigin(ctx, tx, o) {
+		if err := requireBotDelegation(ctx, tx, o); err != nil {
+			return err
+		}
+	} else if o.EmailVerified {
+		if err := requireEmailDelegation(ctx, tx, o); err != nil {
+			return err
+		}
+	}
 	if err := requireReviewerExecution(ctx, tx, executionID); err != nil {
 		return err
 	}
@@ -155,4 +190,76 @@ func checkExecutionGoal(ctx context.Context, tx sqlExecutor, executionID, taskID
 		return err
 	}
 	return requireAutomationExecution(ctx, tx, executionID)
+}
+
+// RunScope resolves the resource and its organization together. This is local
+// recovery machinery and is deliberately absent from the remote store API.
+func (r *RunIdentityRepo) RunScope(ctx context.Context, kind, id string) (string, string, error) {
+	return resourceScope(ctx, r.db, kind, id)
+}
+func (r *ProjectAccessRepo) RunScope(ctx context.Context, kind, id string) (string, string, error) {
+	return resourceScope(ctx, r.db, kind, id)
+}
+func resourceScope(ctx context.Context, db sqlExecutor, kind, id string) (string, string, error) {
+	var query string
+	switch kind {
+	case "project":
+		query = `SELECT project_id,org_id FROM project_organizations WHERE project_id=?`
+	case "task", "input", "execution":
+		table := "tasks"
+		if kind == "input" {
+			table = "thread_inputs"
+		}
+		query = `SELECT t.project_id,CASE WHEN t.project_id='__all_projects__' THEN t.chat_org_id ELSE p.org_id END FROM ` + table + ` t LEFT JOIN project_organizations p ON p.project_id=t.project_id WHERE t.id=`
+		if kind == "execution" {
+			query += `(SELECT task_id FROM executions WHERE id=?)`
+		} else {
+			query += "?"
+		}
+	case "schedule_task":
+		// Schedule admission needs the exact task, even for two tasks in one project.
+		query = `SELECT s.task_id,p.org_id FROM schedules s JOIN tasks t ON t.id=s.task_id JOIN project_organizations p ON p.project_id=t.project_id WHERE s.id=?`
+	case "webhook":
+		query = `SELECT w.project_id,p.org_id FROM webhook_endpoints w JOIN project_organizations p ON p.project_id=w.project_id WHERE w.id=?`
+	default:
+		return "", "", persistence.ErrProjectDenied
+	}
+	var project, org string
+	err := db.QueryRowContext(ctx, query, id).Scan(&project, &org)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && org == "" {
+		return "", "", persistence.ErrProjectDenied
+	}
+	return project, org, err
+}
+
+// FinishRevoked records only the terminal state of the already-admitted call.
+// Never authorize a general edit, clear another reservation or run Git here.
+func (r *RunIdentityRepo) FinishRevoked(ctx context.Context, task, execution string, success bool, message string) error {
+	status := "failed"
+	if success {
+		status = "completed"
+	}
+	return withImmediateTx(ctx, r.db, func(tx sqlExecutor) error {
+		result, err := tx.ExecContext(ctx, `UPDATE executions SET status=?,error_message=COALESCE(NULLIF(?,''),error_message),
+			completed_at=datetime('now') WHERE id=? AND task_id=? AND status='running'`, status, message, execution, task)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE tasks SET status=?,category=CASE WHEN category='active' THEN 'completed' ELSE category END,updated_at=datetime('now'),completed_at=datetime('now') WHERE id=? AND status='running' AND NOT EXISTS(SELECT 1 FROM executions WHERE task_id=? AND (history_order>(SELECT history_order FROM executions WHERE id=?) OR status IN ('queued','running')))`, status, task, task, execution)
+		return err
+	})
+}
+
+func requireEmailDelegation(ctx context.Context, q sqlExecutor, o channel.Origin) error {
+	actor, ok := models.PrincipalFromContext(ctx)
+	if !ok || o.Provider != "email" || !o.EmailVerified || o.Assignment == 0 || o.Principal != actor.UserID || o.Sender == "" {
+		return persistence.ErrProjectDenied
+	}
+	if _, err := checkChannelAction(ctx, q, channel.Action{Origin: o, Operation: "ingest", Kind: "email", Target: o.Sender}); err != nil {
+		return persistence.ErrProjectDenied
+	}
+	return nil
 }

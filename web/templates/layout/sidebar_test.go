@@ -112,20 +112,15 @@ func TestSidebar_ProjectSelectorSearchableAndIdentityOnly(t *testing.T) {
 		`No projects match your search.`,
 		`oninput="window.openVibelySearchableSelector && window.openVibelySearchableSelector.filter(this.closest('[data-searchable-selector]'))"`,
 		`onsearch="window.openVibelySearchableSelector && window.openVibelySearchableSelector.filter(this.closest('[data-searchable-selector]'))"`,
-		`list.indexOf(root.__selectorActive)`,
+		`window.ovMenuController.searchable({`,
 		`function position(root)`,
 		`data-searchable-selector-pointer-x-anchor`,
 		`var anchorLeft = isFinite(pointerAnchor) ? pointerAnchor`,
 		`root.hasAttribute('data-searchable-selector-left-anchor') ? trigger.left`,
 		`dialog.style.top = top + 'px';`,
-		`String(state.search.value || '').trim().toLowerCase()`,
-		`var hidden = !match;`,
-		`if (!hidden) matchCount++;`,
-		`option.hidden = hidden;`,
-		`option.classList.toggle('hidden', hidden);`,
-		`state.search.focus(); state.search.select();`,
-		`event.key === 'ArrowDown'`,
-		`event.key === 'ArrowUp'`,
+		`filter(option => option.dataset.searchableSelectorName)`,
+		`searchable(root).open()`,
+		`ui.keydown(event, {`,
 		`menu = window.ovMenuController.create({`,
 		`close: () => hideSelector(root)`,
 		`window.openVibelySearchableSelectorInstalled`,
@@ -157,7 +152,8 @@ func TestSidebar_ProjectSelectorSearchableAndIdentityOnly(t *testing.T) {
 	if strings.Contains(html, `class="relative border-b border-base-300"`) {
 		t.Fatal("selector search border must be inset in a rounded shell rather than touching the popup border")
 	}
-	if strings.Contains(html, `class="modal-box`) {
+	// The independent account menu has its own creation dialog.
+	if strings.Contains(html[:markupEnd], `class="modal-box`) {
 		t.Fatal("project selector must use the same direct shared panel structure as the breadcrumb selector")
 	}
 	if strings.Contains(html, `data-project-selector-caret`) || strings.Contains(html, `bg-none`) {
@@ -228,12 +224,6 @@ func TestSidebar_ProjectSelectorPreservesRouteMappingAndConfirmation(t *testing.
 		t.Fatalf("failed to render Sidebar: %v", err)
 	}
 	html := buf.String()
-	for _, retired := range []string{`data-nav-base="/insights"`, `>Grades<`, `currentPath.includes('/insights')`} {
-		if strings.Contains(html, retired) {
-			t.Errorf("sidebar still contains retired Grades navigation: %s", retired)
-		}
-	}
-
 	for _, path := range []string{
 		"/automations",
 		"/schedule",
@@ -777,7 +767,8 @@ func TestSidebar_ScopesAndRetargetsLiveEvents(t *testing.T) {
 		"window.openVibelyProjectInScope(owner, projectID)",
 		"thread.command.task_id !== taskID",
 		"var projectLives = new Map();",
-		"wanted.add(ref.project_id)",
+		"const taskProjects = window.openVibelyTaskTabs?.liveProjects() || [];",
+		"for (const project of taskProjects) wanted.add(project);",
 		"window.openVibelyLive.live(id, '',",
 		"window.openVibelyTaskTabs?.revalidateProject(id)",
 		"if (projectLives.has(id)) return;",

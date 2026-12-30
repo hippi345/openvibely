@@ -36,6 +36,7 @@ func sidebarProjectDisplayName(ctx context.Context, projects []models.Project, c
 }
 
 templ Sidebar(projects []models.Project, currentProjectID string) {
+    @projectServerOptions()
 	<aside id="sidebar" class="sidebar-aside relative z-[210] lg:z-auto bg-base-100 w-64 h-screen border-r border-base-300 flex flex-col">
 		<div class="p-4 flex-1 overflow-y-auto overflow-x-hidden sidebar-inner">
 			if serverRuntimeMode(ctx) != "desktop" {
@@ -62,9 +63,10 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                     const preferenceUserID = document.documentElement.getAttribute('data-preference-user-id');
                     if (!preferenceUserID) return;
                     const legacyOutboxPrefix = 'openvibely.project-preference-outbox.';
-                    const preferenceScope = 'openvibely.';
+                    const preferenceOrgID = document.documentElement.dataset?.preferenceOrgId || 'default';
+                    const preferenceScope = preferenceOrgID === 'default' ? 'openvibely.' : 'openvibely.org.' + encodeURIComponent(preferenceOrgID) + '.';
                     const preferenceOutboxPrefix = preferenceScope + encodeURIComponent(preferenceUserID) + '.project-preference-outbox.';
-                    const activePreferenceUserKey = preferenceScope + 'active-preference-user';
+                    const activePreferenceUserKey = 'openvibely.active-preference-user';
                     let preferenceAccountStopped = false;
                     let activePreferenceController = null;
                     try { localStorage.setItem(activePreferenceUserKey, preferenceUserID); } catch (_) {}
@@ -101,13 +103,16 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                     // start from the same latest state being recovered to the database.
                     const recoveredPreferences = {...pendingPreferences};
                     window.openVibelyRecoveredProjectPreferences = recoveredPreferences;
-                    let savingPreferences = false;
+                    let savingPreferences = null;
+                    // Keep rejected tabs for an explicit switch retry, never automatic replay.
+                    let rejectedTabs = null;
                     let preferenceRetry = null;
                     let preferenceRetryDelay = 1000;
                     function saveProjectPreferences(values) {
                         if (!preferenceAccountActive()) return;
                         Object.keys(values).forEach(function(key) {
                             if (!projectPreferenceFields.includes(key)) return;
+                            if (key === 'workspace_tabs') rejectedTabs = null;
                             pendingPreferences[key] = values[key];
                             const version = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
                             preferenceVersions[key] = version;
@@ -117,10 +122,14 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                         });
                         flushProjectPreferences();
                     }
-                    async function flushProjectPreferences() {
-                        if (!preferenceAccountActive() || savingPreferences || !Object.keys(pendingPreferences).length) return;
+                    function flushProjectPreferences() {
+                        if (savingPreferences) return savingPreferences;
+                        if (!preferenceAccountActive() || !Object.keys(pendingPreferences).length) return;
                         clearTimeout(preferenceRetry);
-                        savingPreferences = true;
+                        savingPreferences = sendProjectPreferences().finally(() => { savingPreferences = null; });
+                        return savingPreferences;
+                    }
+                    async function sendProjectPreferences() {
                         const snapshot = {...pendingPreferences};
                         const versions = {...preferenceVersions};
                         let failed = false;
@@ -133,7 +142,7 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                             // Fetch rejects keepalive bodies over 64 KiB. Larger layouts still have the retry outbox.
                             const body = JSON.stringify(snapshot);
                             const keepalive = new TextEncoder().encode(body).length <= 65536;
-                            const response = await fetch('/ui/preferences', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Preference-User-ID': preferenceUserID}, body, keepalive, signal: controller.signal});
+                            const response = await fetch('/ui/preferences', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Preference-User-ID': preferenceUserID, 'X-Workspace-Org-ID': preferenceOrgID}, body, keepalive, signal: controller.signal});
                             if (response.redirected || response.status === 401 || response.status === 403 || response.status === 409) {
                                 stopPreferenceRetries();
                                 return;
@@ -163,7 +172,10 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                                 if (window.showToast) window.showToast('Could not save project preferences. Refresh and try again.', 'failed');
                             }
                             acknowledged.forEach(function(key) {
-                                if (preferenceVersions[key] === versions[key]) delete pendingPreferences[key];
+                                if (preferenceVersions[key] === versions[key]) {
+                                    if (key === 'workspace_tabs' && !response.ok) rejectedTabs = snapshot[key];
+                                    delete pendingPreferences[key];
+                                }
                                 try {
                                     const entry = JSON.parse(localStorage.getItem(preferenceOutboxPrefix + key));
                                     // Another window may have queued a newer last-save-wins update.
@@ -172,7 +184,7 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                             });
                             preferenceRetryDelay = 1000;
                         } catch (_) { failed = true; }
-                        finally { clearTimeout(deadline); activePreferenceController = null; savingPreferences = false; }
+                        finally { clearTimeout(deadline); activePreferenceController = null; }
                         if (preferenceAccountActive() && Object.keys(pendingPreferences).length) {
                             preferenceRetry = setTimeout(flushProjectPreferences, failed ? preferenceRetryDelay : 0);
                             if (failed) preferenceRetryDelay = Math.min(preferenceRetryDelay * 2, 30000);
@@ -181,6 +193,16 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                     // Replay without waiting for another interaction or an unload event.
                     flushProjectPreferences();
                     window.openVibelySaveProjectPreferences = saveProjectPreferences;
+                    // The session changes organization on the server. Finish the in-flight
+                    // write and any layout queued behind it while it still belongs here.
+                    window.flushWorkspaceBeforeSwitch = async function() {
+                        if (rejectedTabs) saveProjectPreferences({workspace_tabs: rejectedTabs});
+                        if (savingPreferences) await savingPreferences;
+                        if (Object.keys(pendingPreferences).length) await flushProjectPreferences();
+                        if (preferenceAccountActive() && (pendingPreferences.workspace_tabs || rejectedTabs)) {
+                            throw Error('Could not save your open tabs. Please try again.');
+                        }
+                    };
                     window.addEventListener('online', flushProjectPreferences);
                     window.addEventListener('pagehide', flushProjectPreferences);
                     function persistSelectedProject(projectID) {
@@ -198,7 +220,7 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
 					const desktopProjectNavigation = document.documentElement.getAttribute('data-openvibely-runtime') === 'desktop';
 					const projectLocations = new Map(Object.entries(desktopProjectNavigation ? (recoveredPreferences.project_locations || JSON.parse(document.documentElement.getAttribute('data-project-locations') || '{}')) : {}));
 
-                    const restoreDesktopLocation = desktopProjectNavigation && location.pathname === '/chat' && !location.search;
+                    const restoreDesktopLocation = desktopProjectNavigation && location.pathname === '/chat' && !Array.from(new URLSearchParams(location.search).keys()).some(key => key !== 'ov_org');
                     const recoveredProjectID = recoveredPreferences.project_id;
                     const startupProjectID = window.openVibelyProjectPage(restoreDesktopLocation && Array.from(sel.options).some(function(option) { return option.value === recoveredProjectID; }) ? recoveredProjectID : sel.value);
                     if (restoreDesktopLocation && (projectLocations.has(startupProjectID) || startupProjectID !== sel.value || window.openVibelyIsAggregateProject(startupProjectID))) {
@@ -217,7 +239,7 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                         const path = url.pathname + url.search + url.hash;
                         const key = url.searchParams.get('project_id') + ':' + url.pathname;
                         allProjectsLists.set(key, path);
-                        try { sessionStorage.setItem('openvibely.all-projects-list.' + key, path); } catch (_) {}
+                        try { sessionStorage.setItem((window.openVibelyWorkspacePrefix || '') + 'openvibely.all-projects-list.' + key, path); } catch (_) {}
                     }
                     document.addEventListener('htmx:pushedIntoHistory', rememberAllProjectsList);
                     document.addEventListener('htmx:replacedInHistory', rememberAllProjectsList);
@@ -227,7 +249,7 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                     function savedAllProjectsList(path, scope) {
                         const key = scope + ':' + path;
                         let saved = allProjectsLists.get(key);
-                        try { saved = saved || sessionStorage.getItem('openvibely.all-projects-list.' + key); } catch (_) {}
+                        try { saved = saved || sessionStorage.getItem((window.openVibelyWorkspacePrefix || '') + 'openvibely.all-projects-list.' + key); } catch (_) {}
                         if (!saved) return '';
                         const target = new URL(saved, location.href);
                         if (isTaskTabURL(target) || target.origin !== location.origin || target.pathname !== path || target.searchParams.get('project_id') !== scope) return '';
@@ -253,11 +275,11 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
 						if (projectLocations.get(id) === path) return;
                         projectLocations.set(id, path);
                         if (desktopProjectNavigation) saveProjectPreferences({project_locations: Object.fromEntries(projectLocations)});
-						try { sessionStorage.setItem('openvibely.project-location.' + id, path); } catch (_) {}
+						try { sessionStorage.setItem((window.openVibelyWorkspacePrefix || '') + 'openvibely.project-location.' + id, path); } catch (_) {}
 					}
 					function projectLocation(id) {
 						let path = projectLocations.get(id);
-						try { if (!desktopProjectNavigation) path = path || sessionStorage.getItem('openvibely.project-location.' + id); } catch (_) {}
+						try { if (!desktopProjectNavigation) path = path || sessionStorage.getItem((window.openVibelyWorkspacePrefix || '') + 'openvibely.project-location.' + id); } catch (_) {}
 						if (path) {
 							const url = new URL(path, window.location.href);
 							if (url.protocol === location.protocol && url.host === location.host && url.searchParams.get('project_id') === id) {
@@ -310,7 +332,13 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
 							return;
 						}
 
-						// Check for open modals with unsaved changes
+						const permissions = document.querySelector('[data-permissions]');
+                        if (permissions?.confirmLeave && !await permissions.confirmLeave()) {
+                            sel.value = previousProjectID;
+                            syncProjectSelector();
+                            return;
+                        }
+                        // Check for open modals with unsaved changes
 						const openModals = document.querySelectorAll('dialog[open]');
 						if (openModals.length > 0) {
 							if (!await window.openVibelyConfirm('You may have unsaved changes. Switch project anyway?')) {
@@ -370,7 +398,9 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
  } else if (currentPath.includes('/workers')) {
 							newUrl = (currentPath === '/settings/workers' ? '/settings/workers' : '/workers') + '?project_id=' + encodeURIComponent(newProjectId);
 						} else if (currentPath.includes('/channels')) {
-							newUrl = '/channels?project_id=' + encodeURIComponent(newProjectId);
+							var channelURL = new URL(location.href);
+                            channelURL.searchParams.set('project_id', newProjectId);
+                            newUrl = channelURL.pathname + channelURL.search;
 						} else if (currentPath === '/shortcuts') {
                             newUrl = '/shortcuts?project_id=' + encodeURIComponent(newProjectId);
                         } else if (currentPath.includes('/themes')) {
@@ -530,7 +560,8 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                         const generation = ++catalogGeneration;
                         let html;
                         try {
-                            const response = await fetch('/ui/project-catalog?current=' + encodeURIComponent(sel.value), {cache: 'no-store'});
+                            const recovery = document.getElementById('workspace-pending-pins') ? '&workspace=1' : '';
+                            const response = await fetch('/ui/project-catalog?current=' + encodeURIComponent(sel.value) + recovery, {cache: 'no-store'});
                             if (!response.ok) return;
                             html = await response.text();
                         } catch (_) { return; }
@@ -541,19 +572,29 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                         const shared = doc.getElementById('project-catalog-shared');
                         const list = document.querySelector('#project-selector-dialog [data-searchable-selector-results]');
                         if (!options || !results || !shared || !list) return;
+                        const servers = doc.querySelector('[data-project-catalog-servers]');
+                        if (servers) document.querySelector('[data-project-catalog-servers]')?.replaceWith(document.importNode(servers, true));
                         const icons = doc.getElementById('live-machine-icons');
                         if (icons) document.getElementById('live-machine-icons')?.replaceWith(document.importNode(icons, true));
-                        const current = sel.value;
+                        let current = sel.value;
                         const kept = Array.from(sel.options).find(function(option) { return option.value === current; });
                         sel.replaceChildren.apply(sel, Array.from(options.children).map(function(node) { return document.importNode(node, true); }));
-                        if (current && !Array.from(sel.options).some(function(option) { return option.value === current; }) && kept) sel.append(kept);
+                        if (current && !Array.from(sel.options).some(function(option) { return option.value === current; }) && kept) {
+                            // Retain the current page without offering its offline project as a fallback.
+                            kept.dataset.retainedProject = '';
+                            sel.append(kept);
+                        }
                         sel.value = current;
-                        list.replaceChildren.apply(list, Array.from(results.children).map(function(node) { return document.importNode(node, true); }));
-                        try { window.openVibelySharedProjects = JSON.parse(shared.textContent || '{}') || {}; } catch (_) {}
-                        try { window.openVibelySharedProjectMachines = JSON.parse(doc.getElementById('project-catalog-shared-machines').textContent || '{}') || {}; } catch (_) {}
-                        if (window.openVibelyProjectTabsRender) window.openVibelyProjectTabsRender();
-                        syncProjectSelector();
-                        window.dispatchEvent(new Event('openvibely-project-catalog-updated'));
+                        window.openVibelySearchableSelector.refresh(list.closest('[data-searchable-selector]'), () => {
+                            list.replaceChildren.apply(list, Array.from(results.children).map(function(node) { return document.importNode(node, true); }));
+                            try { window.openVibelySharedProjects = JSON.parse(shared.textContent || '{}') || {}; } catch (_) {}
+                            try { window.openVibelySharedProjectMachines = JSON.parse(doc.getElementById('project-catalog-shared-machines').textContent || '{}') || {}; } catch (_) {}
+                            if (window.openVibelyProjectTabsRender) window.openVibelyProjectTabsRender();
+                            syncProjectSelector();
+                        });
+                        const availability = doc.getElementById('workspace-availability');
+                        window.dispatchEvent(new CustomEvent('openvibely-project-catalog-updated', {detail:{availability, options:options.options}}));
+                        current = sel.value;
                         const target = window.openVibelyProjectPage(window.openVibelyProjectTab(current));
                         if (!Array.from(sel.options).some(function(option) { return option.value === target; })) return;
                         const url = new URL(location.href);
@@ -940,8 +981,8 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                         var activeProject = '';
                         function syncProjectLives() {
                             var wanted = new Set([activeProject]);
-                            var tabs = window.openVibelyTaskTabs?.snapshot().tabs || [];
-                            tabs.forEach(tab => (tab.tasks || []).forEach(ref => wanted.add(ref.project_id)));
+                            const taskProjects = window.openVibelyTaskTabs?.liveProjects() || [];
+                            for (const project of taskProjects) wanted.add(project);
                             wanted.delete('');
                             projectLives.forEach(function(record, id) {
                                 var active = id === activeProject;
@@ -1305,6 +1346,21 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
 					</a>
 				</li>
 				<li>
+					{{ archiveURL := "/tasks/archive?project_id=" + url.QueryEscape(currentProjectID) }}
+					<a
+						data-nav-base="/tasks/archive"
+						href={ templ.SafeURL(archiveURL) }
+						hx-get={ archiveURL }
+						hx-target="#main-content"
+						hx-push-url="true"
+					>
+						<svg class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<path d="M3 4h18v4H3zM5 8v12h14V8M10 12h4"></path>
+						</svg>
+						<span class="sidebar-text">Archive &amp; Trash</span>
+					</a>
+				</li>
+				<li>
 					<a
 						data-nav-base="/analytics"
 						href={ templ.SafeURL(fmt.Sprintf("/analytics?project_id=%s", currentProjectID)) }
@@ -1427,13 +1483,15 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                             </div>
                         </li>
                         <li role="none" id="account-menu-membership" hidden>
-                            <input id="account-org-search" type="search" placeholder="Search organizations" aria-label="Search organizations" autocomplete="off" hidden/>
+                            <div class="ov-menu-search" hidden>
+                                <input id="account-org-search" type="search" placeholder="Search organizations" aria-label="Search organizations" aria-controls="account-org-list" autocomplete="off" autofocus/>
+                            </div>
                             <template id="account-org-template">
-                                <div class="ov-menu-row">
+                                <button type="button" role="menuitem" class="ov-menu-row ov-menu-option ov-menu-choice w-full">
                                     <span class="account-menu-mark" aria-hidden="true"></span>
                                     <span class="account-menu-organization truncate"></span>
                                     <span class="account-menu-role"></span>
-                                </div>
+                                </button>
                             </template>
                             <div id="account-org-list"></div>
                             <div id="account-org-empty" role="status" hidden>No matching organizations</div>
@@ -1453,7 +1511,7 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                                 Settings
                             </a>
                         </li>
-                        <li role="none" class="account-menu-section">
+                        <li role="none" class="ov-menu-section">
                             <button id="account-org-create" type="button" class="w-full" role="menuitem" disabled>
                                 <svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
                                 Create organization
@@ -1468,7 +1526,7 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
                                 Manage organization
                             </a>
                         </li>
-                        <li role="none" class="account-menu-section account-menu-logout">
+                        <li role="none" class="ov-menu-section account-menu-logout">
                             <form method="POST" action="/logout" class="w-full" role="none">
                                 <button id="sidebar-logout-label" type="submit" class="ov-menu-option w-full" role="menuitem">Logout</button>
                             </form>
@@ -1477,6 +1535,40 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
 				</div>
 			</div>
 		</div>
+        <dialog id="workspace-draft-dialog" class="modal" aria-labelledby="workspace-draft-title">
+            <div class="modal-box space-y-4">
+                <h2 id="workspace-draft-title" class="text-lg font-semibold pr-10">Organization changed in another window</h2>
+                <p>Copy your unsaved changes before continuing. Leaving this page will discard them.</p>
+                <div class="grid gap-4">
+                    <label>Automation YAML
+                        <textarea readonly class="textarea textarea-bordered w-full font-mono" rows="9"></textarea>
+                    </label>
+                    <label>Edited automation fields
+                        <textarea readonly class="textarea textarea-bordered w-full"></textarea>
+                    </label>
+                    <label>Channel permission changes
+                        <textarea readonly class="textarea textarea-bordered w-full" rows="5"></textarea>
+                    </label>
+                </div>
+                <div class="modal-action"><button type="button" class="btn btn-primary">Discard changes and continue</button></div>
+                <button type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" aria-label="Close draft warning and confirm discard" data-tooltip-disabled>✕</button>
+            </div>
+        </dialog>
+        <dialog id="account-org-dialog" class="modal" aria-labelledby="account-org-title">
+            <div class="modal-box">
+                <button type="button" class="btn btn-circle btn-ghost btn-xs ov-modal-close" aria-label="Close create organization" data-tooltip-disabled>✕</button>
+                <form class="space-y-4">
+                    <h2 class="text-lg font-semibold pr-10" id="account-org-title">Create organization</h2>
+                    <label class="form-control">Organization name<input class="input input-bordered" name="name" required autocomplete="off" autofocus/></label>
+                    <p class="text-sm opacity-70">You’ll be the owner of this organization.</p>
+                    <p role="alert" class="text-sm text-error"></p>
+                    <div class="modal-action">
+                        <button type="button" class="btn btn-ghost">Cancel</button>
+                        <button type="submit" class="btn btn-primary">Create organization</button>
+                    </div>
+                </form>
+            </div>
+        </dialog>
 		<style>
             /* Section labels do not participate in menu hover/active states. */
             #sidebar .menu-title {
@@ -1514,18 +1606,17 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
 				align-items: center;
 			}
 			#sidebar-user-menu { margin:0;position:fixed;inset:auto auto 56px 8px;width:min(320px,calc(100vw - 68px)); max-height:calc(100dvh - 64px); }
-            #sidebar-user-menu .account-menu-profile {display:flex;align-items:center;gap:10px;padding:12px 16px;margin:-6px -6px 6px;border-bottom:1px solid oklch(var(--b3))}
+            #sidebar-user-menu .account-menu-profile, #account-menu-membership {border-bottom:1px solid var(--ov-border-subtle, #414753)}
+            #sidebar-user-menu .account-menu-profile {display:flex;align-items:center;gap:10px;padding:12px 16px;margin:-6px -6px 6px}
             #account-menu-avatar {flex:none;width:29px;height:29px;font-size:11px}
-            #account-menu-membership {margin:0 -6px 6px;padding:0 6px 6px;border-bottom:1px solid oklch(var(--b3))}
-            #account-org-search {display:block;box-sizing:border-box;width:calc(100% + 12px);margin:-6px -6px 6px;padding:12px;border:0;border-bottom:1px solid var(--ov-border-subtle);background:transparent;color:inherit;font:inherit}
-            #account-org-search:focus {outline:none;border-color:oklch(var(--p))}
+            #account-menu-membership {margin:0 -6px 6px;padding:0 6px 6px}
+            #account-menu-membership .ov-menu-search {margin:-6px -6px 6px}
             #account-org-empty {padding:10px;opacity:.65}
             #account-org-list {max-height:30dvh;overflow-y:auto}
-            #account-menu-membership .ov-menu-row {gap:8px;padding:7px 10px}
             .account-menu-mark {display:grid;place-items:center;flex:none;width:26px;height:26px;background:oklch(var(--p));color:oklch(var(--pc));font-size:11px;font-weight:650;border-radius:8px}
             .account-menu-role {margin-left:auto;border-radius:12px;padding:0 8px;font-size:12px;background:oklch(var(--b2))}
             #sidebar-auth-user[data-account-pending] #sidebar-user-menu > li:not(:has([data-settings-entry])) {display:none}
-            .account-menu-section {margin:6px -6px 0;padding:6px 6px 0;border-top:1px solid oklch(var(--b3))}
+            #sidebar-user-menu .ov-menu-section {margin-inline:-6px;padding-inline:6px}
             .account-menu-logout:has([hidden]) {display:none}
             #sidebar-logout-label::before {content:'';width:16px;height:16px;background:currentColor;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='2' stroke-linejoin='round' stroke-linecap='round' fill='none'%3E%3Cpath d='M10 3H4v18h6M10 12h11m-5-5 5 5-5 5'/%3E%3C/svg%3E") center/contain no-repeat}
             .account-avatar { display:grid;place-items:center;overflow:hidden;border-radius:50%;width:28px;height:28px;background:#d4c4fb;color:#31294a;font-weight:600; }
@@ -1568,59 +1659,190 @@ templ Sidebar(projects []models.Project, currentProjectID string) {
 				(function() {
 					let revision = 0;
                     const search = document.getElementById('account-org-search');
+                    const searchRow = search.closest('.ov-menu-search');
                     const list = document.getElementById('account-org-list');
-                    function filterOrganizations() {
-                        const query = search.value.trim().toLowerCase();
-                        for (const row of list.children) {
-                            row.hidden = !row.dataset.name.includes(query);
+                    const userMenu = search.closest('[popover]');
+                    const organizations = window.ovMenuController.searchable({
+                        search, list, options: () => list.children, key: row => row.dataset.orgId,
+                        empty: document.getElementById('account-org-empty'), fallback: userMenu
+                    });
+                    const filterOrganizations = () => organizations.filter(row => row.dataset.name);
+                    search.addEventListener('input', filterOrganizations);
+                    userMenu.closest('.dropdown').addEventListener('keydown', event => {
+                        if (!userMenu.matches(':popover-open')) return;
+                        // Only organization matches can be activated from the search field.
+                        const inSearch = event.target === search;
+                        const filtered = search.value.trim() && (inSearch || list.contains(event.target));
+                        if (!['ArrowDown', 'ArrowUp'].includes(event.key)) {
+                            if (filtered && inSearch) organizations.keydown(event);
+                            return;
                         }
-                        document.getElementById('account-org-empty').hidden = !!list.querySelector(':not([hidden]).ov-menu-row');
+                        const items = filtered ? organizations.items() : Array.from(userMenu.querySelectorAll('[role="menuitem"]:not(:disabled)')).filter(item => item.getClientRects().length);
+                        const current = inSearch ? list.querySelector('[aria-current="true"]') : event.target;
+                        organizations.keydown(event, {items, current});
+                    });
+                    userMenu.addEventListener('beforetoggle', event => {
+                        if (event.newState !== 'open') return;
+                        organizations.open();
+                        filterOrganizations();
+                    });
+                    const dialog = document.getElementById('account-org-dialog');
+                    const form = dialog.querySelector('form');
+                    const nameInput = form.elements.name;
+                    nameInput.addEventListener('input', () => {
+                        const length = Array.from(nameInput.value.trim()).length;
+                        nameInput.setCustomValidity(length > 0 && length <= 100 ? '' : 'Organization name must be 1–100 characters.');
+                    });
+                    const error = dialog.querySelector('[role=alert]');
+                    const submit = form.querySelector('[type=submit]');
+                    dialog.querySelector('.ov-modal-close').onclick = form.querySelector('[type=button]').onclick = () => dialog.close();
+                    const shell = document.documentElement.dataset;
+                    let switching = false;
+                    function enterWorkspace(settings = false, org = "") {
+                        try { localStorage.removeItem('htmx-history-cache'); } catch (_) {}
+                        const path = settings ? '/organization?resume=organization' : '/tasks?resume=organization';
+                        location.replace(org ? path + '&ov_org=' + encodeURIComponent(org) : path);
                     }
-                    if (search) {
-                        search.addEventListener('input', filterOrganizations);
-                        search.closest('[popover]').addEventListener('beforetoggle', event => {
-                            if (event.newState !== 'open' || search.hidden) return;
-                            search.value = '';
-                            filterOrganizations();
-                            list.scrollTop = 0;
-                        });
+                    function followOrganizationChange(org) {
+                        const warning = document.getElementById('workspace-draft-dialog');
+                        if (warning.open || switching) return;
+                        const builder = document.querySelector('[data-automation-yaml-builder]');
+                        const permissions = document.querySelector('[data-permissions]');
+                        const permissionDraft = permissions?.permissionDraftForCopy?.();
+                        const draft = builder?.hasUnsavedAutomationChanges?.() ? builder.automationDraftForCopy() : null;
+                        if (!permissionDraft && !draft) return enterWorkspace(false, org);
+                        const [yaml, edits, channels] = warning.querySelectorAll('textarea');
+                        yaml.value = draft?.yaml || '';
+                        edits.value = draft?.edits || '';
+                        channels.value = permissionDraft || '';
+                        for (const field of [yaml, edits, channels]) {
+                            field.parentElement.hidden = !field.value;
+                        }
+                        warning.oncancel = event => event.preventDefault();
+                        const discard = warning.querySelector('.modal-action button');
+                        discard.onclick = () => {
+                            if (permissionDraft) permissions.discardForWorkspaceChange();
+                            enterWorkspace(false, org);
+                        };
+                        warning.querySelector('.ov-modal-close').onclick = async () => {
+                            if (await window.openVibelyConfirm('Discard unsaved changes and continue to the new organization?')) discard.click();
+                        };
+                        warning.showModal();
+                        warning.querySelector('label:not([hidden]) textarea')?.select();
                     }
+                    window.addEventListener('pageshow', event => { if (event.persisted) window.refreshAccount(); });
+                    window.addEventListener('live-transport-disconnected', () => {
+                        if (!switching && window.currentAccount?.authenticated) window.refreshAccount();
+                    });
+                    document.addEventListener('htmx:configRequest', event => {
+                        if (shell.preferenceOrgId) event.detail.headers['X-Workspace-Org-ID'] = shell.preferenceOrgId;
+                    });
+                    async function selectOrganization(path, body, settings = false) {
+                        if (switching) return;
+                        switching = submit.disabled = true;
+                        error.textContent = '';
+                        try {
+                            const confirmation = window.openVibelyTaskTabs?.confirmAutomationDiscard();
+                            const permissions = document.querySelector('[data-permissions]');
+                            if ((confirmation && !await confirmation) || (permissions?.confirmLeave && !await permissions.confirmLeave()) ||
+                                (document.querySelector('#organization-container[data-unsaved]') && !await window.openVibelyConfirm('Discard unsaved organization changes and switch organizations?'))) {
+                                switching = submit.disabled = false;
+                                window.refreshAccount();
+                                return;
+                            }
+                            await window.flushWorkspaceBeforeSwitch?.();
+                            const result = await fetch(path, {method:'POST', body, headers:{'X-Workspace-Org-ID':shell.preferenceOrgId}});
+                            if (result.redirected || result.status === 409) return enterWorkspace(settings);
+                            if (!result.ok) {
+                                const reason = await result.json();
+                                throw Error(result.status === 403 ? 'Organization unavailable. Check your membership.' : reason.message);
+                            }
+                            const selected = await result.json();
+                            enterWorkspace(settings, selected.org_id);
+                        } catch (err) {
+                            switching = submit.disabled = false;
+                            const message = err.message || 'Unable to open organization. Try again.';
+                            if (dialog.open) error.textContent = message;
+                            else window.showToast?.(message, 'failed');
+                            window.refreshAccount();
+                        }
+                    }
+                    window.populateOrganizationPicker = function(data) {
+                        const picker = document.getElementById('org-picker');
+                        if (!picker || !data) return;
+                        const memberships = data.org_menu?.memberships || [];
+                        picker.hidden = memberships.length < 2;
+                        picker.replaceChildren(...memberships.map(org => new Option(org.name, org.id, false, org.id === data.org_id)));
+                        picker.onchange = async () => {
+                            const target = picker.value;
+                            picker.value = data.org_id;
+                            if (target === data.org_id) return;
+                            picker.disabled = true;
+                            try {
+                                await selectOrganization('/organization/switch', new URLSearchParams({org_id:target}), true);
+                            } finally { picker.disabled = false; }
+                        };
+                    };
                     function renderOrganizations(data) {
+                        window.populateOrganizationPicker(data);
                         const menu = data.org_menu || {};
                         const memberships = menu.memberships || (data.org_name ? [{id:data.org_id, name:data.org_name, role:data.role}] : []);
+                        // A query must never filter the only organization once search is hidden.
+                        if (memberships.length < 2) search.value = '';
+                        const state = organizations.snapshot();
                         document.getElementById('account-menu-membership').hidden = !memberships.length;
-                        search.hidden = memberships.length < 2;
-                        search.value = '';
+                        search.hidden = searchRow.hidden = memberships.length < 2;
                         const template = document.getElementById('account-org-template');
-                        list.replaceChildren();
-                        for (const membership of memberships) {
+                        list.replaceChildren(...memberships.map(membership => {
                             const row = template.content.firstElementChild.cloneNode(true);
-                            row.toggleAttribute('data-picker-active', membership.id === data.org_id);
-                            row.dataset.name = membership.name.toLowerCase();
+                            const active = membership.id === data.org_id;
+                            row.setAttribute('aria-current', String(active));
+                            row.dataset.orgId = membership.id;
+                            if (!active) row.onclick = () => selectOrganization('/organization/switch', new URLSearchParams({org_id:membership.id}));
+                            row.dataset.name = membership.name;
                             row.querySelector('.account-menu-mark').textContent = window.accountInitials(membership.name);
                             const name = row.querySelector('.account-menu-organization');
                             name.title = name.textContent = membership.name;
                             row.querySelector('.account-menu-role').textContent = membership.role || '';
-                            list.append(row);
-                        }
+                            return row;
+                        }));
                         filterOrganizations();
+                        organizations.restore(state);
                         const create = document.getElementById('account-org-create');
                         const path = menu.create_path || '';
                         create.disabled = !/^\/[a-zA-Z0-9_-][a-zA-Z0-9_/-]*$/.test(path);
-                        create.onclick = create.disabled ? null : () => window.location.assign(path);
+                        create.onclick = create.disabled ? null : () => {
+                            userMenu.hidePopover();
+                            form.reset();
+                            nameInput.setCustomValidity('');
+                            error.textContent = '';
+                            dialog.showModal();
+                        };
+                        form.onsubmit = event => {
+                            event.preventDefault();
+                            if (!create.disabled) selectOrganization(path, new URLSearchParams(new FormData(form)));
+                        };
                     }
                     window.refreshAccount = function() {
                         const request = ++revision;
                         return fetch('/auth/me', { credentials: 'same-origin' })
                         .then(function(resp) {
-							if (!resp.ok) return null;
-							return resp.json();
+                            if (request !== revision) return null;
+                            if (resp.status === 403) {
+                                const fallback = resp.headers.get('X-OV-Fallback-Org');
+                                if (fallback && fallback !== shell.preferenceOrgId) followOrganizationChange(fallback);
+                                return null;
+                            }
+                            if (resp.status === 401 && window.currentAccount?.authenticated) enterWorkspace();
+                            if (!resp.ok) return null;
+                            return resp.json();
 						})
 						.then(function(data) {
 							if (request !== revision || !data || !data.username || (!data.authenticated && !data.org_name)) return;
                             const id = document.documentElement.dataset.preferenceUserId;
-                            if (id && data.user_id && data.user_id !== id) return;
-							window.currentAccount = data;
+                            if (id && data.user_id && data.user_id !== id) return enterWorkspace();
+							if (shell.preferenceOrgId && data.org_id && shell.preferenceOrgId !== data.org_id) return followOrganizationChange();
+                            window.currentAccount = data;
                             document.dispatchEvent(new Event('accountReady'));
                             var user = document.getElementById('sidebar-auth-user');
 							var userCollapsed = document.getElementById('sidebar-auth-user-collapsed');
@@ -1916,12 +2138,11 @@ templ projectSelectorResults(projects []models.Project, currentProjectID string)
 
 // ProjectCatalog is the project picker's data, refetched when saved servers come or go.
 templ ProjectCatalog(projects []models.Project, currentProjectID string) {
+	if availability := uiPreferences(ctx).WorkspaceAvailability; availability.coversSelector(projects) {
+		@templ.JSONScript("workspace-availability", availability)
+	}
 	@liveMachineIcons()
-	<select data-project-catalog-servers>
-		for _, server := range RemoteServers(ctx) {
-			<option value={ server.ID }>{ server.Name }</option>
-		}
-	</select>
+	@projectServerOptions()
 	{{ projects = withAllProjectsOption(projects) }}
 	<select data-project-catalog-options>
 		@projectSelectorOptions(projects, currentProjectID)
@@ -1931,4 +2152,12 @@ templ ProjectCatalog(projects []models.Project, currentProjectID string) {
 	</div>
 	@templ.JSONScript("project-catalog-shared", sharedProjectMembers(ctx))
 	@templ.JSONScript("project-catalog-shared-machines", sharedProjectMachines(ctx))
+}
+
+templ projectServerOptions() {
+	<select data-project-catalog-servers hidden>
+		for _, server := range RemoteServers(ctx) {
+			<option value={ server.ID }>{ server.Name }</option>
+		}
+	</select>
 }

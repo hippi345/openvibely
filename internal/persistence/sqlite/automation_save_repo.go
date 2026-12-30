@@ -255,6 +255,7 @@ func (r *AutomationRepo) SaveCurrentGraph(ctx context.Context, in persistence.Au
 
 	taskRepo := NewTaskRepo(r.db, nil)
 	taskIDs := make(map[string]string, len(in.Tasks))
+	createdTasks := make(map[string]bool)
 	taskRelations := make(map[string]string, len(in.Tasks))
 	for _, write := range in.Tasks {
 		taskRelation := "owned"
@@ -330,9 +331,11 @@ func (r *AutomationRepo) SaveCurrentGraph(ctx context.Context, in persistence.Au
 			return nil, nil, fmt.Errorf("creating task for node %q: %w", write.NodeKey, err)
 		}
 		taskIDs[write.NodeKey] = task.ID
+		createdTasks[task.ID] = true
 	}
 
 	var runnable []models.Task
+	var restoredIDs []string
 	for _, write := range in.Tasks {
 		taskID := taskIDs[write.NodeKey]
 		category := write.Category
@@ -373,14 +376,26 @@ func (r *AutomationRepo) SaveCurrentGraph(ctx context.Context, in persistence.Au
 			return nil, nil, fmt.Errorf("shared task for node %q cannot use custom topology", write.NodeKey)
 		}
 		if taskRelation != "shared" {
-			query := `UPDATE tasks SET title = ?, title_explicitly_set = 1, prompt = ?, category = ?, priority = ?, agent_id = ?, agent_definition_id = ?, updated_at = CURRENT_TIMESTAMP`
-			args := []any{write.Title, write.Prompt, category, write.Priority, write.AgentID, write.AgentDefinitionID}
+			query := `UPDATE tasks SET title = ?, title_explicitly_set = 1, prompt = ?, category = ?, priority = ?, agent_id = ?, updated_at = CURRENT_TIMESTAMP`
+			args := []any{write.Title, write.Prompt, category, write.Priority, write.AgentID}
+			// New tasks already assigned and checked the agent in the INSERT.
+			var guard string
+			var guardArgs []any
+			if !createdTasks[taskID] {
+				query += `, agent_definition_id = ?`
+				args = append(args, write.AgentDefinitionID)
+				guard, guardArgs = taskAgentGuard(ctx, write.AgentDefinitionID, in.ProjectID)
+			}
 			if write.ApplyTopology {
 				query += `, parent_task_id = ?, chain_config = ?, status = CASE WHEN status IN ('running','queued') THEN status ELSE ? END`
 				args = append(args, parentID, chainConfig, status)
 			}
 			query += ` WHERE id = ? AND project_id = ?`
 			args = append(args, taskID, in.ProjectID)
+			if guard != "" {
+				query += ` AND ` + guard
+				args = append(args, guardArgs...)
+			}
 			result, err := conn.ExecContext(ctx, query, args...)
 			if err != nil {
 				if strings.Contains(err.Error(), "UNIQUE constraint failed: tasks.project_id, tasks.title") {
@@ -389,6 +404,9 @@ func (r *AutomationRepo) SaveCurrentGraph(ctx context.Context, in persistence.Au
 				return nil, nil, fmt.Errorf("saving task for node %q: %w", write.NodeKey, err)
 			}
 			if affected, _ := result.RowsAffected(); affected != 1 {
+				if guard != "" {
+					return nil, nil, persistence.ErrProjectDenied
+				}
 				return nil, nil, fmt.Errorf("task for node %q is unavailable", write.NodeKey)
 			}
 			if strings.TrimSpace(write.Goal) != "" {
@@ -421,6 +439,13 @@ func (r *AutomationRepo) SaveCurrentGraph(ctx context.Context, in persistence.Au
 			return nil, nil, fmt.Errorf("loading saved task for node %q: %w", write.NodeKey, err)
 		}
 		if automation.LifecycleState == models.AutomationActive && storedCategory == models.CategoryActive && storedStatus == models.StatusPending && !storedParentID.Valid {
+			restored, err := reactivateHiddenTask(ctx, conn, taskID)
+			if err != nil {
+				return nil, nil, fmt.Errorf("restoring runnable task for node %q: %w", write.NodeKey, err)
+			}
+			if restored {
+				restoredIDs = append(restoredIDs, taskID)
+			}
 			runnable = append(runnable, models.Task{ID: taskID, ProjectID: in.ProjectID, Title: write.Title, Prompt: write.Prompt,
 				Category: storedCategory, Priority: write.Priority, Status: storedStatus, AgentID: write.AgentID, AgentDefinitionID: write.AgentDefinitionID,
 				ChainConfig: chainConfig, CreatedVia: persistence.AutomationCompilerTaskCreatedVia(in.AutomationID, write.NodeKey)})
@@ -596,6 +621,12 @@ func (r *AutomationRepo) SaveCurrentGraph(ctx context.Context, in persistence.Au
 		return nil, nil, err
 	}
 
+	if len(restoredIDs) > 0 {
+		notifier := NewTaskRepo(r.db, r.broadcaster)
+		for _, id := range restoredIDs {
+			notifier.visibilityChanged(ctx, in.ProjectID, id)
+		}
+	}
 	r.PublishInvalidation(events.AutomationDefinitionUpdated, in.ProjectID, models.AutomationBinding{AutomationID: in.AutomationID, VersionID: in.GraphID})
 	return definition, runnable, nil
 }

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/openvibely/openvibely/internal/channel"
@@ -61,10 +62,6 @@ type outboundTelegramSender interface {
 	SendOutboundMessage(ctx context.Context, chatID int64, threadID int, text string) SendMessageResult
 }
 
-type outboundEmailSender interface {
-	SendOutboundMessage(ctx context.Context, to, subject, body string) SendMessageResult
-}
-
 type outboundDiscordSender interface {
 	SendOutboundMessage(ctx context.Context, channelID, threadID, text string) SendMessageResult
 }
@@ -86,7 +83,9 @@ type outboundTelegramAuthorizedUserStore interface {
 }
 
 type ChannelMessageRouter struct {
+	inboundNow      func() time.Time
 	issueStore      persistence.AutomationStore
+	native          *NativeAccounts
 	xAccounts       *XAccounts
 	xAccount        string
 	task, execution string
@@ -96,7 +95,6 @@ type ChannelMessageRouter struct {
 	policy          channel.Policy
 	slack           outboundSlackSender
 	telegram        outboundTelegramSender
-	email           outboundEmailSender
 	discord         outboundDiscordSender
 	slackAuth       outboundAuthorizedUserStore
 	telegramAuth    outboundTelegramAuthorizedUserStore
@@ -165,7 +163,6 @@ func NewChannelMessageRouter(targets channelTargetStore, settings persistence.Se
 
 func (r *ChannelMessageRouter) SetSlackService(svc outboundSlackSender)       { r.slack = svc }
 func (r *ChannelMessageRouter) SetTelegramService(svc outboundTelegramSender) { r.telegram = svc }
-func (r *ChannelMessageRouter) SetEmailService(svc outboundEmailSender)       { r.email = svc }
 func (r *ChannelMessageRouter) SetDiscordService(svc outboundDiscordSender)   { r.discord = svc }
 func (r *ChannelMessageRouter) SetSlackAuthStore(store outboundAuthorizedUserStore) {
 	r.slackAuth = store
@@ -186,15 +183,20 @@ func (r *ChannelMessageRouter) SetProjectAuthorization(access *ProjectAccessServ
 	r.access, r.authOff = access, authOff
 }
 
+func (r *ChannelMessageRouter) projectContext(ctx context.Context) context.Context {
+	if _, ok := models.PrincipalFromContext(ctx); !ok && r.authOff {
+		return models.WithPrincipal(ctx, models.Principal{UserID: models.BootstrapUserID, OrgID: models.DefaultOrgID})
+	}
+	return ctx
+}
+
 func (r *ChannelMessageRouter) requireProject(ctx context.Context, projectID string, permission authz.Permission) error {
 	if r.access == nil {
 		return nil
 	}
+	ctx = r.projectContext(ctx)
 	if p, ok := models.PrincipalFromContext(ctx); !ok || p.UserID == "" {
-		if !r.authOff {
-			return authz.ErrDenied
-		}
-		ctx = withChannelActor(ctx, models.BootstrapUserID)
+		return authz.ErrDenied
 	}
 	return r.access.Require(ctx, projectID, permission)
 }
@@ -213,6 +215,7 @@ func (r *ChannelMessageRouter) ListTargets(ctx context.Context, projectID string
 	if r == nil || r.targets == nil {
 		return ChannelTargetListPage{}, fmt.Errorf("channel message router is not configured")
 	}
+	ctx = r.projectContext(ctx)
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return ChannelTargetListPage{}, fmt.Errorf("project id is required")
@@ -258,6 +261,7 @@ func (r *ChannelMessageRouter) Send(ctx context.Context, projectID string, req S
 	if r == nil {
 		return beforeSendError("channel message router is not configured")
 	}
+	ctx = r.projectContext(ctx)
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return beforeSendError("project id is required")
@@ -330,6 +334,7 @@ func (r *ChannelMessageRouter) SendDirectTarget(ctx context.Context, projectID s
 	if r == nil {
 		return beforeSendError("channel message router is not configured")
 	}
+	ctx = r.projectContext(ctx)
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return beforeSendError("project id is required")
@@ -567,15 +572,6 @@ func (r *ChannelMessageRouter) dispatch(ctx context.Context, req SendMessageRequ
 			return beforeSendError(err.Error())
 		}
 		return r.telegram.SendOutboundMessage(ctx, chatID, threadID, req.Message)
-	case "email":
-		if r.email == nil {
-			return beforeSendError("email channel is not configured")
-		}
-		subject := strings.TrimSpace(req.Subject)
-		if subject == "" {
-			subject = strings.TrimSpace(target.DefaultSubject)
-		}
-		return r.email.SendOutboundMessage(ctx, target.TargetID, subject, req.Message)
 	case "discord":
 		if r.discord == nil {
 			return beforeSendError("discord channel is not configured")
@@ -777,6 +773,12 @@ func validateOutboundUserDMTarget(platform, targetID string) error {
 
 func (r *ChannelMessageRouter) resolveAuthorizedDirectUserTarget(ctx context.Context, projectID, platform, userID string) (resolvedMessageTarget, error) {
 	userID = strings.TrimSpace(userID)
+	if r.ManagedBots() && channel.IsBot(platform) {
+		if err := validateOutboundUserDMTarget(platform, userID); err != nil {
+			return resolvedMessageTarget{}, err
+		}
+		return resolvedMessageTarget{Platform: platform, TargetKind: "user", TargetID: userID, DirectUser: true}, nil
+	}
 	store := r.authorizedUserStore(platform)
 	if store == nil {
 		return resolvedMessageTarget{}, fmt.Errorf("%s authorized-user store is not configured", platform)

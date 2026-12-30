@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/labstack/echo/v4"
+	"github.com/openvibely/openvibely/internal/channel"
 	"github.com/openvibely/openvibely/internal/models"
 	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/service"
@@ -61,7 +62,7 @@ func (h *Handler) sendMessageExplicitTargetsAllowed(c echo.Context, projectID st
 
 func (h *Handler) handleOutboundTargetsFragment(c echo.Context) error {
 	projectID, targets, explicitAllowed := h.outboundTargetsData(c)
-	return render(c, http.StatusOK, pages.OutboundTargetsFragment(projectID, targets, h.xAccountCards(c.Request().Context(), projectID), explicitAllowed, ""))
+	return render(c, http.StatusOK, pages.OutboundTargetsFragment(projectID, targets, h.xAccountCards(c.Request().Context(), projectID), explicitAllowed, "", h.channelMessageRouter.NativeAccounts(h.projectRuntimePrincipalContext(c.Request().Context()), projectID)...))
 }
 
 func (h *Handler) handleOutboundTargetsCardFragment(c echo.Context) error {
@@ -163,7 +164,7 @@ func (h *Handler) handleSendMessageExplicitTargets(c echo.Context) error {
 			}
 			targets, explicitAllowed := h.outboundTargetsDataForProject(c, projectID)
 			c.Response().Header().Set("HX-Trigger", "outbound-targets-save-error")
-			return render(c, http.StatusOK, pages.OutboundTargetsFragment(projectID, targets, h.xAccountCards(c.Request().Context(), projectID), explicitAllowed, outboundTargetSaveErrorMessage(err)))
+			return render(c, http.StatusOK, pages.OutboundTargetsFragment(projectID, targets, h.xAccountCards(c.Request().Context(), projectID), explicitAllowed, outboundTargetSaveErrorMessage(err), h.channelMessageRouter.NativeAccounts(h.projectRuntimePrincipalContext(c.Request().Context()), projectID)...))
 		}
 	}
 	if h.settingsRepo != nil {
@@ -177,7 +178,7 @@ func (h *Handler) handleSendMessageExplicitTargets(c echo.Context) error {
 	}
 	targets, explicitAllowed := h.outboundTargetsDataForProject(c, projectID)
 	c.Response().Header().Set("HX-Trigger", "outbound-targets-card-refresh")
-	return render(c, http.StatusOK, pages.OutboundTargetsFragment(projectID, targets, h.xAccountCards(c.Request().Context(), projectID), explicitAllowed, "Saved outbound message targets."))
+	return render(c, http.StatusOK, pages.OutboundTargetsFragment(projectID, targets, h.xAccountCards(c.Request().Context(), projectID), explicitAllowed, "Saved outbound message targets.", h.channelMessageRouter.NativeAccounts(h.projectRuntimePrincipalContext(c.Request().Context()), projectID)...))
 }
 
 func outboundTargetSaveErrorMessage(err error) string {
@@ -203,6 +204,7 @@ func (h *Handler) saveOutboundTargetsDraft(c echo.Context, projectID string) err
 	ids := form["target_row_id"]
 	connections := form["target_connection_id"]
 	var xAccounts map[string]string
+	var mailboxes map[string]bool
 	platforms := form["target_platform"]
 	targetKinds := form["target_kind"]
 	names := form["target_name"]
@@ -258,6 +260,43 @@ func (h *Handler) saveOutboundTargetsDraft(c echo.Context, projectID string) err
 			}
 			if existing != nil && existing.ProjectID != projectID {
 				return echo.NewHTTPError(http.StatusNotFound, "Outbound target not found")
+			}
+		}
+		if h.channelMessageRouter.ManagedBots() && channel.IsBot(target.Platform) {
+			if len(connections) > 0 {
+				target.ConnectionID = strings.TrimSpace(connections[i])
+			}
+			if existing == nil || existing.ConnectionID != target.ConnectionID || existing.Platform != target.Platform || existing.TargetID != target.TargetID || existing.ThreadID != target.ThreadID || existing.TargetKind != target.TargetKind {
+				valid := false
+				for _, account := range h.channelMessageRouter.NativeAccounts(h.projectRuntimePrincipalContext(c.Request().Context()), projectID) {
+					if account.Connection.ID == target.ConnectionID && account.Connection.Provider == target.Platform && account.Connection.Enabled && account.Assignment.Active {
+						valid = true
+						break
+					}
+				}
+				if !valid {
+					return echo.NewHTTPError(400, "Select an assigned bot")
+				}
+			}
+		}
+		if target.Platform == "email" {
+			if len(connections) > 0 {
+				target.ConnectionID = strings.TrimSpace(connections[i])
+			} else if existing != nil && existing.Platform == "email" {
+				target.ConnectionID = existing.ConnectionID
+			}
+			unchanged := existing != nil && existing.Platform == "email" && existing.ConnectionID == target.ConnectionID && existing.TargetID == target.TargetID && existing.Name == target.Name && existing.Home == target.Home && existing.DefaultSubject == target.DefaultSubject && existing.ThreadID == target.ThreadID
+			if !unchanged {
+				if mailboxes == nil {
+					mailboxes = make(map[string]bool)
+					accounts := h.channelMessageRouter.NativeAccounts(h.projectRuntimePrincipalContext(c.Request().Context()), projectID)
+					for _, mailbox := range service.SendingMailboxes(accounts) {
+						mailboxes[mailbox.ID] = true
+					}
+				}
+				if target.ConnectionID == "" || !mailboxes[target.ConnectionID] {
+					return echo.NewHTTPError(400, "Select an assigned mailbox")
+				}
 			}
 		}
 		if target.Platform == "x" {

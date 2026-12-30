@@ -19,6 +19,8 @@ import (
 
 // TaskCreationRequest represents a typed task creation action request.
 type TaskCreationRequest struct {
+	Effort                  string                     `json:"effort,omitempty"`
+	Swarm                   bool                       `json:"swarm,omitempty"`
 	Tag                     string                     `json:"tag,omitempty"`
 	Title                   string                     `json:"title"`
 	Prompt                  string                     `json:"prompt"`
@@ -390,6 +392,7 @@ func ExecuteTaskEdits(ctx context.Context, requests []TaskEditRequest, projectID
 			}
 		}
 
+		before := *task
 		// Apply only the fields that were specified
 		var changes []string
 		if req.Title != "" && req.Title != task.Title {
@@ -505,7 +508,7 @@ func ExecuteTaskEdits(ctx context.Context, requests []TaskEditRequest, projectID
 									applog.Infof("[task-edit] pre-created blocked child id=%s for parent=%s", blockedChild.ID, task.ID)
 								}
 							}
-						} else {
+						} else if !existing.Hidden() {
 							llmworkflow.ApplyBlockedChildMaterialization(*task, req.Chain, existing)
 							if childErr := taskSvc.Update(ctx, existing); childErr != nil {
 								applog.Infof("[task-edit] error refreshing blocked child for task %s child=%s: %v", req.ID, existing.ID, childErr)
@@ -574,11 +577,10 @@ func ExecuteTaskEdits(ctx context.Context, requests []TaskEditRequest, projectID
 			nonCategoryChanges--
 		}
 		if nonCategoryChanges > 0 {
-			save := taskSvc.UpdatePreservingTitle
-			if req.Title != "" {
-				save = taskSvc.Update
-			}
-			if err := save(ctx, task); err != nil {
+			err := taskSvc.updateTask(ctx, task, func(ctx context.Context, edited *models.Task) error {
+				return taskSvc.repo.UpdateTaskSettings(ctx, &before, edited)
+			})
+			if err != nil {
 				applog.Infof("[task-edit] error updating task %s: %v", req.ID, err)
 				failed = append(failed, fmt.Sprintf("- \"%s\": %v", task.Title, err))
 				continue

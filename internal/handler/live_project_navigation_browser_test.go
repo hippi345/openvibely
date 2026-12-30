@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 	"github.com/openvibely/openvibely/internal/auth"
 	"github.com/openvibely/openvibely/internal/events"
 	"github.com/openvibely/openvibely/internal/models"
+	"github.com/openvibely/openvibely/internal/persistence"
 	"github.com/openvibely/openvibely/internal/service"
 	"github.com/openvibely/openvibely/internal/testutil/teststores"
 	"github.com/openvibely/openvibely/web/static"
@@ -40,7 +40,7 @@ func TestLiveWebSocketBrowserCachedProjectNavigation(t *testing.T) {
 func testCachedProjectNavigation(t *testing.T, chrome string, completedFragment bool) {
 	tc := NewStoreTestContext(t)
 	tc.handler.SetExecutionStreamHub(events.NewExecutionStreamHub())
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	first := createRunningChatStreamExecution(t, tc, "partial")
 	secondProject := models.Project{Name: "Project B"}
 	require.NoError(t, tc.projectRepo.Create(ctx, &secondProject))
@@ -131,9 +131,9 @@ window.addEventListener('load',async()=>{
 			t.Error("unexpected HTTP execution discovery")
 			http.NotFound(w, r)
 		case "/events/ws":
-			e.ServeHTTP(w, r)
+			e.ServeHTTP(w, bootstrapRequest(r))
 		case "/test/output":
-			require.NoError(t, tc.execRepo.Complete(r.Context(), first.ID, models.ExecCompleted, "partial live", "", 0, 0))
+			require.NoError(t, tc.execRepo.Complete(bootstrapRequest(r).Context(), first.ID, models.ExecCompleted, "partial live", "", 0, 0))
 			tc.handler.executionStreamHub.CloseTerminal(first.ID, models.ExecCompleted, "")
 			w.WriteHeader(http.StatusNoContent)
 		case "/test/release":
@@ -321,6 +321,39 @@ func TestLiveWebSocketBrowserTaskNavigationKeepsProjectStream(t *testing.T) {
 	require.Zero(t, reads.lists.Load(), "navigation reloaded the board")
 }
 
+func TestLiveWebSocketBrowserDynamicSwarmPromotion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("browser regression")
+	}
+	chrome := findChromeForBrowserTest(t)
+	if chrome == "" {
+		t.Skip("Chrome not installed")
+	}
+	b := events.NewBroadcaster()
+	stores := teststores.New(t, teststores.WithBroadcaster(b))
+	env := wireTestHandler(t, stores.Stores, testHandlerOptions{broadcaster: b})
+	h, app := env.Handler, env.Echo
+	parent := createTask(t, h, "default", "Release", func(task *models.Task) {
+		task.Status = models.StatusRunning
+	})
+	app.POST("/test/spawn", func(c echo.Context) error {
+		return h.taskRepo.Create(c.Request().Context(), &models.Task{ProjectID: parent.ProjectID, Title: "First worker", Prompt: "implement", Priority: 2, Category: models.CategoryActive, Status: models.StatusRunning, ParentTaskID: &parent.ID, SwarmRole: models.SwarmRoleWorker, SwarmStatus: models.DynamicSwarm})
+	})
+	runner := `<script>window.addEventListener('load',async()=>{
+ const root=()=>document.querySelector('#main-content [data-swarm-workflow]');
+ const wait=async fn=>{for(let i=0;i<240;i++){if(fn())return;await new Promise(r=>setTimeout(r,25))}throw Error('timeout '+fn+' '+root()?.innerText)};
+ try {
+ await wait(()=>window.openVibelyTasks?.sequence && document.querySelector('[data-worker-placeholder]'));
+ if(document.querySelector('#task-details-panel').hidden)document.querySelector('#task-details-opener').click();
+ document.querySelector('#inspector-tab-chaining').click();
+ if(!(await fetch('/test/spawn',{method:'POST'})).ok)throw Error('creating worker');
+ await wait(()=>root()?.innerText.includes('First worker') && root().innerText.includes('Worker · In progress'));
+ await fetch('/browser-result',{method:'POST',body:'pass'});
+ }catch(e){await fetch('/browser-result',{method:'POST',body:String(e.stack||e)})}
+});</script>`
+	runLiveProjectBrowser(t, chrome, app, "/tasks/"+parent.ID, parent.ProjectID, runner)
+}
+
 func TestLiveWebSocketBrowserSwarmWorkflow(t *testing.T) {
 	if testing.Short() {
 		t.Skip("browser regression")
@@ -338,6 +371,10 @@ func TestLiveWebSocketBrowserSwarmWorkflow(t *testing.T) {
 	})
 	worker := createTask(t, h, "default", "Build", func(task *models.Task) {
 		task.ParentTaskID, task.SwarmRole = &parent.ID, models.SwarmRoleWorker
+	})
+	createTask(t, h, parent.ProjectID, "Chained lead", func(task *models.Task) {
+		task.ParentTaskID, task.SwarmRole = &parent.ID, models.SwarmRoleParent
+		task.SwarmStatus, task.Status = models.DynamicSwarm, models.StatusRunning
 	})
 	app.POST("/test/add-merger", func(c echo.Context) error {
 		return h.taskSvc.Create(c.Request().Context(), &models.Task{
@@ -357,6 +394,7 @@ func TestLiveWebSocketBrowserSwarmWorkflow(t *testing.T) {
   if(document.querySelector('#task-details-panel').hidden)document.querySelector('#task-details-opener').click();
   document.querySelector('#inspector-tab-chaining').click();
   await wait(()=>root().offsetWidth && root().innerText.includes('Worker · Queued'));
+  if(root().innerText.includes('Chained lead'))throw Error('chained lead shown in swarm workflow');
   const editor=document.querySelector('#task-chain-panel');
   if(!(await fetch('/test/add-merger',{method:'POST'})).ok)throw Error('creating merger');
   await wait(()=>root().innerText.includes('Merger · Waiting'));
@@ -367,8 +405,20 @@ func TestLiveWebSocketBrowserSwarmWorkflow(t *testing.T) {
   if(links.length!==2 || links[1].querySelector('[data-summary-title]').textContent!=='Merge' || !links[1].querySelector('.inspector-chevron'))throw Error('wrong inspector rows');
   const heading=root().querySelector('h3').getBoundingClientRect(), title=links[1].querySelector('[data-summary-title]').getBoundingClientRect();
   if(Math.abs(heading.left-title.left)>1 || root().scrollWidth>root().clientWidth+12)throw Error('inspector alignment');
+  // The initial standalone task and the reusable pane must reserve the same docked panel gap.
+  const parentBox=document.querySelector('#main-content form.chat-input-container').getBoundingClientRect();
+  const checkPosition=form=>{
+   const box=form.getBoundingClientRect();
+   if(Math.abs(box.left-parentBox.left)>0.5 || Math.abs(box.width-parentBox.width)>0.5)throw Error('Workflow composer moved '+parentBox.left+'/'+parentBox.width+' to '+box.left+'/'+box.width);
+  };
   links[1].click();
+  const loading=document.querySelector('[data-task-pane-slot]:not([hidden]) .task-pane-loading');
+  const composer=loading?.closest('[data-task-pane-slot]').querySelector('[name=message]');
+  if(!composer?.disabled || !composer.form.offsetHeight)throw Error('missing Workflow loading composer');
+  checkPosition(composer.form);
   await wait(()=>root()?.innerText.includes('Swarm parent · In progress') && root().offsetWidth);
+  if(!composer.form.offsetHeight)throw Error('replaced Workflow composer');
+  checkPosition(composer.form);
   await change('completed');
   await wait(()=>root().innerText.includes('Swarm parent · Waiting'));
   root().querySelector('a').click();
@@ -377,6 +427,91 @@ func TestLiveWebSocketBrowserSwarmWorkflow(t *testing.T) {
  }catch(e){await fetch('/browser-result',{method:'POST',body:String(e.stack||e)})}
 });</script>`
 	runLiveProjectBrowser(t, chrome, app, "/tasks/"+parent.ID, parent.ProjectID, runner)
+}
+
+func TestLiveWebSocketBrowserDynamicSwarmBoard(t *testing.T) {
+	if testing.Short() {
+		t.Skip("browser regression")
+	}
+	chrome := findChromeForBrowserTest(t)
+	if chrome == "" {
+		t.Skip("Chrome not installed")
+	}
+	b := events.NewBroadcaster()
+	stores := teststores.New(t, teststores.WithBroadcaster(b))
+	env := wireTestHandler(t, stores.Stores, testHandlerOptions{broadcaster: b})
+	h, app := env.Handler, env.Echo
+	h.SetDesktopMode(true)
+	project := createProject(t, h, "Swarm")
+	completed := createTask(t, h, project.ID, "Completed swarm", func(task *models.Task) {
+		task.Status = models.StatusRunning
+		task.SwarmRole, task.SwarmStatus = models.SwarmRoleParent, models.DynamicSwarm
+	})
+	createTask(t, h, project.ID, "Completed worker", func(task *models.Task) {
+		task.Status, task.Category = models.StatusCompleted, models.CategoryCompleted
+		task.ParentTaskID, task.SwarmRole, task.SwarmStatus = &completed.ID, models.SwarmRoleWorker, models.DynamicSwarm
+	})
+	completed.Status, completed.Category = models.StatusCompleted, models.CategoryCompleted
+	require.NoError(t, h.taskRepo.Update(persistence.WithMaintenanceOrg(t.Context(), models.DefaultOrgID), completed))
+	createTask(t, h, project.ID, "Another completed task", func(task *models.Task) {
+		task.Status, task.Category = models.StatusCompleted, models.CategoryCompleted
+	})
+	parent := createTask(t, h, project.ID, "Lead", func(task *models.Task) {
+		task.Status, task.SwarmRole, task.SwarmStatus = models.StatusRunning, models.SwarmRoleParent, models.DynamicSwarm
+	})
+	followup := createTask(t, h, project.ID, "Chained lead", func(task *models.Task) {
+		task.ParentTaskID, task.SwarmRole = &parent.ID, models.SwarmRoleParent
+		task.Status, task.SwarmStatus = models.StatusRunning, models.DynamicSwarm
+	})
+	createTask(t, h, project.ID, "Review", func(task *models.Task) {
+		task.ParentTaskID, task.SwarmRole = &followup.ID, models.SwarmRoleWorker
+		task.Status, task.SwarmStatus = models.StatusRunning, models.DynamicSwarm
+	})
+	child := createTask(t, h, project.ID, "Worker", func(task *models.Task) {
+		task.Status = models.StatusRunning
+		task.ParentTaskID = &parent.ID
+		task.SwarmRole = models.SwarmRoleWorker
+		task.SwarmStatus = models.DynamicSwarm
+	})
+	app.POST("/test/done", func(c echo.Context) error {
+		return h.taskRepo.UpdateStatus(c.Request().Context(), child.ID, models.StatusCompleted)
+	})
+	runner := `<script>(async()=>{
+ const details=(id='` + parent.ID + `')=>document.querySelector('#kanban-board .card[data-task-id="'+id+'"] details');
+ const wait=async text=>{for(let i=0;i<240;i++){if(window.openVibelyTasks?.sequence && details()?.textContent.includes(text))return;await new Promise(r=>setTimeout(r,25))}throw Error('missing '+text+' '+details()?.textContent)};
+ try {
+ await wait('1 worker · 0/1 done · 1 running');
+ details().querySelector('summary').click();
+ await fetch('/test/done',{method:'POST'});
+ await wait('1 worker · 1/1 done · 0 running');
+ if(!details('` + followup.ID + `')?.textContent.includes('1 worker · 0/1 done · 1 running'))throw Error('wrong chained swarm progress');
+ if(!details().open || document.querySelectorAll('#kanban-board .card').length!==4)throw Error('lost grouping');
+ if(document.querySelectorAll('[data-kanban-category="completed"] .card[data-task-id]').length!==2 || !details('` + completed.ID + `')?.querySelector('[role="img"][aria-label="completed"]'))throw Error('missing completed cards or worker status');
+ const links=details().querySelectorAll('a');
+ if(links.length!==1 || !links[0].href.includes('/tasks/` + child.ID + `?'))throw Error('expected only the worker conversation link');
+ const worker='` + child.ID + `', lead='` + parent.ID + `';
+ const slot=id=>document.querySelector('[data-task-pane-slot="'+id+'"]:not([hidden])');
+ const until=async fn=>{for(let i=0;i<240;i++){if(fn())return;await new Promise(r=>setTimeout(r,25))}throw Error('timeout '+fn)};
+ const open=async(link,id)=>{
+  link.click();
+  const editor=slot(id)?.querySelector('[name=message]');
+  if(!editor?.disabled || !editor.form.offsetHeight || !slot(id).querySelector('.task-pane-loading'))throw Error('missing loading composer '+id);
+  await until(()=>slot(id)?.querySelector('[data-task-pane]') && !slot(id).querySelector('.task-pane-loading'));
+  if(slot(id).querySelector('[name=message]')!==editor)throw Error('replaced composer');
+  return editor;
+ };
+ const workflow=id=>slot(id)?.querySelector('[data-swarm-workflow] a.inspector-summary');
+ const editor=await open(links[0],worker);
+ window.taskWorkspaceFor(slot(worker).querySelector('[data-task-pane]')).openPanel('chaining');
+ await until(()=>workflow(worker)?.offsetWidth);
+ await open(workflow(worker),lead);
+ await until(()=>workflow(lead)?.offsetWidth);
+ workflow(lead).click();
+ if(slot(worker)?.querySelector('[name=message]')!==editor || !editor.form.offsetHeight)throw Error('lost retained worker composer');
+ await fetch('/browser-result',{method:'POST',body:'pass'});
+ }catch(e){await fetch('/browser-result',{method:'POST',body:String(e.stack||e)})}
+})();</script>`
+	runLiveBoardBrowser(t, chrome, app, project.ID, runner)
 }
 
 func TestLiveWebSocketBrowserSwarmExpansion(t *testing.T) {
@@ -637,9 +772,9 @@ func liveChatWithPendingEdits(t *testing.T) (string, *TestContext, *models.Execu
 	first := createChatStreamExecution(t, tc, models.ExecCompleted, models.StatusCompleted, "visible-reply", "")
 	active := createRunningChatStreamExecution(t, tc, "partial")
 	queued := &models.ThreadInput{Scope: models.ThreadInputScopeChat, ProjectID: "default", RunExecutionID: active.ID, AgentConfigID: active.AgentConfigID, InputMode: models.ThreadInputModeQueued, InputStatus: models.ThreadInputPending, Content: "queued follow-up"}
-	require.NoError(t, tc.handler.threadInputRepo.CreateQueued(t.Context(), queued))
+	require.NoError(t, tc.handler.threadInputRepo.CreateQueued(targetOwnerContext(t), queued))
 	steering := &models.ThreadInput{Scope: models.ThreadInputScopeChat, ProjectID: "default", RunExecutionID: active.ID, AgentConfigID: active.AgentConfigID, InputMode: models.ThreadInputModeSteering, InputStatus: models.ThreadInputPending, TurnID: active.ID, ExpectedTurnID: active.ID, Content: "pending steering"}
-	require.NoError(t, tc.handler.threadInputRepo.CreateSteeringForActiveExecution(t.Context(), steering, active.ID))
+	require.NoError(t, tc.handler.threadInputRepo.CreateSteeringForActiveExecution(targetOwnerContext(t), steering, active.ID))
 	return chrome, tc, first, queued, steering
 }
 
@@ -1074,7 +1209,7 @@ func TestLiveWebSocketBrowserReviewComments(t *testing.T) {
 		t.Skip("Chrome not installed")
 	}
 	h, app, repo, exec, _, id := setupReviewHandler(t)
-	ctx := context.Background()
+	ctx := testOrgContext(t)
 	task, err := h.taskRepo.GetByID(ctx, id)
 	require.NoError(t, err)
 	path := "/tasks/" + id
